@@ -79,9 +79,9 @@ systemctl --user enable --now hyprworks.service hyprworks-polkit.service hyprwor
 
 ### Portals
 
-Hyprworks provides Settings and ScreenCast portals. The shell supplies appearance
-preferences, a source picker and sharing controls. The persistent backend retains
-appearance and streams across shell reloads.
+Hyprworks provides Settings, ScreenCast, AppChooser and Access portals. The shell
+supplies appearance, dialogs and user decisions through the backend control API.
+The persistent backend retains appearance, requests and streams across shell reloads.
 
 Start it from `portal-service.lua`:
 
@@ -95,6 +95,8 @@ Select it in your desktop's `xdg-desktop-portal` configuration:
 [preferred]
 org.freedesktop.impl.portal.Settings=hyprworks;
 org.freedesktop.impl.portal.ScreenCast=hyprworks;
+org.freedesktop.impl.portal.AppChooser=hyprworks;
+org.freedesktop.impl.portal.Access=hyprworks;
 ```
 
 Restart `xdg-desktop-portal.service` after changing routes.

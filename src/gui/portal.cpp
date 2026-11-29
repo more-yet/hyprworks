@@ -21,6 +21,8 @@ constexpr char ui_name[] = "org.hyprworks.PortalUI";
 constexpr char path[] = "/org/freedesktop/portal/desktop";
 constexpr char screencast[] = "org.freedesktop.impl.portal.ScreenCast";
 constexpr char settings[] = "org.freedesktop.impl.portal.Settings";
+constexpr char app_chooser[] = "org.freedesktop.impl.portal.AppChooser";
+constexpr char access[] = "org.freedesktop.impl.portal.Access";
 constexpr std::string_view appearance_namespace = "org.freedesktop.appearance";
 constexpr std::array appearance_keys{"color-scheme", "accent-color", "contrast", "reduced-motion"};
 constexpr char session_interface[] = "org.freedesktop.impl.portal.Session";
@@ -46,6 +48,71 @@ T require(std::expected<T, std::string> result) {
     if constexpr (!std::is_void_v<T>) return std::move(*result);
 }
 Body response(std::uint32_t code) { return {number(code), dictionary({})}; }
+
+const Value* option(const Value& options, std::string_view name, std::string_view signature) {
+    for (const auto& entry : items(options)) {
+        const auto& pair = items(entry);
+        if (string(pair[0]) == name) {
+            const auto& value = items(pair[1]).front();
+            if (value.signature != signature) throw std::runtime_error("invalid portal option type: " + std::string(name));
+            return &value;
+        }
+    }
+    return nullptr;
+}
+
+const std::string& dialog_text(const Value& value, std::size_t& bytes, std::size_t limit = 16384) {
+    const auto& result = string(value);
+    if (result.size() > limit || result.size() > 65536 - bytes)
+        throw std::runtime_error("portal dialog text exceeds its budget");
+    bytes += result.size();
+    return result;
+}
+
+std::string dialog_option(const Value& options, std::string_view name, std::size_t& bytes) {
+    const auto* value = option(options, name, "s");
+    return value ? dialog_text(*value, bytes) : std::string{};
+}
+
+std::vector<std::string> application_choices(const Value& value) {
+    const auto& values = items(value);
+    if (values.size() > 256) throw std::runtime_error("portal application choice limit exceeded");
+    std::vector<std::string> result;
+    std::size_t bytes = 0;
+    for (const auto& item : values) {
+        const auto& id = dialog_text(item, bytes, 255);
+        if (id.empty()) throw std::runtime_error("application ID is required");
+        if (!std::ranges::contains(result, id)) result.push_back(id);
+    }
+    return result;
+}
+
+std::vector<PortalChoice> access_choices(const Value& value, std::size_t& bytes) {
+    if (items(value).size() > 32) throw std::runtime_error("portal choice limit exceeded");
+    std::vector<PortalChoice> result;
+    for (const auto& entry : items(value)) {
+        const auto& fields = items(entry);
+        PortalChoice choice;
+        choice.id = dialog_text(fields[0], bytes, 255);
+        if (choice.id.empty()) throw std::runtime_error("choice ID is required");
+        if (std::ranges::find(result, choice.id, &PortalChoice::id) != result.end()) continue;
+        choice.label = dialog_text(fields[1], bytes);
+        const auto& options = items(fields[2]);
+        if (options.size() > 32) throw std::runtime_error("portal choice option limit exceeded");
+        for (const auto& item : options) {
+            const auto& pair = items(item);
+            const auto& id = dialog_text(pair[0], bytes, 255);
+            if (id.empty()) throw std::runtime_error("choice option ID is required");
+            if (std::ranges::find(choice.options, id, &PortalChoice::Option::id) == choice.options.end())
+                choice.options.push_back({id, dialog_text(pair[1], bytes)});
+        }
+        choice.initial = dialog_text(fields[3], bytes, 255);
+        if (!choice.initial.empty() && !choice.accepts(choice.initial))
+            throw std::runtime_error("unknown initial portal choice");
+        result.push_back(std::move(choice));
+    }
+    return result;
+}
 
 const pw_core_events core_events = [] {
     pw_core_events events{};
@@ -149,6 +216,100 @@ Body PortalAppearance::values() const {
         number(contrast), number(reduced_motion)};
 }
 
+bool PortalChoice::accepts(std::string_view value) const {
+    if (options.empty()) return value == "true" || value == "false";
+    return std::ranges::find(options, value, &Option::id) != options.end();
+}
+
+PortalDialog::PortalDialog(const dbus::Event& event) : request(event.id) {
+    const auto& args = event.arguments;
+    std::size_t bytes = 0;
+    kind = event.interface == app_chooser ? Kind::application : Kind::access;
+    path = dialog_text(args[0], bytes, 1024);
+    if (!path.starts_with("/org/freedesktop/portal/desktop/request/"))
+        throw std::runtime_error("invalid portal request identity");
+    app = dialog_text(args[1], bytes, 255);
+    parent = dialog_text(args[2], bytes, 4096);
+    const auto& options = args.back();
+    if (const auto* value = option(options, "modal", "b")) modal = std::get<bool>(value->data);
+    if (kind == Kind::application) {
+        applications = application_choices(args[3]);
+        last_choice = dialog_option(options, "last_choice", bytes);
+        content_type = dialog_option(options, "content_type", bytes);
+        uri = dialog_option(options, "uri", bytes);
+        filename = dialog_option(options, "filename", bytes);
+        activation_token = dialog_option(options, "activation_token", bytes);
+    } else {
+        title = dialog_text(args[3], bytes);
+        subtitle = dialog_text(args[4], bytes);
+        body = dialog_text(args[5], bytes);
+        deny_label = dialog_option(options, "deny_label", bytes);
+        grant_label = dialog_option(options, "grant_label", bytes);
+        icon = dialog_option(options, "icon", bytes);
+        if (const auto* value = option(options, "choices", "a(ssa(ss)s)")) choices = access_choices(*value, bytes);
+    }
+}
+
+Value PortalDialog::snapshot() const {
+    auto options = dictionary({{"modal", {"b", modal}}});
+    auto& fields = std::get<Body>(options.data);
+    for (const auto& [name, value] : {std::pair{"last_choice", &last_choice}, {"content_type", &content_type},
+        {"uri", &uri}, {"filename", &filename}, {"activation_token", &activation_token},
+        {"deny_label", &deny_label}, {"grant_label", &grant_label}, {"icon", &icon}})
+        if (!value->empty()) fields.push_back({"{sv}", Body{text(name), {"v", Body{text(*value)}}}});
+    if (!choices.empty()) {
+        Body offered;
+        for (const auto& choice : choices) {
+            Body entries;
+            for (const auto& entry : choice.options) entries.push_back({"(ss)", Body{text(entry.id), text(entry.label)}});
+            offered.push_back({"(ssa(ss)s)", Body{text(choice.id), text(choice.label),
+                {"a(ss)", std::move(entries)}, text(choice.initial)}});
+        }
+        fields.push_back({"{sv}", Body{text("choices"), {"v", Body{{"a(ssa(ss)s)", std::move(offered)}}}}});
+    }
+    auto result = dictionary({{"id", number(token, "t")}, {"revision", number(revision, "t")},
+        {"kind", text(kind == Kind::application ? "application" : "access")},
+        {"app_id", text(app)}, {"parent_window", text(parent)}, {"options", std::move(options)}});
+    auto& values = std::get<Body>(result.data);
+    if (kind == Kind::application) {
+        Body offered;
+        for (const auto& app : applications) offered.push_back(text(app));
+        values.push_back({"{sv}", Body{text("applications"), {"v", Body{{"as", std::move(offered)}}}}});
+    } else {
+        for (const auto& [name, value] : {std::pair{"title", &title}, {"subtitle", &subtitle}, {"body", &body}})
+            values.push_back({"{sv}", Body{text(name), {"v", Body{text(*value)}}}});
+    }
+    return result;
+}
+
+Value PortalDialog::results(const Value& input) const {
+    if (kind == Kind::application) {
+        const auto* choice = option(input, "choice", "s");
+        if (!choice || !std::ranges::contains(applications, string(*choice)))
+            throw std::runtime_error("select an offered application");
+        auto result = dictionary({{"choice", *choice}});
+        if (const auto* token = option(input, "activation_token", "s")) {
+            std::size_t bytes = 0;
+            dialog_text(*token, bytes);
+            std::get<Body>(result.data).push_back({"{sv}", Body{text("activation_token"), {"v", Body{*token}}}});
+        }
+        return result;
+    }
+    Body selected;
+    if (!choices.empty()) {
+        const auto* answers = option(input, "choices", "a(ss)");
+        if (!answers) throw std::runtime_error("portal choice results are required");
+        for (const auto& choice : choices) {
+            const auto found = std::ranges::find_if(items(*answers),
+                [&](const auto& answer) { return string(items(answer)[0]) == choice.id; });
+            if (found == items(*answers).end() || !choice.accepts(string(items(*found)[1])))
+                throw std::runtime_error("select an offered value for " + choice.id);
+            selected.push_back(*found);
+        }
+    }
+    return dictionary({{"choices", {"a(ss)", std::move(selected)}}});
+}
+
 void Portal::connect_pipewire() {
     if (loop) return;
     static std::once_flag initialized;
@@ -212,6 +373,7 @@ PortalStream::~PortalStream() {
 
 Portal::Portal(Gui& gui, int fps) : gui(gui), fps(fps) {
     sessions.reserve(8);
+    dialogs.reserve(16);
     ssize_t count;
     do { count = getrandom(&next_token, sizeof(next_token), 0); } while (count < 0 && errno == EINTR);
     if (count != sizeof(next_token)) throw std::runtime_error("cannot allocate portal identity namespace");
@@ -225,9 +387,13 @@ Portal::Portal(Gui& gui, int fps) : gui(gui), fps(fps) {
     require(bus.export_interface(path, settings,
         {{"Read", "ss", "v"}, {"ReadAll", "as", "a{sa{sv}}"}}, {{"SettingChanged", "ssv"}},
         {{"version", number(1), true}}, std::chrono::seconds(5)));
+    require(bus.export_interface(path, app_chooser,
+        {{"ChooseApplication", "ossasa{sv}", "ua{sv}"}, {"UpdateChoices", "oas", ""}}, {},
+        {{"version", number(2), true}}, request_timeout));
+    require(bus.export_interface(path, access, {{"AccessDialog", "osssssa{sv}", "ua{sv}"}}, {}, {}, request_timeout));
     require(bus.export_interface(path, control,
-        {{"Attach", "u(ddd)uu", "taa{sv}aa{sv}"}, {"Snapshot", "", "taa{sv}aa{sv}"},
-         {"Choose", "ttas", ""}, {"Close", "t", ""}},
+        {{"Attach", "u(ddd)uu", "taa{sv}aa{sv}aa{sv}"}, {"Snapshot", "", "taa{sv}aa{sv}aa{sv}"},
+         {"Choose", "ttas", ""}, {"Close", "t", ""}, {"Respond", "ttua{sv}", ""}},
         {{"Changed", ""}, {"Failed", "ts"}}, {}, request_timeout));
     for (const auto* name : {frontend_name, ui_name}) {
         require(bus.subscribe(std::string("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='") + name + "'"));
@@ -258,21 +424,39 @@ void Portal::close_session(std::size_t index, std::uint32_t code, std::string_vi
     changed = true;
 }
 
+std::expected<void, std::string> Portal::close_dialog(std::size_t index, std::uint32_t code, Value results) {
+    const auto& dialog = dialogs[index];
+    const auto replied = bus.reply(dialog.request, {number(code), std::move(results)});
+    (void)bus.unexport(dialog.path, request_interface);
+    dialogs.erase(dialogs.begin() + static_cast<std::ptrdiff_t>(index));
+    changed = true;
+    return replied;
+}
+
 void Portal::refresh_sources() {
     std::vector<PortalSource> next;
+    std::size_t text_bytes = 0;
+    const auto add = [&](PortalSource source) {
+        const auto bytes = source.id.size() + source.title.size() + source.app_id.size();
+        // Reserve room for all dialogs and sessions in the shared D-Bus snapshot.
+        if (next.size() == 512 || bytes > 2 * 1024 * 1024 - text_bytes) return;
+        text_bytes += bytes;
+        next.push_back(std::move(source));
+    };
     std::uint32_t available = 0;
     if (gui.capture_manager && gui.output_capture_manager) {
         available |= 1;
         for (const auto& output : gui.outputs) if (output->ready)
-            next.push_back({"output:" + std::to_string(output->id), output->state.description.empty() ? output->state.name : output->state.description,
+            add({"output:" + std::to_string(output->id), output->state.description.empty() ? output->state.name : output->state.description,
                 {}, {}, 1, output->id, output->state.x, output->state.y, output->state.width, output->state.height});
     }
     if (gui.capture_manager && gui.windows->capture_sources) {
         available |= 2;
         if (gui.windows->records) for (const auto& window : *gui.windows->records) {
+            if (next.size() == 512) break;
             if (!window.mapped) continue;
             if (std::ranges::none_of(gui.windows->targets, [&](const auto& target) { return target->id == window.capture_id; })) continue;
-            next.push_back({"window:" + window.id, window.title, window.id, window.app_class, 2, 0, 0, 0, window.width, window.height});
+            add({"window:" + window.id, window.title, window.id, window.app_class, 2, 0, 0, 0, window.width, window.height});
         }
     }
     if (available != types) {
@@ -285,7 +469,7 @@ void Portal::refresh_sources() {
 }
 
 Body Portal::snapshot() const {
-    Body requests, offered;
+    Body requests, offered, pending;
     for (const auto& session : sessions) {
         static const char* phases[] = {"created", "selected", "choosing", "starting", "streaming"};
         requests.push_back(dictionary({{"id", number(session.token, "t")}, {"app_id", text(session.app)},
@@ -295,7 +479,9 @@ Body Portal::snapshot() const {
     for (const auto& source : sources)
         offered.push_back(dictionary({{"id", text(source.id)}, {"title", text(source.title)},
             {"app_id", text(source.app_id)}, {"type", number(source.type)}}));
-    return {number(revision, "t"), {"aa{sv}", std::move(requests)}, {"aa{sv}", std::move(offered)}};
+    for (const auto& dialog : dialogs) pending.push_back(dialog.snapshot());
+    return {number(revision, "t"), {"aa{sv}", std::move(requests)},
+        {"aa{sv}", std::move(offered)}, {"aa{sv}", std::move(pending)}};
 }
 
 void Portal::method(const dbus::Event& event) {
@@ -306,7 +492,25 @@ void Portal::method(const dbus::Event& event) {
     }
     if (event.sender != frontend) throw std::runtime_error("caller does not own the desktop portal name");
     if (event.interface == settings) settings_method(event);
-    else screencast_method(event);
+    else if (event.interface == app_chooser || event.interface == access) dialog_method(event);
+    else if (event.interface == request_interface || event.interface == session_interface) {
+        const bool request = event.interface == request_interface;
+        for (std::size_t i = 0; i < sessions.size(); ++i) {
+            if ((request ? sessions[i].request_path : sessions[i].path) == event.path) {
+                require(bus.reply(event.id, {}));
+                close_session(i, 1);
+                return;
+            }
+        }
+        for (std::size_t i = 0; i < dialogs.size(); ++i) {
+            if (dialogs[i].path == event.path) {
+                require(bus.reply(event.id, {}));
+                (void)close_dialog(i, 1);
+                return;
+            }
+        }
+        throw std::runtime_error("portal handle is closed");
+    } else screencast_method(event);
 }
 
 void Portal::control_method(const dbus::Event& event) {
@@ -333,7 +537,16 @@ void Portal::control_method(const dbus::Event& event) {
     }
     if (!attached) throw std::runtime_error("UI must attach first");
     if (event.member == "Snapshot") { require(bus.reply(event.id, snapshot())); return; }
+    if (event.member == "Respond") { respond(event); return; }
     const auto token = integer(args[0]);
+    if (event.member == "Close") {
+        const auto dialog = std::ranges::find(dialogs, token, &PortalDialog::token);
+        if (dialog != dialogs.end()) {
+            require(bus.reply(event.id, {}));
+            (void)close_dialog(static_cast<std::size_t>(dialog - dialogs.begin()), 1);
+            return;
+        }
+    }
     const auto found = std::ranges::find(sessions, token, &PortalSession::token);
     if (found == sessions.end()) throw std::runtime_error("portal request is no longer active");
     auto& session = *found;
@@ -389,30 +602,49 @@ void Portal::settings_method(const dbus::Event& event) {
     require(bus.reply(event.id, {{"a{sa{sv}}", std::move(namespaces)}}));
 }
 
-void Portal::screencast_method(const dbus::Event& event) {
+void Portal::dialog_method(const dbus::Event& event) {
     const auto& args = event.arguments;
-    if (event.interface == request_interface || event.interface == session_interface) {
-        const bool request = event.interface == request_interface;
-        const auto found = std::ranges::find_if(sessions, [&](const auto& session) {
-            return (request ? session.request_path : session.path) == event.path;
-        });
-        if (found == sessions.end()) throw std::runtime_error("session is closed");
+    if (event.member == "UpdateChoices") {
+        const auto found = std::ranges::find(dialogs, string(args[0]), &PortalDialog::path);
+        if (found == dialogs.end() || found->kind != PortalDialog::Kind::application)
+            throw std::runtime_error("application request is no longer active");
+        auto next = application_choices(args[1]);
+        if (found->revision == UINT64_MAX) throw std::runtime_error("portal request revisions exhausted");
         require(bus.reply(event.id, {}));
-        close_session(static_cast<std::size_t>(found - sessions.begin()), 1);
+        found->applications = std::move(next);
+        ++found->revision; changed = true;
         return;
     }
-    assert(event.interface == screencast);
-    const auto& request_path = string(args[0]);
+    if (dialogs.size() >= 16 || next_token == UINT64_MAX) throw std::runtime_error("portal dialog capacity reached");
+    PortalDialog dialog(event);
+    dialog.token = ++next_token;
+    require(bus.export_interface(dialog.path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+    dialogs.push_back(std::move(dialog));
+    changed = true;
+}
+
+void Portal::respond(const dbus::Event& event) {
+    const auto& args = event.arguments;
+    const auto found = std::ranges::find(dialogs, integer(args[0]), &PortalDialog::token);
+    if (found == dialogs.end()) throw std::runtime_error("portal dialog is no longer active");
+    if (integer(args[1]) != found->revision) throw std::runtime_error("portal dialog response is stale");
+    const auto code = integer(args[2]);
+    if (code > 2) throw std::runtime_error("invalid portal response code");
+    auto results = code == 0 ? found->results(args[3]) : dictionary({});
+    require(close_dialog(static_cast<std::size_t>(found - dialogs.begin()), static_cast<std::uint32_t>(code), std::move(results)));
+    require(bus.reply(event.id, {}));
+}
+
+void Portal::screencast_method(const dbus::Event& event) {
+    const auto& args = event.arguments;
     const auto& session_path = string(args[1]);
     const auto& app = string(args[2]);
-    if (!request_path.starts_with("/org/freedesktop/portal/desktop/request/") ||
-        !session_path.starts_with("/org/freedesktop/portal/desktop/session/") ||
-        request_path.size() > 1024 || session_path.size() > 1024 || app.size() > 255)
-        throw std::runtime_error("invalid portal request identity");
     const auto found = std::ranges::find(sessions, session_path, &PortalSession::path);
     if (event.member == "CreateSession") {
-        if (found != sessions.end() || sessions.size() >= 8 || next_token == UINT64_MAX)
-            throw std::runtime_error("session already exists or portal capacity reached");
+        if (!session_path.starts_with("/org/freedesktop/portal/desktop/session/") ||
+            session_path.size() > 1024 || app.size() > 255)
+            throw std::runtime_error("invalid portal session identity");
+        if (sessions.size() >= 8 || next_token == UINT64_MAX) throw std::runtime_error("portal session capacity reached");
         PortalSession session;
         session.path = session_path; session.app = app; session.token = ++next_token;
         session.deadline = Clock::now() + request_timeout;
@@ -429,18 +661,9 @@ void Portal::screencast_method(const dbus::Event& event) {
         if (session.phase != PortalSession::Phase::created) throw std::runtime_error("sources already selected");
         std::uint32_t source_types = 1, cursor_mode = 1;
         bool multiple = false;
-        for (const auto& entry : items(args[3])) {
-            const auto& pair = items(entry);
-            const auto& name = string(pair[0]);
-            const auto& value = items(pair[1]).front();
-            if (name == "types" || name == "cursor_mode") {
-                if (value.signature != "u") throw std::runtime_error("portal source and cursor modes require unsigned integers");
-                (name == "types" ? source_types : cursor_mode) = static_cast<std::uint32_t>(integer(value));
-            } else if (name == "multiple") {
-                if (value.signature != "b") throw std::runtime_error("portal multiple selection requires a boolean");
-                multiple = std::get<bool>(value.data);
-            }
-        }
+        if (const auto* value = option(args[3], "types", "u")) source_types = static_cast<std::uint32_t>(integer(*value));
+        if (const auto* value = option(args[3], "cursor_mode", "u")) cursor_mode = static_cast<std::uint32_t>(integer(*value));
+        if (const auto* value = option(args[3], "multiple", "b")) multiple = std::get<bool>(value->data);
         if (!source_types || (source_types & ~types) || (cursor_mode != 1 && cursor_mode != 2)) {
             require(bus.reply(event.id, response(2)));
             close_session(static_cast<std::size_t>(found - sessions.begin())); return;
@@ -450,6 +673,9 @@ void Portal::screencast_method(const dbus::Event& event) {
         session.phase = PortalSession::Phase::selected; changed = true; return;
     }
     if (session.phase != PortalSession::Phase::selected) throw std::runtime_error("session is not ready to start");
+    const auto& request_path = string(args[0]);
+    if (!request_path.starts_with("/org/freedesktop/portal/desktop/request/") || request_path.size() > 1024)
+        throw std::runtime_error("invalid portal request identity");
     if (string(args[3]).size() > 1024) throw std::runtime_error("parent window identifier exceeds limit");
     std::string parent = string(args[3]), request_object = request_path;
     require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
@@ -490,6 +716,7 @@ void read_portal(Portal& portal, const WaitSet& wait) {
             case dbus::EventKind::signal:
                 if (string(event.arguments[0]) == frontend_name) {
                     while (!portal.sessions.empty()) portal.close_session(0);
+                    while (!portal.dialogs.empty()) (void)portal.close_dialog(0);
                     portal.frontend = string(event.arguments[2]);
                 } else {
                     portal.ui_owner = string(event.arguments[2]); portal.attached = false;
@@ -498,6 +725,8 @@ void read_portal(Portal& portal, const WaitSet& wait) {
             case dbus::EventKind::expired:
                 for (std::size_t i = portal.sessions.size(); i-- > 0;)
                     if (portal.sessions[i].request == event.id) portal.close_session(i);
+                for (std::size_t i = portal.dialogs.size(); i-- > 0;)
+                    if (portal.dialogs[i].request == event.id) (void)portal.close_dialog(i);
                 break;
             case dbus::EventKind::method:
                 try { portal.method(event); }

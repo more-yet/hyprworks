@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.4.2 LANGUAGES CXX)
+project(hyprworks VERSION 0.4.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
@@ -19,7 +19,7 @@ option(HYPRWORKS_BUILD_TRAY "Enable native StatusNotifier and D-Bus menus throug
 option(HYPRWORKS_BUILD_DESKTOP "Enable XDG desktop entries through GIO" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_AUDIO "Enable native audio through libpulse" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_POLKIT "Enable native Polkit authentication through libpolkit-agent" ${PROJECT_IS_TOP_LEVEL})
-cmake_dependent_option(HYPRWORKS_BUILD_PORTAL "Enable Settings and ScreenCast portals with PipeWire streaming"
+cmake_dependent_option(HYPRWORKS_BUILD_PORTAL "Enable desktop portal backends with PipeWire streaming"
     ${PROJECT_IS_TOP_LEVEL} "HYPRWORKS_BUILD_GUI;HYPRWORKS_BUILD_LUA;HYPRWORKS_BUILD_DBUS" OFF)
 option(HYPRWORKS_BUILD_TESTS "Build core lifecycle and concurrency checks" OFF)
 
@@ -154,6 +154,9 @@ if(HYPRWORKS_BUILD_LUA)
         pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
         set(GUI_PROTOCOLS
             "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml"
+            "${WAYLAND_PROTOCOLS_DIR}/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml"
+            "${WAYLAND_PROTOCOLS_DIR}/staging/xdg-activation/xdg-activation-v1.xml"
+            "${WAYLAND_PROTOCOLS_DIR}/staging/xdg-dialog/xdg-dialog-v1.xml"
             "${WAYLAND_PROTOCOLS_DIR}/unstable/xdg-output/xdg-output-unstable-v1.xml"
             "${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml"
             "${WAYLAND_PROTOCOLS_DIR}/staging/fractional-scale/fractional-scale-v1.xml"
@@ -183,7 +186,11 @@ if(HYPRWORKS_BUILD_LUA)
             src/gui/images.cpp src/gui/icons.cpp src/gui/windows.cpp)
         target_compile_definitions(hyprworks-lua PRIVATE HYPRWORKS_HAS_GUI)
         if(HYPRWORKS_BUILD_TESTS)
-            add_executable(hyprworks-gui-core tests/gui_core.cpp)
+            add_executable(hyprworks-gui-core tests/gui_core.cpp
+                "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-protocol.c"
+                "${CMAKE_CURRENT_BINARY_DIR}/xdg-foreign-unstable-v2-protocol.c"
+                "${CMAKE_CURRENT_BINARY_DIR}/xdg-activation-v1-protocol.c"
+                "${CMAKE_CURRENT_BINARY_DIR}/xdg-dialog-v1-protocol.c")
             target_link_libraries(hyprworks-gui-core PRIVATE hyprworks-lua ${HYPRWORKS_LUA_LIBRARIES})
             target_include_directories(hyprworks-gui-core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
             target_compile_definitions(hyprworks-gui-core PRIVATE HYPRWORKS_HAS_GUI)

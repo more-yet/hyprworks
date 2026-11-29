@@ -59,6 +59,27 @@ struct PortalAppearance {
     dbus::Body values() const;
 };
 
+struct PortalChoice {
+    struct Option { std::string id, label; };
+    std::string id, label, initial;
+    std::vector<Option> options;
+    bool accepts(std::string_view value) const;
+};
+
+struct PortalDialog {
+    enum class Kind { application, access } kind = Kind::application;
+    std::uint64_t token = 0, revision = 1, request = 0;
+    std::string path, app, parent, title, subtitle, body;
+    std::string last_choice, content_type, uri, filename, activation_token;
+    std::string deny_label, grant_label, icon;
+    bool modal = true;
+    std::vector<std::string> applications;
+    std::vector<PortalChoice> choices;
+    explicit PortalDialog(const dbus::Event& event);
+    dbus::Value snapshot() const;
+    dbus::Value results(const dbus::Value& input) const;
+};
+
 struct Portal {
     Gui& gui;
     dbus::Connection bus;
@@ -71,6 +92,7 @@ struct Portal {
     bool changed = true, name_requested = false, pipewire_failed = false, attached = false;
     std::vector<PortalSource> sources;
     std::vector<PortalSession> sessions;
+    std::vector<PortalDialog> dialogs;
     PortalAppearance appearance;
     unsigned appearance_changed = 0;
     pw_loop* loop = nullptr;
@@ -81,12 +103,16 @@ struct Portal {
     ~Portal();
     void connect_pipewire();
     void close_session(std::size_t index, std::uint32_t response = 2, std::string_view error = {});
+    std::expected<void, std::string> close_dialog(std::size_t index, std::uint32_t response = 2,
+        dbus::Value results = {"a{sv}", dbus::Body{}});
     void refresh_sources();
     dbus::Body snapshot() const;
     void method(const dbus::Event& event);
     void control_method(const dbus::Event& event);
     void settings_method(const dbus::Event& event);
     void screencast_method(const dbus::Event& event);
+    void dialog_method(const dbus::Event& event);
+    void respond(const dbus::Event& event);
 };
 
 void register_portal(lua_State* lua);

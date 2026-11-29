@@ -309,6 +309,86 @@ static void capture_lifetimes() {
     lua_close(state.lua);
 }
 
+static void dialog_lifetimes() {
+    InvocationState state;
+    state.lua = luaL_newstate();
+    assert(state.lua);
+    *static_cast<InvocationState**>(lua_getextraspace(state.lua)) = &state;
+    luaL_openlibs(state.lua);
+    state.gui = std::make_unique<Gui>(state);
+    auto& gui = *state.gui;
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
+    gui.display = wl_display_connect_to_fd(sockets[0]);
+    assert(gui.display);
+    auto* registry = wl_display_get_registry(gui.display);
+    gui.compositor = static_cast<wl_compositor*>(wl_registry_bind(registry, 1, &wl_compositor_interface, 4));
+    gui.shell = static_cast<xdg_wm_base*>(wl_registry_bind(registry, 2, &xdg_wm_base_interface, 3));
+    gui.importer = static_cast<zxdg_importer_v2*>(wl_registry_bind(registry, 3, &zxdg_importer_v2_interface, 1));
+    gui.activation = static_cast<xdg_activation_v1*>(wl_registry_bind(registry, 4, &xdg_activation_v1_interface, 1));
+    gui.dialogs = static_cast<xdg_wm_dialog_v1*>(wl_registry_bind(registry, 5, &xdg_wm_dialog_v1_interface, 1));
+    lua_newtable(state.lua); register_surfaces(state.lua); lua_setglobal(state.lua, "hw");
+    const auto script = [&](const char* source) { run_script(state.lua, source); };
+    script(R"(
+        surface = assert(hw.window {width = 100, height = 100, parent_window = "wayland:parent", modal = true})
+        assert(surface:activation_token("org.test.Chosen", function(token, err)
+            assert(token == "one-shot" and not err)
+            delivered = true
+            surface:close()
+        end))
+        assert(not surface:activation_token("", function() error("duplicate token callback") end))
+    )");
+    auto& surface = *gui.surfaces[0];
+    assert(surface.imported_parent && surface.dialog && surface.activation);
+    const auto imported = *reinterpret_cast<const zxdg_imported_v2_listener*>(
+        wl_proxy_get_listener(reinterpret_cast<wl_proxy*>(surface.imported_parent)));
+    imported.destroyed(&surface, surface.imported_parent);
+    assert(!surface.imported_parent);
+    auto* token = surface.activation.get();
+    const auto listener = *reinterpret_cast<const xdg_activation_token_v1_listener*>(
+        wl_proxy_get_listener(reinterpret_cast<wl_proxy*>(token->native)));
+    listener.done(token, token->native, "one-shot");
+    assert(!token->native);
+    assert(dispatch_activation(surface) == 0 && surface.closed && !surface.activation);
+    script("assert(delivered)");
+    retire_surface(gui.surfaces[0]);
+
+    script(R"(
+        surface = assert(hw.window {width = 100, height = 100})
+        assert(surface:activation_token("", function(token, err)
+            assert(not token and err:find("timed out", 1, true))
+            assert(surface:activation_token("", function() error("cancelled callback") end))
+        end))
+    )");
+    auto& next = *gui.surfaces[0];
+    next.activation->deadline = Clock::time_point::min();
+    assert(dispatch_activation(next) == 0 && next.activation && next.activation->native);
+    script("surface:close(); collectgarbage('collect')");
+    assert(!next.activation);
+    assert(dispatch_activation(next) == 0);
+    retire_surface(gui.surfaces[0]);
+
+    // Registry allocation can finalize and close the surface before token admission.
+    script(R"(
+        surface = assert(hw.window {width = 100, height = 100})
+        local requested, entered = surface.activation_token, false
+        collectgarbage("stop")
+        do local pending = setmetatable({}, {__gc = function() surface:close() end}) end
+        debug.sethook(function(event)
+            if event == "call" and debug.getinfo(2, "f").func == requested then entered = true
+            elseif entered and event == "return" and debug.getinfo(3, "f").func == requested then
+                debug.sethook()
+                collectgarbage("collect")
+            end
+        end, "cr")
+        assert(not surface:activation_token("", function() error("closed surface callback") end))
+        collectgarbage("restart")
+    )");
+    assert(!gui.surfaces[0]->activation && gui.surfaces[0]->closed);
+    wl_registry_destroy(registry);
+    close_gui(gui); close(sockets[1]); lua_close(state.lua);
+}
+
 static void clipboard_transport() {
     InvocationState state;
     state.lua = luaL_newstate();
@@ -861,5 +941,5 @@ static void surface_safety() {
 
 int main(int argc, char**) {
     if (argc > 1) image_worker();
-    else { surface_safety(); capture_lifetimes(); clipboard_transport(); }
+    else { surface_safety(); capture_lifetimes(); dialog_lifetimes(); clipboard_transport(); }
 }

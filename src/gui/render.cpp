@@ -534,6 +534,10 @@ void render(Surface& surface) {
     buffer->busy = true; surface.dirty = false;
     wl_surface_commit(surface.native);
     surface.mapped = true;
+    if (!surface.activation_token.empty()) {
+        xdg_activation_v1_activate(gui.activation, surface.activation_token.c_str(), surface.native);
+        surface.activation_token.clear();
+    }
     surface.waiting_buffer = false;
 }
 

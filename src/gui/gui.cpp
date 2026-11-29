@@ -88,6 +88,9 @@ const wl_registry_listener registry_listener{
             if (bind(gui.shell, xdg_wm_base_interface, 6, 3))
                 xdg_wm_base_add_listener(gui.shell, &shell_listener, &gui);
             bind(gui.layers, zwlr_layer_shell_v1_interface, 4, 4);
+            bind(gui.importer, zxdg_importer_v2_interface, 1);
+            bind(gui.activation, xdg_activation_v1_interface, 1);
+            bind(gui.dialogs, xdg_wm_dialog_v1_interface, 1);
             bind(gui.viewporter, wp_viewporter_interface, 1);
             bind(gui.fractions, wp_fractional_scale_manager_v1_interface, 1);
             bind(gui.cursors, wp_cursor_shape_manager_v1_interface, 1);
@@ -240,7 +243,11 @@ int capabilities(lua_State* lua) {
     const bool layer = gui.layers, fraction = gui.fractions && gui.viewporter, ime = gui.text_input, clipboard = gui.data, grab = gui.focus_grabs;
     const bool logical = gui.output_manager;
     const bool workspace_capture = gui.capture_manager && gui.workspace_capture_manager && gui.capture_workspaces;
-    lua_createtable(lua, 0, 7);
+    const bool external_parent = gui.importer, activation = gui.activation, modal = gui.dialogs;
+    lua_createtable(lua, 0, 10);
+    lua_pushboolean(lua, external_parent); lua_setfield(lua, -2, "external_parent");
+    lua_pushboolean(lua, activation); lua_setfield(lua, -2, "activation");
+    lua_pushboolean(lua, modal); lua_setfield(lua, -2, "modal");
     lua_pushboolean(lua, workspace_capture); lua_setfield(lua, -2, "workspace_capture");
     lua_pushboolean(lua, layer); lua_setfield(lua, -2, "layer_shell");
     lua_pushboolean(lua, fraction); lua_setfield(lua, -2, "fractional_scale");
@@ -314,6 +321,9 @@ void close_gui(Gui& gui) noexcept {
     if (gui.fractions) wp_fractional_scale_manager_v1_destroy(gui.fractions);
     if (gui.viewporter) wp_viewporter_destroy(gui.viewporter);
     if (gui.layers) zwlr_layer_shell_v1_destroy(gui.layers);
+    if (gui.importer) zxdg_importer_v2_destroy(gui.importer);
+    if (gui.activation) xdg_activation_v1_destroy(gui.activation);
+    if (gui.dialogs) xdg_wm_dialog_v1_destroy(gui.dialogs);
     if (gui.shell) xdg_wm_base_destroy(gui.shell);
     gui.buffers.clear();
     if (gui.shm) wl_shm_destroy(gui.shm);
@@ -342,6 +352,8 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
     if (gui.event_count || gui.outputs_pending || gui.focus_pending) wait.due(Clock::time_point::min());
     for (const auto& seat : gui.seats) wait.due(seat->repeat_at);
     for (const auto& surface : gui.surfaces) if (surface) {
+        if (surface->activation)
+            wait.due(surface->activation->native ? surface->activation->deadline : Clock::time_point::min());
         if (surface->closed || surface->close_pending || (surface->configured && surface->configure_pending) || surface->grab_pending ||
             (surface->mapped && surface->popup_reposition_pending) ||
             (surface->dirty && surface->configured && !surface->frame && !surface->waiting_buffer))
@@ -420,6 +432,8 @@ int dispatch_gui(Gui& gui) {
         if (surface && surface->close_pending && dispatch_close(*surface) < 0) return -1;
     for (auto& surface : gui.surfaces) {
         if (!surface || surface->closed) continue;
+        if (dispatch_activation(*surface) < 0) return -1;
+        if (surface->closed) continue;
         if (surface->configured && std::exchange(surface->configure_pending, false) &&
             notify_surface(*surface, surface->on_configure) < 0) return -1;
         if (surface->closed) continue;

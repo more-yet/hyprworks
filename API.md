@@ -66,6 +66,25 @@ Elements accept `accessibility = {name, description, hidden, role}`. Roles are
 role from the element kind. `element:accessibility()` returns effective metadata,
 inherited visibility and control state.
 
+### External windows and activation
+
+`hw.window` accepts optional `parent_window = "wayland:HANDLE"`, `modal = true`
+and `activation_token = "TOKEN"` hints. It applies the hints supported by the
+compositor. `hw.capabilities()` exposes `external_parent`, `modal` and `activation`.
+The compositor controls placement, modality and focus.
+
+`surface:state()` reports the live `external_parent` import and applied `modal`
+hint. Parent withdrawal clears the relationship and schedules `on_configure`.
+`window:activate(token)` requests focus; a token supplied before mapping is
+submitted after the first buffer commit.
+
+Call `surface:activation_token(app_id, callback)` to obtain a token for another
+application. The runtime includes the requesting surface and, during an input
+callback, that event's seat and serial. An empty app ID leaves the target open.
+One request may be pending per surface, with a five-second deadline.
+`callback(token, error)` delivers completion once. Keep the surface open until
+the callback forwards the token; closing the surface cancels delivery.
+
 ## Native state and operations
 
 Observers such as `hw.audio()`, `hw.upower()` and `hw.hyprland.workspaces()`
@@ -145,16 +164,14 @@ admission. Observe `on_status` for transport failure and release client state.
 
 ### Desktop portals
 
-Start the persistent backend with `assert(hw.portal {max_fps = 30})`.
-The shell owns `org.hyprworks.PortalUI` and attaches when the backend is available.
+Start the backend with `assert(hw.portal {max_fps = 30})`. It owns
+`org.freedesktop.impl.portal.desktop.hyprworks` and accepts protocol calls from
+the current owner of `org.freedesktop.portal.Desktop`. The desktop portal
+frontend owns the application-facing API, permission policy and application launch.
 
-The backend owns `org.freedesktop.impl.portal.desktop.hyprworks` and implements
-`org.freedesktop.impl.portal.ScreenCast` version 3:
-monitor and window selection, single or multiple sources, and hidden or
-embedded cursors. `xdg-desktop-portal` owns the application-facing API and
-returns a permission-scoped PipeWire remote to applications. The backend
-accepts protocol methods from that frontend's current unique bus owner.
-Sessions use explicit selection for each start.
+The shell owns `org.hyprworks.PortalUI`. Subscribe to `Changed`, then `Attach`
+when the backend becomes available. Attachment publishes appearance and returns
+one snapshot containing the source revision, sessions, sources and pending dialogs.
 
 The Settings backend provides `Read`, `ReadAll` and `SettingChanged` for four keys
 in `org.freedesktop.appearance`:
@@ -166,39 +183,78 @@ in `org.freedesktop.appearance`:
 | `contrast` | `u` | 0: no preference, 1: higher contrast |
 | `reduced-motion` | `u` | 0: no preference, 1: reduced motion |
 
-The shell supplies its resolved preferences in `Attach` and receives the current
-source and session snapshot. The backend retains appearance across shell reloads
-and frontend reconnections. A backend restart makes the shell reattach.
+The backend retains appearance across shell reloads and frontend reconnections.
 Initial values are no preference and an unset accent. Changed keys emit signals.
-`ReadAll` accepts exact namespaces or trailing `*`, with an empty array or empty
-string matching all.
+`ReadAll` accepts exact namespaces or trailing `*`; an empty array or string matches all.
 `Read` returns `org.freedesktop.portal.Error.NotFound` for unknown namespaces or keys.
 
-The shell's selector uses the backend's `org.hyprworks.Portal` control interface
+The authored UI uses the backend's `org.hyprworks.Portal` control interface
 at `/org/freedesktop/portal/desktop`:
 
 | Method | Input → output |
 |---|---|
-| `Attach` | `u(ddd)uu`: color scheme, accent RGB, contrast, reduced motion → `taa{sv}aa{sv}`: source revision, sessions, sources |
+| `Attach` | `u(ddd)uu`: color scheme, accent RGB, contrast, reduced motion → `taa{sv}aa{sv}aa{sv}`: source revision, sessions, sources, dialogs |
 | `Snapshot` | `""` → the same snapshot, after attaching |
 | `Choose` | `ttas`: session ID, source revision, source IDs |
-| `Close` | `t`: session ID; cancels a pending request or stops streaming |
+| `Close` | `t`: session or dialog ID; cancels a pending request or stops streaming |
+| `Respond` | `ttua{sv}`: dialog ID, dialog revision, response code, results |
 
-Session dictionaries contain `id` (`t`), `app_id`, `parent_window`, `phase`,
-`types` and `multiple`. Source dictionaries contain `id`, `title`, `app_id` and `type`.
-`parent_window` is forwarded to the selector as metadata.
-`Changed` schedules a fresh snapshot; `Failed(ts)` identifies a session and its
-failure message. Signals target the attached selector. Only the current owner
-of the UI name can attach or submit decisions. Session IDs survive shell
-reconnection; source revisions reject obsolete selections.
+`Changed` schedules a fresh `Snapshot`; `Failed(ts)` identifies a session and its
+failure message. Signals and decisions belong to the attached UI owner.
+IDs survive UI reconnection; revisions bind decisions to the displayed choices.
+`parent_window` can be passed directly to `hw.window`.
 
-`Request.Close`, `Session.Close`, frontend disappearance, source removal and
-invocation shutdown close sessions. Pending interactions expire after three
-minutes; stream startup has a ten-second deadline.
+#### ScreenCast
 
-Each invocation supports eight sessions and eight captures, with up to four
-sources per selection. `max_fps` accepts 1–60. Streams deliver BGRA frames within
-4096×4096 and renegotiate dimensions when the source resizes.
+ScreenCast version 3 provides monitor and window capture, single or multiple
+selection, and hidden or embedded cursors. Session dictionaries contain `id` (`t`),
+`app_id`, `parent_window`, `phase`, `types` and `multiple`. Source dictionaries
+contain `id`, `title`, `app_id` and `type`. Each start requires explicit selection.
+
+The frontend returns a permission-scoped PipeWire remote. Streams deliver BGRA
+frames within 4096×4096 and renegotiate dimensions on resize. `max_fps` accepts
+1–60. Each invocation supports eight sessions and captures, with up to four
+sources per selection. Snapshots publish up to 512 sources within a 2 MiB metadata budget.
+Closing, caller departure, source loss and shutdown release sessions and streams.
+Pending requests expire after three minutes; stream startup has a ten-second deadline.
+
+#### AppChooser and Access
+
+AppChooser version 2 implements `ChooseApplication` and `UpdateChoices`; Access
+implements `AccessDialog`. The snapshot's fourth value contains pending dialog
+dictionaries:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id`, `revision` | `t` | Request identity and decision revision |
+| `kind` | `s` | `application` or `access` |
+| `app_id`, `parent_window` | `s` | Requesting application and parent identifier |
+| `options` | `a{sv}` | Recognized, validated options; `modal` always present |
+| `applications` | `as` | AppChooser application IDs |
+| `title`, `subtitle`, `body` | `s` | Access text |
+
+AppChooser options are `last_choice`, `content_type`, `uri`, `filename`,
+`activation_token` (strings) and `modal` (boolean). Resolve IDs against
+`hw.desktop_entries()` entries, including entries with `visible = false`.
+Portal IDs use the desktop filename stem. `UpdateChoices` replaces the offered
+applications and advances the dialog revision.
+
+Access options are `deny_label`, `grant_label`, `icon` (strings), `modal` (boolean)
+and `choices` (`a(ssa(ss)s)`). Each choice contains an ID, label, option ID/label
+pairs and initial option ID. An empty options array denotes a boolean choice
+using `"true"`/`"false"`; an empty initial ID leaves the initial selection to the UI.
+
+`Respond` codes are 0 (accepted), 1 (cancelled/denied), and 2 (other failure).
+Accepted AppChooser results require `choice` (`s`) from the current application
+list and may include `activation_token` (`s`). Access results supply `choices`
+(`a(ss)`) with a valid ID/value pair for each offered choice. Admission consumes
+the recognized fields; completion projects results onto the offered choices.
+Extra fields and selections are ignored.
+
+A decision validates before replying once and retiring the request. Failed
+admission leaves it pending. UI reconnection preserves requests; `Request.Close`,
+UI `Close`, frontend departure and the three-minute deadline retire them.
+Each invocation holds up to 16 dialogs.
 
 ### Interactive children
 

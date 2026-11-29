@@ -89,6 +89,11 @@ void clear_elements(lua_State* lua, std::vector<Element>& elements) {
 
 Surface::Surface(Gui& owner) : gui(&owner), id(++owner.next_surface) {}
 
+ActivationRequest::~ActivationRequest() {
+    if (native) xdg_activation_token_v1_destroy(native);
+    unref(gui.owner.lua, callback);
+}
+
 Surface::~Surface() {
     if (native && parent) {
         auto& root = root_surface(*this);
@@ -98,6 +103,9 @@ Surface::~Surface() {
         }
     }
     if (frame) wl_callback_destroy(frame);
+    activation.reset();
+    if (imported_parent) zxdg_imported_v2_destroy(imported_parent);
+    if (dialog) xdg_dialog_v1_destroy(dialog);
     if (popup) xdg_popup_destroy(popup);
     if (toplevel) xdg_toplevel_destroy(toplevel);
     if (xdg) xdg_surface_destroy(xdg);
@@ -120,6 +128,7 @@ void retire_surface(std::unique_ptr<Surface>& slot) {
 
 void close_surface(Surface& surface) {
     if (surface.closed) return;
+    surface.activation.reset();
     cancel_surface_input(surface);
     surface.closed = true;
     surface.gui->focus_pending = true;
@@ -960,22 +969,47 @@ const hyprland_focus_grab_v1_listener grab_listener{
 
 enum class SurfaceRole { window, layer, popup };
 
+const zxdg_imported_v2_listener imported_listener{
+    .destroyed = [](void* data, zxdg_imported_v2*) {
+        auto& surface = *static_cast<Surface*>(data);
+        zxdg_imported_v2_destroy(std::exchange(surface.imported_parent, nullptr));
+        surface.configure_pending = true;
+    }
+};
+
+const xdg_activation_token_v1_listener activation_listener{
+    .done = [](void* data, xdg_activation_token_v1*, const char* token) {
+        auto& request = *static_cast<ActivationRequest*>(data);
+        protocol(request.gui, [&] {
+            const auto size = strnlen(token, max_text + 1);
+            if (size > max_text) throw std::runtime_error("activation token exceeds limit");
+            request.token.assign(token, size);
+            xdg_activation_token_v1_destroy(std::exchange(request.native, nullptr));
+        });
+    }
+};
+
 template<SurfaceRole role>
 int create_surface(lua_State* lua) {
     auto& gui = gui_state(lua);
     luaL_checktype(lua, 1, LUA_TTABLE);
     auto surface = std::make_unique<Surface>(gui);
-    std::string title, app_id, output;
+    std::string title, app_id, output, parent_window;
     int width = 0, height = 0, x = 0, y = 0;
     int edge = 0, layer = 0, keyboard = 0, exclusive_zone = 0, margin = 0;
-    bool exclusive = false, grab = false;
+    bool exclusive = false, grab = false, modal = false;
     lua_pushvalue(lua, 1);
     if (protected_call(lua, [&](lua_State* lua) {
         if constexpr (role != SurfaceRole::layer) {
             width = static_cast<int>(integer_field(lua, 2, "width", std::nullopt, 1));
             height = static_cast<int>(integer_field(lua, 2, "height", std::nullopt, 1));
         }
-        if constexpr (role == SurfaceRole::window) text_field(lua, 2, "title", title, 256);
+        if constexpr (role == SurfaceRole::window) {
+            text_field(lua, 2, "title", title, 256);
+            if (gui.importer) text_field(lua, 2, "parent_window", parent_window, 4096);
+            if (gui.activation) text_field(lua, 2, "activation_token", surface->activation_token);
+            if (gui.dialogs) modal = boolean_field(lua, 2, "modal", false);
+        }
         if constexpr (role != SurfaceRole::popup) text_field(lua, 2, "app_id", app_id, 256);
         if constexpr (role == SurfaceRole::layer) text_field(lua, 2, "output", output, 256);
         callback_field(lua, 2, "on_configure", surface->on_configure);
@@ -1072,6 +1106,17 @@ int create_surface(lua_State* lua) {
             if (!surface->toplevel) throw std::runtime_error("cannot create toplevel");
             xdg_toplevel_add_listener(surface->toplevel, &toplevel_listener, surface.get());
             xdg_toplevel_set_title(surface->toplevel, title.c_str()); xdg_toplevel_set_app_id(surface->toplevel, app_id.c_str());
+            if (gui.importer && parent_window.starts_with("wayland:")) {
+                surface->imported_parent = zxdg_importer_v2_import_toplevel(gui.importer, parent_window.c_str() + 8);
+                if (!surface->imported_parent) throw std::runtime_error("cannot import parent window");
+                zxdg_imported_v2_add_listener(surface->imported_parent, &imported_listener, surface.get());
+                zxdg_imported_v2_set_parent_of(surface->imported_parent, surface->native);
+            }
+            if (gui.dialogs && modal) {
+                surface->dialog = xdg_wm_dialog_v1_get_xdg_dialog(gui.dialogs, surface->toplevel);
+                if (!surface->dialog) throw std::runtime_error("cannot create modal window hint");
+                xdg_dialog_v1_set_modal(surface->dialog);
+            }
         } else {
             surface->popup_placement = {x, y, width, height};
         }
@@ -1094,6 +1139,50 @@ int surface_close(lua_State* lua) {
     lua_pushboolean(lua, true); return 1;
 }
 
+int activate(lua_State* lua) {
+    auto& gui = gui_state(lua);
+    const auto identity = handle(lua, 1, surface_type);
+    std::size_t size;
+    const char* token = check_string(lua, 2, &size);
+    if (!size || size > max_text || std::string_view(token, size).contains('\0'))
+        throw std::runtime_error("invalid activation token");
+    auto& surface = live_surface(gui, identity);
+    if (surface.close_pending) throw std::runtime_error("surface is closing");
+    if (!surface.toplevel || !gui.activation) throw std::runtime_error("window activation is unavailable");
+    if (surface.mapped) xdg_activation_v1_activate(gui.activation, token, surface.native);
+    else surface.activation_token.assign(token, size);
+    lua_pushboolean(lua, true); return 1;
+}
+
+int request_activation(lua_State* lua) {
+    auto& gui = gui_state(lua);
+    const auto identity = handle(lua, 1, surface_type);
+    std::size_t size;
+    const char* app_id = check_string(lua, 2, &size);
+    if (size > 255 || std::string_view(app_id, size).contains('\0')) throw std::runtime_error("invalid activation app ID");
+    luaL_checktype(lua, 3, LUA_TFUNCTION);
+    auto request = std::make_unique<ActivationRequest>(gui);
+    lua_pushvalue(lua, 3);
+    if (protected_call(lua, [&](lua_State* lua) {
+        request->callback = luaL_ref(lua, LUA_REGISTRYINDEX); return 0;
+    }, 0, 0, 1) < 0) return -1;
+    auto& surface = live_surface(gui, identity);
+    if (surface.close_pending) throw std::runtime_error("surface is closing");
+    if (!gui.activation) throw std::runtime_error("activation tokens are unavailable");
+    if (surface.activation) throw std::runtime_error("surface already has a pending activation token");
+    request->native = xdg_activation_v1_get_activation_token(gui.activation);
+    if (!request->native) throw std::runtime_error("cannot create activation token");
+    xdg_activation_token_v1_add_listener(request->native, &activation_listener, request.get());
+    xdg_activation_token_v1_set_surface(request->native, surface.native);
+    if (size) xdg_activation_token_v1_set_app_id(request->native, app_id);
+    if (gui.event_seat && gui.event_serial && gui.event_surface == surface.id)
+        xdg_activation_token_v1_set_serial(request->native, gui.event_serial, gui.event_seat->native);
+    xdg_activation_token_v1_commit(request->native);
+    request->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    surface.activation = std::move(request);
+    lua_pushboolean(lua, true); return 1;
+}
+
 int surface_state(lua_State* lua) {
     auto& gui = gui_state(lua); const auto identity = handle(lua, 1, surface_type);
     auto* surface = find_surface(gui, identity.surface);
@@ -1104,13 +1193,14 @@ int surface_state(lua_State* lua) {
     const auto focus = surface ? surface_focus(*surface) : SurfaceFocus{};
     const bool closing = surface && surface->close_pending;
     const bool mapped = surface && surface->mapped;
+    const bool external_parent = surface && surface->imported_parent, modal = surface && surface->dialog;
     const bool grabbed = surface && root_surface(*surface).grab;
     const auto entered_outputs = surface ? surface->outputs : std::vector<std::uint32_t>{};
     const auto output = surface ? surface->output : 0;
     const char* reason = surface ? surface->close_reason : nullptr;
     const Handle focused{identity.surface, surface ? surface->revision : 0, surface ? surface->focused : -1};
     return protected_call(lua, [&](lua_State* lua) {
-        lua_createtable(lua, 0, positioned ? 16 : 14);
+        lua_createtable(lua, 0, positioned ? 18 : 16);
         lua_pushboolean(lua, !surface); lua_setfield(lua, -2, "closed");
         lua_pushboolean(lua, configured); lua_setfield(lua, -2, "configured");
         lua_pushinteger(lua, width); lua_setfield(lua, -2, "width");
@@ -1120,6 +1210,8 @@ int surface_state(lua_State* lua) {
         lua_pushboolean(lua, focus.within); lua_setfield(lua, -2, "focus_within");
         lua_pushboolean(lua, closing); lua_setfield(lua, -2, "closing");
         lua_pushboolean(lua, mapped); lua_setfield(lua, -2, "mapped");
+        lua_pushboolean(lua, external_parent); lua_setfield(lua, -2, "external_parent");
+        lua_pushboolean(lua, modal); lua_setfield(lua, -2, "modal");
         lua_pushboolean(lua, grabbed); lua_setfield(lua, -2, "focus_grab");
         if (focused.element >= 0) { push_handle(lua, focused, element_type); lua_setfield(lua, -2, "focused_element"); }
         if (reason) { lua_pushstring(lua, reason); lua_setfield(lua, -2, "close_reason"); }
@@ -1228,6 +1320,26 @@ int input_region(lua_State* lua) {
 
 }
 
+int dispatch_activation(Surface& surface) {
+    if (!surface.activation || surface.closed || surface.close_pending) return 0;
+    if (surface.activation->native && std::chrono::steady_clock::now() < surface.activation->deadline) return 0;
+    auto request = std::move(surface.activation);
+    auto& state = surface.gui->owner;
+    if (state.requests.load(std::memory_order_relaxed)) return 0;
+    const char* error = request->native ? "activation token request timed out" :
+        request->token.empty() ? "compositor returned an empty activation token" : nullptr;
+    lua_pushcfunction(state.lua, traceback);
+    lua_rawgeti(state.lua, LUA_REGISTRYINDEX, request->callback);
+    const int result = protected_call(state.lua, [&](lua_State* lua) {
+        if (error) { lua_pushnil(lua); lua_pushstring(lua, error); }
+        else { lua_pushlstring(lua, request->token.data(), request->token.size()); lua_pushnil(lua); }
+        if (surface.closed || surface.close_pending || state.requests.load(std::memory_order_relaxed)) return 0;
+        lua_call(lua, 2, 0); return 0;
+    }, 0, 1, 1);
+    if (result >= 0) lua_settop(state.lua, 0);
+    return result;
+}
+
 void initialize_popup(Surface& surface) {
     if (!surface.parent || surface.popup || surface.closed || surface.close_pending) return;
     auto& gui = *surface.gui;
@@ -1300,6 +1412,7 @@ void register_surfaces(lua_State* lua) {
         {"close", operation_call<surface_close>}, {"state", operation_call<surface_state>},
         {"set_content", operation_call<set_content>}, {"find", operation_call<find_element>},
         {"reposition", operation_call<popup_reposition>},
+        {"activate", operation_call<activate>}, {"activation_token", operation_call<request_activation>},
         {"grab_focus", operation_call<grab_focus>}, {"release_focus", operation_call<release_focus>},
         {"set_input_region", operation_call<input_region>}, {nullptr, nullptr}
     };

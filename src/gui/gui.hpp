@@ -17,6 +17,9 @@
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
 #include "xdg-shell-client.h"
+#include "xdg-foreign-unstable-v2-client.h"
+#include "xdg-activation-v1-client.h"
+#include "xdg-dialog-v1-client.h"
 #include "xdg-output-unstable-v1-client.h"
 #include "wlr-layer-shell-unstable-v1-client.h"
 #include "viewporter-client.h"
@@ -82,6 +85,18 @@ struct SurfaceFocus {
     bool operator==(const SurfaceFocus&) const = default;
 };
 
+struct ActivationRequest {
+    Gui& gui;
+    xdg_activation_token_v1* native = nullptr;
+    int callback = -2;
+    std::string token;
+    std::chrono::steady_clock::time_point deadline;
+    explicit ActivationRequest(Gui& gui) : gui(gui) {}
+    ~ActivationRequest();
+    ActivationRequest(const ActivationRequest&) = delete;
+    ActivationRequest& operator=(const ActivationRequest&) = delete;
+};
+
 struct Surface {
     explicit Surface(Gui& owner);
     ~Surface();
@@ -93,6 +108,10 @@ struct Surface {
     wl_surface* native = nullptr;
     xdg_surface* xdg = nullptr;
     xdg_toplevel* toplevel = nullptr;
+    zxdg_imported_v2* imported_parent = nullptr;
+    xdg_dialog_v1* dialog = nullptr;
+    std::unique_ptr<ActivationRequest> activation;
+    std::string activation_token;
     xdg_popup* popup = nullptr;
     zwlr_layer_surface_v1* layer = nullptr;
     wp_viewport* viewport = nullptr;
@@ -240,6 +259,9 @@ struct Gui {
     wl_compositor* compositor = nullptr;
     wl_shm* shm = nullptr;
     xdg_wm_base* shell = nullptr;
+    zxdg_importer_v2* importer = nullptr;
+    xdg_activation_v1* activation = nullptr;
+    xdg_wm_dialog_v1* dialogs = nullptr;
     zxdg_output_manager_v1* output_manager = nullptr;
     zwlr_layer_shell_v1* layers = nullptr;
     wp_viewporter* viewporter = nullptr;
@@ -324,6 +346,7 @@ void request_surface_close(Surface& surface, const char* reason = "compositor");
 void cancel_surface_input(Surface& surface, bool descendants = false);
 SurfaceFocus surface_focus(const Surface& surface);
 int dispatch_close(Surface& surface);
+int dispatch_activation(Surface& surface);
 void retire_surface(std::unique_ptr<Surface>& slot);
 void reposition_popup(Surface& surface);
 void initialize_popup(Surface& surface);

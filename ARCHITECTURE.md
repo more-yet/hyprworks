@@ -4,11 +4,10 @@ Lua owns desktop composition, appearance and application decisions. Native code
 owns protocols, rendering, asynchronous work and resource lifetimes. Authored
 entries, dialogs, preferences and themes live in the configuration directory.
 
-The three user services belong to `graphical-session.target`: the shell,
-Polkit agent and persistent portal backend. The shell owns the portal selector
-UI and its bus name; the backend owns appearance values, capture sessions and
-streams. Attachment publishes the shell's resolved preferences and returns the
-current sources and sessions in one transaction.
+The shell, Polkit agent and persistent portal backend belong to
+`graphical-session.target`. The shell owns portal presentation and its UI bus name.
+Attachment publishes appearance and returns sources, sessions and dialogs in one
+transaction.
 
 ## Ownership
 
@@ -17,11 +16,12 @@ CLI: signals and reload loop
 └─ Invocation: Lua state, wake descriptor, poll set and configuration watch
    ├─ Bindings: native connections, callbacks and pending delivery
    └─ Gui: Wayland display, protocol globals and memory budgets
-      ├─ Surfaces: element trees, layout and interaction state
+      ├─ Surfaces: element trees, layout, interaction state and activation requests
       ├─ Seats: input, IME and clipboard offers
       ├─ Window catalog: subscription, IPC query and published identities
       ├─ Capture bindings: Lua references and an owned native capture
-      ├─ Portal: authenticated peers, appearance values, sessions and PipeWire connection
+      ├─ Portal: bus ownership, appearance, requests, sessions and PipeWire connection
+      │  ├─ Dialogs: admitted metadata and offered choices
       │  └─ Streams: an owned native capture, latest image and PipeWire node
       └─ Images: bounded decode queue, worker and icon-theme cache
 ```
@@ -99,14 +99,20 @@ admission and signal submission. Requests retain their messages until reply,
 expiry, interface removal or caller departure. Received FDs are duplicated before
 message release, and delivered values retain their own ownership.
 
-Portal method routing authenticates the desktop frontend and shell through current
-bus ownership. Each interface has a handler operating on backend-owned state.
-Attachment validates appearance before committing it; Settings reads and signals
-use those retained values. Source snapshots carry application IDs and titles.
-Selection admits all captures and PipeWire streams before committing.
-The portal polls its PipeWire loop alongside D-Bus and Wayland. Streams retain
-the latest image, negotiate dimensions and publish frames on bounded deadlines.
-Cancellation, source loss, caller departure and shutdown converge on session cleanup.
+Portal routing authenticates bus ownership and dispatches protocol operations.
+Dialog admission converts recognized fields into native records before exporting
+the request. Snapshots serialize those records; decisions check the request
+revision and offered choices. Completion replies and retires the export in one
+operation. UI reconnection preserves requests; frontend departure retires them.
+
+Appearance publication commits with attachment. Capture selection admits all
+captures and streams before committing. The portal polls PipeWire alongside
+D-Bus and Wayland; streams retain the latest image and publish on bounded deadlines.
+Cancellation, source loss and shutdown converge on session cleanup.
+
+Surfaces own imported parents, modal hints and one pending activation request.
+Token delivery detaches that request before calling Lua and checks surface
+lifetime after argument allocation. Surface closure cancels pending delivery.
 
 Polkit owns the authority registration, helper, offered identities, retries and
 prompt IDs. Its private GLib context contributes descriptors to the same poll set.
