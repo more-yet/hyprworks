@@ -89,7 +89,7 @@ struct Bluetooth {
 };
 enum class RequestKind { secrets, pin, passkey, confirmation, authorization, service, display_pin, display_passkey };
 struct Request {
-    std::uint64_t id = 0, object = 0;
+    std::uint64_t id = 0, interaction = 0, object = 0;
     Service service = Service::network;
     RequestKind kind = RequestKind::secrets;
     std::string name, setting, uuid, value;
@@ -98,11 +98,18 @@ struct Request {
     std::uint16_t entered = 0;
     bool operator==(const Request&) const = default;
 };
+struct Interaction {
+    std::uint64_t id = 0, object = 0;
+    Service service = Service::network;
+    std::string uuid, active;
+    bool operator==(const Interaction&) const = default;
+};
 struct Snapshot {
     std::uint64_t revision = 0;
     Network network;
     Bluetooth bluetooth;
     std::vector<Request> requests;
+    std::vector<Interaction> interactions;
     bool operator==(const Snapshot&) const = default;
 };
 struct Answer {

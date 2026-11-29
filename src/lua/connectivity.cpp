@@ -133,15 +133,16 @@ int snapshot(lua_State* lua) {
     const auto snapshot = handle(lua, true).connection.snapshot();
     return protected_call(lua, [&](lua_State* lua) {
         if (!snapshot) { lua_pushnil(lua); return 1; }
-        lua_createtable(lua, 0, 4); id_field(lua, "revision", snapshot->revision);
+        lua_createtable(lua, 0, 5); id_field(lua, "revision", snapshot->revision);
         push_network(lua, snapshot->network); lua_setfield(lua, -2, "network");
         push_bluetooth(lua, snapshot->bluetooth); lua_setfield(lua, -2, "bluetooth");
         lua_createtable(lua, static_cast<int>(snapshot->requests.size()), 0);
         lua_Integer index = 1;
         static const char* kinds[] = {"secrets", "pin", "passkey", "confirmation", "authorization", "service", "display_pin", "display_passkey"};
         for (const auto& request : snapshot->requests) {
-            lua_createtable(lua, 0, 12);
+            lua_createtable(lua, 0, 13);
             id_field(lua, "id", request.id); id_field(lua, "object", request.object);
+            id_field(lua, "interaction", request.interaction);
             lua_pushstring(lua, request.service == Service::network ? "network" : "bluetooth"); lua_setfield(lua, -2, "service");
             lua_pushstring(lua, kinds[static_cast<unsigned>(request.kind)]); lua_setfield(lua, -2, "kind");
             string_field(lua, "name", request.name); string_field(lua, "setting", request.setting); string_field(lua, "uuid", request.uuid);
@@ -150,6 +151,15 @@ int snapshot(lua_State* lua) {
             lua_rawseti(lua, -2, index++);
         }
         lua_setfield(lua, -2, "requests");
+        lua_createtable(lua, static_cast<int>(snapshot->interactions.size()), 0); index = 1;
+        for (const auto& interaction : snapshot->interactions) {
+            lua_createtable(lua, 0, 5);
+            id_field(lua, "id", interaction.id); id_field(lua, "object", interaction.object);
+            lua_pushstring(lua, interaction.service == Service::network ? "network" : "bluetooth"); lua_setfield(lua, -2, "service");
+            string_field(lua, "uuid", interaction.uuid); string_field(lua, "active", interaction.active);
+            lua_rawseti(lua, -2, index++);
+        }
+        lua_setfield(lua, -2, "interactions");
         return 1;
     }, 1);
 }
@@ -319,9 +329,8 @@ int respond(lua_State* lua) {
 int dispatch_connectivity(lua_State* lua, ConnectivityBinding& binding) {
     const auto generation = binding.generation;
     if (deliver_observer(lua, binding) < 0) return -1;
-    for (std::size_t count = 0; count < 16 && !binding.results.empty() && !binding.closed &&
+    for (std::size_t count = 0; count < 16 && binding.on_result >= 0 && !binding.results.empty() && !binding.closed &&
         binding.generation == generation && !invocation(lua).requests.load(); ++count) {
-        if (binding.on_result < 0) { binding.results.clear(); break; }
         const auto result = binding.results.front();
         bool admitted = false;
         if (dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {

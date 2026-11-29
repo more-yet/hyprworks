@@ -119,11 +119,13 @@ connection. It provides `snapshot`, `status`, `on_change`, `on_status`,
 `on_result`, `refresh`, `restart` and `close`. Enable it with
 `HYPRWORKS_BUILD_CONNECTIVITY` (requires D-Bus support).
 
-The snapshot contains `revision`, `network`, `bluetooth` and `requests`.
+The snapshot contains `revision`, `network`, `bluetooth`, `interactions` and `requests`.
 Each service reports `phase` (`unavailable`, `synchronizing`, `ready`, `failed`),
 `owner`, `error` and `agent`. Daemon replacement clears its state and pending
 interactions, then synchronizes with the new owner. A failed bus connection can
-be restarted.
+be restarted. Transient synchronization failures retain the last snapshot and retry
+after one, two and four seconds. Success and daemon replacement reset the retry
+budget; `refresh()` starts a fresh synchronization cycle.
 
 Object, action, request and revision IDs are decimal strings. Object dictionaries
 include `id` and `path`; relationships use IDs, with `"0"` for an absent object.
@@ -166,11 +168,22 @@ These methods return an action ID or `nil, error`:
 Activation results include the active connection's path. Acknowledgment means
 the daemon accepted the operation; observe the snapshot for connection state.
 
-`cancel(action)` consumes an outstanding action; pairing also sends
-`CancelPairing`. `stop_discovery(adapter)` releases the owned discovery session,
-including a start still awaiting its reply. Closing releases agents, requests
-and discovery ownership, and returns all undelivered action results as an array.
-Results remain owned until callback admission or close.
+Activation, pairing and Bluetooth connection actions own interactions. Each entry
+in `interactions` contains the action `id`, `service`, device `object`, profile
+`uuid` and active-connection path `active`. Wi-Fi interactions remain live through
+connection establishment, including credentials requested after acknowledgment.
+Each action delivers one result; snapshots describe the remaining interaction.
+Results remain queued until callback admission or close.
+
+`cancel(id)` retires an action or live interaction and its prompts. Activation
+cancellation deactivates its connection, including one returned by a late reply.
+Pairing sends `CancelPairing`; Bluetooth connection cancellation sends `Disconnect`.
+Targets stay reserved through daemon cleanup. Each connection serializes Bluetooth
+interactions and Wi-Fi interactions sharing a device or profile.
+
+`stop_discovery(adapter)` releases the owned discovery session, including a start
+awaiting its reply. Closing releases agents, prompts and discovery ownership, and
+returns undelivered action results. Established connections belong to the daemons.
 
 Wi-Fi settings accept `name`, `ssid` (1–32 bytes), `security` (`open`, `owe`,
 `wpa-psk`, `sae`, `wpa-eap`), `password`, `hidden` and `autoconnect`.
@@ -184,11 +197,14 @@ Snapshot Wi-Fi settings contain public profile metadata.
 #### Credential and pairing requests
 
 Call `agent("network" | "bluetooth", enabled)` to register or withdraw an agent.
-The snapshot's `agent` flag reports successful registration. Bluetooth pairing
+The snapshot's `agent` flag reports successful registration. Each native connection
+uses a unique NetworkManager agent identifier. Bluetooth pairing
 requires that flag; registration uses `KeyboardDisplay`. The native owner
-authenticates the calling daemon and retains requests until response or cancellation.
+authenticates the daemon and binds each request to its live interaction. Wi-Fi
+credentials match the profile UUID; new profiles receive their UUID before submission.
 
-Each request contains `id`, `service`, `kind`, `object` and `name`. Kinds are:
+Each request contains `id`, `interaction`, `service`, `kind`, device `object` and
+`name`. Kinds are:
 
 - `secrets`: `setting`, profile `uuid`, NetworkManager `flags` and required
   credential names in `fields`.
@@ -204,9 +220,10 @@ Respond with `respond(id, {accept = false})` to reject or dismiss, or
 with leading zeroes. Display requests acknowledge the daemon immediately and
 remain available for presentation.
 
-Responses validate before completing once. Cancellation, expiry and daemon
-departure retire request IDs. Requests expire after two minutes. Each connection
-admits 16 outstanding actions and eight agent requests.
+Responses validate before completing once. Interaction completion, cancellation,
+expiry and object or daemon departure retire requests. Interactions last up to two
+minutes; prompts share that deadline. Each connection bounds retained operations
+and results to 16 and agent requests to eight.
 
 ### D-Bus services
 

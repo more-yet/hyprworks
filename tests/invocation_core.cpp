@@ -122,8 +122,14 @@ int main() {
 #ifdef HYPRWORKS_HAS_CONNECTIVITY
         state.connectivity.emplace();
         lua_getglobal(state.lua, "hw"); register_connectivity(state.lua); lua_pop(state.lua, 1);
+        script("connectivity = hw.connectivity()");
+        state.connectivity->results = {
+            {{31, hyprworks::ActionOutcome::acknowledged, true, {}}, {}},
+            {{32, hyprworks::ActionOutcome::acknowledged, true, {}}, {}},
+        };
+        assert(dispatch_connectivity(state.lua, *state.connectivity) == 0);
+        assert(state.connectivity->results.size() == 2 && !state.connectivity->pending());
         script(R"(
-            connectivity = hw.connectivity()
             connectivity_deliveries = 0
             connectivity:on_result(function(c, result)
                 assert(result.id == "31")
@@ -132,10 +138,6 @@ int main() {
                 assert(#remaining == 1 and remaining[1].id == "32")
             end)
         )");
-        state.connectivity->results = {
-            {{31, hyprworks::ActionOutcome::acknowledged, true, {}}, {}},
-            {{32, hyprworks::ActionOutcome::acknowledged, true, {}}, {}},
-        };
         assert(dispatch_connectivity(state.lua, *state.connectivity) == 0);
         assert(state.connectivity->closed && state.connectivity->results.empty());
         script("assert(connectivity_deliveries == 1 and #connectivity:close() == 0)");
