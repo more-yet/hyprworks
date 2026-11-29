@@ -1,5 +1,5 @@
 [Unit]
-Description=Hyprworks ScreenCast portal
+Description=Hyprworks desktop portal
 PartOf=graphical-session.target
 After=graphical-session.target pipewire.service
 Requisite=graphical-session.target

@@ -419,23 +419,23 @@ void Invocation::prepare_wait() {
     };
     active_connections(state, [&](auto& binding, auto& connection) {
         append_wait(binding, connection);
-        if (binding.pending()) wait.due(native::TimePoint::min());
+        if (binding.pending()) wait.due(WaitSet::Clock::time_point::min());
     });
     for (const auto& timer : state.timers) if (timer) {
         wait.due(timer->timer.deadline());
-        if (timer->pending) wait.due(native::TimePoint::min());
+        if (timer->pending) wait.due(WaitSet::Clock::time_point::min());
     }
     for (const auto& process : state.processes) if (process) {
         if (process->process.running()) append_wait(*process, process->process);
-        if (process->pending || process->drained || process->output_pending()) wait.due(native::TimePoint::min());
+        if (process->pending || process->drained || process->output_pending()) wait.due(WaitSet::Clock::time_point::min());
     }
     for (const auto& watch : state.watches) if (watch) {
         if (watch->watch.running()) watch->offset = wait.append(watch->watch.prepare_wait());
-        if (watch->pending.changed) wait.due(native::TimePoint::min());
+        if (watch->pending.changed) wait.due(WaitSet::Clock::time_point::min());
     }
     if (state.clock_fd >= 0) state.clock_offset = wait.append({state.clock_fd, POLLIN, 0});
     if (state.timezone_watch.running()) state.timezone_offset = wait.append(state.timezone_watch.prepare_wait());
-    if (state.clock_pending) wait.due(native::TimePoint::min());
+    if (state.clock_pending) wait.due(WaitSet::Clock::time_point::min());
     if (state.reload_watch.running()) state.reload_offset = wait.append(state.reload_watch.prepare_wait());
     wait.due(state.reload_at);
 #ifdef HYPRWORKS_HAS_GUI
@@ -458,7 +458,7 @@ void Invocation::dispatch() {
             throw std::system_error(error, std::generic_category(), "read runtime signals");
     }
     if (!running()) return;
-    const auto now = native::Clock::now();
+    const auto now = WaitSet::Clock::now();
     const auto consume_wait = [&](auto& binding) {
         auto offset = binding.offset;
         bool due = binding.wait.deadline && *binding.wait.deadline <= now;

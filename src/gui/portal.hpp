@@ -3,6 +3,7 @@
 #include "windows.hpp"
 #include <hyprworks/dbus.hpp>
 #include <pipewire/pipewire.h>
+#include <array>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -18,7 +19,7 @@ struct Image;
 struct Portal;
 
 struct PortalSource {
-    std::string id, title, window;
+    std::string id, title, window, app_id;
     std::uint32_t type = 0, output = 0;
     int x = 0, y = 0, width = 0, height = 0;
     bool operator==(const PortalSource&) const = default;
@@ -52,6 +53,12 @@ struct PortalSession {
     std::vector<std::unique_ptr<PortalStream>> streams;
 };
 
+struct PortalAppearance {
+    std::uint32_t color_scheme = 0, contrast = 0, reduced_motion = 0;
+    std::array<double, 3> accent{-1, -1, -1};
+    dbus::Body values() const;
+};
+
 struct Portal {
     Gui& gui;
     dbus::Connection bus;
@@ -64,6 +71,8 @@ struct Portal {
     bool changed = true, name_requested = false, pipewire_failed = false, attached = false;
     std::vector<PortalSource> sources;
     std::vector<PortalSession> sessions;
+    PortalAppearance appearance;
+    unsigned appearance_changed = 0;
     pw_loop* loop = nullptr;
     pw_context* context = nullptr;
     pw_core* core = nullptr;
@@ -75,6 +84,9 @@ struct Portal {
     void refresh_sources();
     dbus::Body snapshot() const;
     void method(const dbus::Event& event);
+    void control_method(const dbus::Event& event);
+    void settings_method(const dbus::Event& event);
+    void screencast_method(const dbus::Event& event);
 };
 
 void register_portal(lua_State* lua);

@@ -240,7 +240,7 @@ int capabilities(lua_State* lua) {
     const bool layer = gui.layers, fraction = gui.fractions && gui.viewporter, ime = gui.text_input, clipboard = gui.data, grab = gui.focus_grabs;
     const bool logical = gui.output_manager;
     const bool workspace_capture = gui.capture_manager && gui.workspace_capture_manager && gui.capture_workspaces;
-    lua_createtable(lua, 0, 8);
+    lua_createtable(lua, 0, 7);
     lua_pushboolean(lua, workspace_capture); lua_setfield(lua, -2, "workspace_capture");
     lua_pushboolean(lua, layer); lua_setfield(lua, -2, "layer_shell");
     lua_pushboolean(lua, fraction); lua_setfield(lua, -2, "fractional_scale");
@@ -248,7 +248,7 @@ int capabilities(lua_State* lua) {
     lua_pushboolean(lua, clipboard); lua_setfield(lua, -2, "clipboard");
     lua_pushboolean(lua, grab); lua_setfield(lua, -2, "focus_grab");
     lua_pushboolean(lua, logical); lua_setfield(lua, -2, "logical_outputs");
-    lua_pushboolean(lua, false); lua_setfield(lua, -2, "passive_outside_click"); return 1;
+    return 1;
 }
 
 }

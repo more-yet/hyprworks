@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.4.1 LANGUAGES CXX)
+project(hyprworks VERSION 0.4.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
@@ -19,7 +19,7 @@ option(HYPRWORKS_BUILD_TRAY "Enable native StatusNotifier and D-Bus menus throug
 option(HYPRWORKS_BUILD_DESKTOP "Enable XDG desktop entries through GIO" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_AUDIO "Enable native audio through libpulse" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_POLKIT "Enable native Polkit authentication through libpolkit-agent" ${PROJECT_IS_TOP_LEVEL})
-cmake_dependent_option(HYPRWORKS_BUILD_PORTAL "Enable ScreenCast portal serving and PipeWire streaming"
+cmake_dependent_option(HYPRWORKS_BUILD_PORTAL "Enable Settings and ScreenCast portals with PipeWire streaming"
     ${PROJECT_IS_TOP_LEVEL} "HYPRWORKS_BUILD_GUI;HYPRWORKS_BUILD_LUA;HYPRWORKS_BUILD_DBUS" OFF)
 option(HYPRWORKS_BUILD_TESTS "Build core lifecycle and concurrency checks" OFF)
 
@@ -250,7 +250,7 @@ install(TARGETS hyprworks EXPORT hyprworks-targets
 install(DIRECTORY include/hyprworks DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/hyprworks")
 install(DIRECTORY protocols/ DESTINATION "${CMAKE_INSTALL_DATADIR}/hyprworks/protocols")
-install(FILES README.md ARCHITECTURE.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(FILES README.md API.md ARCHITECTURE.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(EXPORT hyprworks-targets NAMESPACE hyprworks:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")
 configure_package_config_file(cmake/hyprworksConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")

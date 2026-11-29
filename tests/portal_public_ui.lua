@@ -31,7 +31,7 @@ local function snapshot(event)
 end
 assert(bus:subscribe("type='signal',sender='" .. backend .. "',interface='" .. interface .. "'"))
 bus:on_event(function(_, event)
-    if event.kind == "name_acquired" then call("Attach", "", {}, snapshot)
+    if event.kind == "name_acquired" then call("Attach", "u(ddd)uu", {0, {-1, -1, -1}, 0, 0}, snapshot)
     elseif event.kind == "signal" then call("Snapshot", "", {}, snapshot)
     elseif event.kind == "reply" then
         local done = assert(pending[event.id]); pending[event.id] = nil; done(event)

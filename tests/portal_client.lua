@@ -1,6 +1,8 @@
 local hw = require("hyprworks")
 local backend, path = "org.freedesktop.impl.portal.desktop.hyprworks", "/org/freedesktop/portal/desktop"
 local screen, control = "org.freedesktop.impl.portal.ScreenCast", "org.hyprworks.Portal"
+local settings = "org.freedesktop.impl.portal.Settings"
+local appearance = {1, {0.25, 0.5, 0.75}, 1, 1}
 local frontend = assert(hw.dbus {bus = "session"})
 local ui
 local pending, phase, revision, source, token = {}, "waiting", nil, nil, nil
@@ -21,6 +23,25 @@ local function reply(bus, event)
     done(event)
 end
 local function success(event) assert(not event.error, event.error); return event.arguments end
+local function check_appearance(done)
+    call(frontend, settings, "ReadAll", "as", {{}}, function(event)
+        local appearance = success(event)[1]["org.freedesktop.appearance"]
+        assert(appearance["color-scheme"].value == 1 and appearance.contrast.value == 1)
+        assert(appearance["reduced-motion"].value == 1)
+        local accent = appearance["accent-color"].value
+        assert(accent[1] == 0.25 and accent[2] == 0.5 and accent[3] == 0.75)
+        done()
+    end)
+end
+local function check_attachment(done)
+    call(frontend, control, "Attach", "u(ddd)uu", {2, {0, 0, 0}, 0, 0}, function(unauthorized)
+        assert(unauthorized.error)
+        call(ui, control, "Attach", "u(ddd)uu", {2, {0.1, math.huge, 0.3}, 0, 0}, function(invalid)
+            assert(invalid.error)
+            check_appearance(done)
+        end)
+    end)
+end
 local function choose()
     call(ui, control, "Choose", "ttas", {token, "0", {source}}, function(stale)
         assert(stale.error)
@@ -37,7 +58,7 @@ refresh = function()
         local data = success(event)
         revision = data[1]
         if phase == "abandoning" and #data[2] == 0 then
-            print("Portal: UI reconnect, stale selection, PipeWire frames, source removal, cancellation and caller disappearance passed")
+            print("Portal: appearance publication integrity, UI reconnect, stale selection, PipeWire frames, source removal, cancellation and caller disappearance passed")
             hw.quit(0)
             return
         end
@@ -46,7 +67,11 @@ refresh = function()
                 source = item.id.value
             end
         end
-        if phase == "waiting" and source and frontend_ready then begin(); return end
+        if phase == "waiting" and source and frontend_ready then
+            phase = "configuring"
+            check_attachment(begin)
+            return
+        end
         for _, request in ipairs(data[2]) do
             if request.phase.value == "choosing" then
                 if phase == "starting" then
@@ -100,9 +125,12 @@ connect_ui = function()
     assert(ui:subscribe("type='signal',sender='" .. backend .. "',interface='" .. control .. "'"))
     ui:on_event(function(bus, event)
         if event.kind == "name_acquired" then
-            call(bus, control, "Attach", "", {}, function(attached)
-                success(attached); ui_ready = true; refresh()
-            end)
+            local function attach()
+                call(bus, control, "Attach", "u(ddd)uu", appearance, function(attached)
+                    success(attached); ui_ready = true; refresh()
+                end)
+            end
+            if phase == "reconnecting" then check_appearance(attach) else attach() end
         elseif event.kind == "reply" then reply(bus, event)
         elseif event.kind == "signal" then refresh()
         elseif event.kind == "name_failed" then error(event.error) end

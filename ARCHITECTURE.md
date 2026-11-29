@@ -6,8 +6,9 @@ entries, dialogs, preferences and themes live in the configuration directory.
 
 The three user services belong to `graphical-session.target`: the shell,
 Polkit agent and persistent portal backend. The shell owns the portal selector
-UI and its bus name; the backend owns capture sessions and streams. After a reload,
-the shell attaches to the backend and rebuilds its UI from the current sessions.
+UI and its bus name; the backend owns appearance values, capture sessions and
+streams. Attachment publishes the shell's resolved preferences and returns the
+current sources and sessions in one transaction.
 
 ## Ownership
 
@@ -20,7 +21,7 @@ CLI: signals and reload loop
       ├─ Seats: input, IME and clipboard offers
       ├─ Window catalog: subscription, IPC query and published identities
       ├─ Capture bindings: Lua references and an owned native capture
-      ├─ Portal: authenticated peers, sessions and PipeWire connection
+      ├─ Portal: authenticated peers, appearance values, sessions and PipeWire connection
       │  └─ Streams: an owned native capture, latest image and PipeWire node
       └─ Images: bounded decode queue, worker and icon-theme cache
 ```
@@ -98,8 +99,11 @@ admission and signal submission. Requests retain their messages until reply,
 expiry, interface removal or caller departure. Received FDs are duplicated before
 message release, and delivered values retain their own ownership.
 
-Portal sessions authenticate the desktop frontend and shell through current bus
-ownership. Selection admits all captures and PipeWire streams before committing.
+Portal method routing authenticates the desktop frontend and shell through current
+bus ownership. Each interface has a handler operating on backend-owned state.
+Attachment validates appearance before committing it; Settings reads and signals
+use those retained values. Source snapshots carry application IDs and titles.
+Selection admits all captures and PipeWire streams before committing.
 The portal polls its PipeWire loop alongside D-Bus and Wayland. Streams retain
 the latest image, negotiate dimensions and publish frames on bounded deadlines.
 Cancellation, source loss, caller departure and shutdown converge on session cleanup.
@@ -142,3 +146,22 @@ Core checks protect reentrancy, stale identities, transaction integrity, bounded
 queues and resource lifetimes. Private-bus fixtures exercise ownership, request
 retirement and descriptor transport. Live fixtures exercise Wayland teardown and
 portal reconnection. `image-worker` isolates cross-thread publication and shutdown.
+
+Build with `HYPRWORKS_BUILD_TESTS=ON` and run CTest. Live checks use the running
+Hyprland session:
+
+```sh
+HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry gui.lua
+HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry windows.lua
+HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry workspace_capture.lua
+HYPRWORKS_CONFIG_DIR="$PWD/tests" dbus-run-session -- sh tests/portal.sh \
+  build/local/hyprworks build/local/hyprworks-pipewire-capture
+dbus-run-session -- sh tests/portal_public.sh \
+  build/local/hyprworks build/local/hyprworks-pipewire-capture
+```
+
+Portal fixtures use private D-Bus sessions and the running Wayland/PipeWire servers.
+The public fixture also requires `/usr/lib/xdg-desktop-portal`.
+`tests/polkit.lua` exercises real authentication with `pkcheck`; stop the existing
+session agent before running it and restore that agent afterward.
+Sanitizer builds accept compiler and linker flags through CMake.

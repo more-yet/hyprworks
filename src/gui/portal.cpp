@@ -20,6 +20,9 @@ constexpr char frontend_name[] = "org.freedesktop.portal.Desktop";
 constexpr char ui_name[] = "org.hyprworks.PortalUI";
 constexpr char path[] = "/org/freedesktop/portal/desktop";
 constexpr char screencast[] = "org.freedesktop.impl.portal.ScreenCast";
+constexpr char settings[] = "org.freedesktop.impl.portal.Settings";
+constexpr std::string_view appearance_namespace = "org.freedesktop.appearance";
+constexpr std::array appearance_keys{"color-scheme", "accent-color", "contrast", "reduced-motion"};
 constexpr char session_interface[] = "org.freedesktop.impl.portal.Session";
 constexpr char request_interface[] = "org.freedesktop.impl.portal.Request";
 constexpr char control[] = "org.hyprworks.Portal";
@@ -141,6 +144,11 @@ int open_portal(lua_State* lua) {
 
 }
 
+Body PortalAppearance::values() const {
+    return {number(color_scheme), {"(ddd)", Body{{"d", accent[0]}, {"d", accent[1]}, {"d", accent[2]}}},
+        number(contrast), number(reduced_motion)};
+}
+
 void Portal::connect_pipewire() {
     if (loop) return;
     static std::once_flag initialized;
@@ -214,9 +222,12 @@ Portal::Portal(Gui& gui, int fps) : gui(gui), fps(fps) {
          {"Start", "oossa{sv}", "ua{sv}"}}, {},
         {{"version", number(3), true}, {"AvailableSourceTypes", number(0), false},
          {"AvailableCursorModes", number(3), true}}, request_timeout));
+    require(bus.export_interface(path, settings,
+        {{"Read", "ss", "v"}, {"ReadAll", "as", "a{sa{sv}}"}}, {{"SettingChanged", "ssv"}},
+        {{"version", number(1), true}}, std::chrono::seconds(5)));
     require(bus.export_interface(path, control,
-        {{"Attach", "", "taa{sv}aa{sv}"}, {"Snapshot", "", "taa{sv}aa{sv}"},
-         {"Choose", "ttas", ""}, {"Cancel", "t", ""}, {"Stop", "t", ""}},
+        {{"Attach", "u(ddd)uu", "taa{sv}aa{sv}"}, {"Snapshot", "", "taa{sv}aa{sv}"},
+         {"Choose", "ttas", ""}, {"Close", "t", ""}},
         {{"Changed", ""}, {"Failed", "ts"}}, {}, request_timeout));
     for (const auto* name : {frontend_name, ui_name}) {
         require(bus.subscribe(std::string("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='") + name + "'"));
@@ -254,14 +265,14 @@ void Portal::refresh_sources() {
         available |= 1;
         for (const auto& output : gui.outputs) if (output->ready)
             next.push_back({"output:" + std::to_string(output->id), output->state.description.empty() ? output->state.name : output->state.description,
-                {}, 1, output->id, output->state.x, output->state.y, output->state.width, output->state.height});
+                {}, {}, 1, output->id, output->state.x, output->state.y, output->state.width, output->state.height});
     }
     if (gui.capture_manager && gui.windows->capture_sources) {
         available |= 2;
         if (gui.windows->records) for (const auto& window : *gui.windows->records) {
             if (!window.mapped) continue;
             if (std::ranges::none_of(gui.windows->targets, [&](const auto& target) { return target->id == window.capture_id; })) continue;
-            next.push_back({"window:" + window.id, window.app_class + " — " + window.title, window.id, 2, 0, 0, 0, window.width, window.height});
+            next.push_back({"window:" + window.id, window.title, window.id, window.app_class, 2, 0, 0, 0, window.width, window.height});
         }
     }
     if (available != types) {
@@ -282,49 +293,104 @@ Body Portal::snapshot() const {
             {"types", number(session.types)}, {"multiple", {"b", session.multiple}}}));
     }
     for (const auto& source : sources)
-        offered.push_back(dictionary({{"id", text(source.id)}, {"title", text(source.title)}, {"type", number(source.type)}}));
+        offered.push_back(dictionary({{"id", text(source.id)}, {"title", text(source.title)},
+            {"app_id", text(source.app_id)}, {"type", number(source.type)}}));
     return {number(revision, "t"), {"aa{sv}", std::move(requests)}, {"aa{sv}", std::move(offered)}};
 }
 
 void Portal::method(const dbus::Event& event) {
-    const auto& args = event.arguments;
     if (event.interface == control) {
         if (event.sender != ui_owner) throw std::runtime_error("caller does not own the portal UI name");
-        if (event.member == "Attach") { require(bus.reply(event.id, snapshot())); attached = true; return; }
-        if (!attached) throw std::runtime_error("UI must attach first");
-        if (event.member == "Snapshot") { require(bus.reply(event.id, snapshot())); return; }
-        const auto token = integer(args[0]);
-        const auto found = std::ranges::find(sessions, token, &PortalSession::token);
-        if (found == sessions.end()) throw std::runtime_error("portal request is no longer active");
-        auto& session = *found;
-        if (event.member == "Cancel" || event.member == "Stop") {
-            if (event.member == "Cancel" && session.phase == PortalSession::Phase::streaming)
-                throw std::runtime_error("use Stop for a streaming session");
-            require(bus.reply(event.id, {}));
-            close_session(static_cast<std::size_t>(found - sessions.begin()), 1);
-            return;
-        }
-        if (session.phase != PortalSession::Phase::choosing || integer(args[1]) != revision)
-            throw std::runtime_error("selection is stale; refresh the source list");
-        const auto& selected = items(args[2]);
-        if (selected.empty() || selected.size() > (session.multiple ? 4U : 1U))
-            throw std::runtime_error("select one source, or up to four when multiple sources are allowed");
-        std::vector<const PortalSource*> chosen;
-        for (const auto& choice : selected) {
-            const auto source = std::ranges::find(sources, string(choice), &PortalSource::id);
-            if (source == sources.end() || !(session.types & source->type)) throw std::runtime_error("source is unavailable");
-            if (!std::ranges::contains(chosen, &*source)) chosen.push_back(&*source);
-        }
-        connect_pipewire();
-        std::vector<std::unique_ptr<PortalStream>> streams;
-        for (const auto* source : chosen)
-            streams.push_back(std::make_unique<PortalStream>(*this, *source, session.cursor == 2));
-        require(bus.reply(event.id, {}));
-        session.streams = std::move(streams); session.phase = PortalSession::Phase::starting;
-        session.deadline = Clock::now() + std::chrono::seconds(10); changed = true;
+        control_method(event);
         return;
     }
     if (event.sender != frontend) throw std::runtime_error("caller does not own the desktop portal name");
+    if (event.interface == settings) settings_method(event);
+    else screencast_method(event);
+}
+
+void Portal::control_method(const dbus::Event& event) {
+    const auto& args = event.arguments;
+    if (event.member == "Attach") {
+        PortalAppearance next;
+        next.color_scheme = static_cast<std::uint32_t>(integer(args[0]));
+        next.contrast = static_cast<std::uint32_t>(integer(args[2]));
+        next.reduced_motion = static_cast<std::uint32_t>(integer(args[3]));
+        for (std::size_t i = 0; i < next.accent.size(); ++i)
+            next.accent[i] = std::get<double>(items(args[1])[i].data);
+        if (next.color_scheme > 2 || next.contrast > 1 || next.reduced_motion > 1 ||
+            (next.accent != std::array<double, 3>{-1, -1, -1} &&
+             !std::ranges::all_of(next.accent, [](double value) { return value >= 0 && value <= 1; })))
+            throw std::runtime_error("invalid portal appearance values");
+        const std::array changes{next.color_scheme != appearance.color_scheme, next.accent != appearance.accent,
+            next.contrast != appearance.contrast, next.reduced_motion != appearance.reduced_motion};
+        require(bus.reply(event.id, snapshot()));
+        appearance = next;
+        attached = true;
+        for (unsigned i = 0; i < changes.size(); ++i)
+            if (changes[i]) appearance_changed |= 1U << i;
+        return;
+    }
+    if (!attached) throw std::runtime_error("UI must attach first");
+    if (event.member == "Snapshot") { require(bus.reply(event.id, snapshot())); return; }
+    const auto token = integer(args[0]);
+    const auto found = std::ranges::find(sessions, token, &PortalSession::token);
+    if (found == sessions.end()) throw std::runtime_error("portal request is no longer active");
+    auto& session = *found;
+    if (event.member == "Close") {
+        require(bus.reply(event.id, {}));
+        close_session(static_cast<std::size_t>(found - sessions.begin()), 1);
+        return;
+    }
+    if (session.phase != PortalSession::Phase::choosing || integer(args[1]) != revision)
+        throw std::runtime_error("selection is stale; refresh the source list");
+    const auto& selected = items(args[2]);
+    if (selected.empty() || selected.size() > (session.multiple ? 4U : 1U))
+        throw std::runtime_error("select one source, or up to four when multiple sources are allowed");
+    std::vector<const PortalSource*> chosen;
+    for (const auto& choice : selected) {
+        const auto source = std::ranges::find(sources, string(choice), &PortalSource::id);
+        if (source == sources.end() || !(session.types & source->type)) throw std::runtime_error("source is unavailable");
+        if (!std::ranges::contains(chosen, &*source)) chosen.push_back(&*source);
+    }
+    connect_pipewire();
+    std::vector<std::unique_ptr<PortalStream>> streams;
+    for (const auto* source : chosen)
+        streams.push_back(std::make_unique<PortalStream>(*this, *source, session.cursor == 2));
+    require(bus.reply(event.id, {}));
+    session.streams = std::move(streams); session.phase = PortalSession::Phase::starting;
+    session.deadline = Clock::now() + std::chrono::seconds(10); changed = true;
+}
+
+void Portal::settings_method(const dbus::Event& event) {
+    const auto& args = event.arguments;
+    const auto values = appearance.values();
+    if (event.member == "Read") {
+        for (std::size_t i = 0; i < appearance_keys.size(); ++i)
+            if (string(args[0]) == appearance_namespace && string(args[1]) == appearance_keys[i]) {
+                require(bus.reply(event.id, {{"v", Body{values[i]}}})); return;
+            }
+        require(bus.error(event.id, "org.freedesktop.portal.Error.NotFound", "Requested setting not found"));
+        return;
+    }
+    const auto& patterns = items(args[0]);
+    const bool matches = patterns.empty() || std::ranges::any_of(patterns, [](const auto& value) {
+        const std::string_view pattern = string(value);
+        return pattern.empty() || pattern == appearance_namespace ||
+            (pattern.ends_with('*') && appearance_namespace.starts_with(pattern.substr(0, pattern.size() - 1)));
+    });
+    Body namespaces;
+    if (matches) {
+        Body entries;
+        for (std::size_t i = 0; i < appearance_keys.size(); ++i)
+            entries.push_back({"{sv}", Body{text(appearance_keys[i]), {"v", Body{values[i]}}}});
+        namespaces.push_back({"{sa{sv}}", Body{text(std::string(appearance_namespace)), {"a{sv}", std::move(entries)}}});
+    }
+    require(bus.reply(event.id, {{"a{sa{sv}}", std::move(namespaces)}}));
+}
+
+void Portal::screencast_method(const dbus::Event& event) {
+    const auto& args = event.arguments;
     if (event.interface == request_interface || event.interface == session_interface) {
         const bool request = event.interface == request_interface;
         const auto found = std::ranges::find_if(sessions, [&](const auto& session) {
@@ -379,9 +445,9 @@ void Portal::method(const dbus::Event& event) {
             require(bus.reply(event.id, response(2)));
             close_session(static_cast<std::size_t>(found - sessions.begin())); return;
         }
+        require(bus.reply(event.id, response(0)));
         session.types = source_types; session.cursor = cursor_mode; session.multiple = multiple;
-        session.phase = PortalSession::Phase::selected;
-        require(bus.reply(event.id, response(0))); changed = true; return;
+        session.phase = PortalSession::Phase::selected; changed = true; return;
     }
     if (session.phase != PortalSession::Phase::selected) throw std::runtime_error("session is not ready to start");
     if (string(args[3]).size() > 1024) throw std::runtime_error("parent window identifier exceeds limit");
@@ -401,7 +467,7 @@ void prepare_portal(Portal& portal, WaitSet& wait) {
         wait.due(session.deadline);
         for (const auto& stream : session.streams) wait.due(stream->next_process);
     }
-    if (portal.changed) wait.due(Clock::time_point::min());
+    if (portal.changed || portal.appearance_changed) wait.due(Clock::time_point::min());
 }
 
 void read_portal(Portal& portal, const WaitSet& wait) {
@@ -411,33 +477,48 @@ void read_portal(Portal& portal, const WaitSet& wait) {
     if (portal.loop && pw_loop_iterate(portal.loop, 0) < 0) portal.pipewire_failed = true;
     portal.refresh_sources();
     for (const auto& event : update.events) {
-        if (event.kind == dbus::EventKind::name_failed || event.kind == dbus::EventKind::name_lost)
-            throw std::runtime_error("portal backend name is unavailable");
-        if (event.kind == dbus::EventKind::reply && (event.id == portal.frontend_query || event.id == portal.ui_query)) {
-            auto& owner = event.id == portal.frontend_query ? portal.frontend : portal.ui_owner;
-            if (event.error.empty() && event.arguments.size() == 1) owner = string(event.arguments[0]);
-        }
-        if (event.kind == dbus::EventKind::signal && event.member == "NameOwnerChanged" && event.arguments.size() == 3) {
-            const auto& name = string(event.arguments[0]);
-            if (name == frontend_name) {
-                while (!portal.sessions.empty()) portal.close_session(0);
-                portal.frontend = string(event.arguments[2]);
-            } else if (name == ui_name) {
-                portal.ui_owner = string(event.arguments[2]); portal.attached = false;
+        switch (event.kind) {
+            case dbus::EventKind::name_failed:
+            case dbus::EventKind::name_lost:
+                throw std::runtime_error("portal backend name is unavailable");
+            case dbus::EventKind::reply: {
+                assert(event.id == portal.frontend_query || event.id == portal.ui_query);
+                auto& owner = event.id == portal.frontend_query ? portal.frontend : portal.ui_owner;
+                if (event.error.empty()) owner = string(event.arguments[0]);
+                break;
             }
-        }
-        if (event.kind == dbus::EventKind::expired)
-            for (std::size_t i = portal.sessions.size(); i-- > 0;)
-                if (portal.sessions[i].request == event.id) portal.close_session(i);
-        if (event.kind == dbus::EventKind::method) {
-            try { portal.method(event); }
-            catch (const std::exception& error) { (void)portal.bus.error(event.id, "org.freedesktop.DBus.Error.Failed", error.what()); }
+            case dbus::EventKind::signal:
+                if (string(event.arguments[0]) == frontend_name) {
+                    while (!portal.sessions.empty()) portal.close_session(0);
+                    portal.frontend = string(event.arguments[2]);
+                } else {
+                    portal.ui_owner = string(event.arguments[2]); portal.attached = false;
+                }
+                break;
+            case dbus::EventKind::expired:
+                for (std::size_t i = portal.sessions.size(); i-- > 0;)
+                    if (portal.sessions[i].request == event.id) portal.close_session(i);
+                break;
+            case dbus::EventKind::method:
+                try { portal.method(event); }
+                catch (const std::exception& error) { (void)portal.bus.error(event.id, "org.freedesktop.DBus.Error.Failed", error.what()); }
+                break;
+            default: break;
         }
     }
 }
 
 void dispatch_portal(Portal& portal) {
     if (portal.pipewire_failed) throw std::runtime_error("PipeWire connection failed");
+    if (portal.appearance_changed) {
+        const auto values = portal.appearance.values();
+        for (unsigned i = 0; i < appearance_keys.size(); ++i) {
+            if (!(portal.appearance_changed & (1U << i))) continue;
+            require(portal.bus.emit(path, settings, "SettingChanged",
+                {text(std::string(appearance_namespace)), text(appearance_keys[i]), {"v", Body{values[i]}}}));
+            portal.appearance_changed &= ~(1U << i);
+        }
+    }
     if (!portal.name_requested &&
         (portal.gui.windows->phase == WindowCatalog::Phase::ready || portal.gui.windows->phase == WindowCatalog::Phase::failed)) {
         require(portal.bus.request_name(backend));

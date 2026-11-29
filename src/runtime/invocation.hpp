@@ -42,9 +42,10 @@ namespace hyprworks::lua {
 namespace native = hyprworks::hyprland;
 struct Gui;
 struct WaitSet {
+    using Clock = std::chrono::steady_clock;
     std::vector<pollfd> fds;
-    std::optional<std::chrono::steady_clock::time_point> deadline;
-    void due(std::optional<native::TimePoint> at) {
+    std::optional<Clock::time_point> deadline;
+    void due(std::optional<Clock::time_point> at) {
         if (at && (!deadline || at < deadline)) deadline = at;
     }
     std::size_t append(pollfd fd) {
@@ -310,6 +311,21 @@ struct PolkitBinding {
 };
 #endif
 
+#ifdef HYPRWORKS_HAS_DBUS
+struct BusBinding {
+    static constexpr std::size_t limit = 8;
+    dbus::Connection connection;
+    dbus::WaitSet wait;
+    std::size_t offset = 0;
+    bool pending() const { return status_pending || !events.empty(); }
+    void retain(dbus::Update update) { status_pending |= update.status_changed; events = std::move(update.events); }
+    std::vector<dbus::Event> events;
+    int handle = LUA_NOREF, on_event = LUA_NOREF, on_status = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false, status_pending = true;
+};
+#endif
+
 struct InvocationState {
     InvocationState();
     ~InvocationState();
@@ -332,18 +348,6 @@ struct InvocationState {
     std::vector<std::shared_ptr<ProcessBinding>> processes;
     std::vector<std::shared_ptr<WatchBinding>> watches;
 #ifdef HYPRWORKS_HAS_DBUS
-    struct BusBinding {
-        static constexpr std::size_t limit = 8;
-        dbus::Connection connection;
-        dbus::WaitSet wait;
-        std::size_t offset = 0;
-        bool pending() const { return status_pending || !events.empty(); }
-        void retain(dbus::Update update) { status_pending |= update.status_changed; events = std::move(update.events); }
-        std::vector<dbus::Event> events;
-        int handle = LUA_NOREF, on_event = LUA_NOREF, on_status = LUA_NOREF;
-        std::uint64_t generation = 0;
-        bool closed = false, status_pending = true;
-    };
     std::vector<std::shared_ptr<BusBinding>> buses;
 #endif
     host::FileWatch reload_watch;

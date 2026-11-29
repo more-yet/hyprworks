@@ -6,7 +6,6 @@ namespace {
 
 constexpr char metatable[] = "hyprworks.dbus";
 constexpr char fd_metatable[] = "hyprworks.dbus.fd";
-using Bus = InvocationState::BusBinding;
 
 dbus::FileDescriptor& descriptor(lua_State* lua, int index) {
     auto* fd = static_cast<dbus::FileDescriptor*>(luaL_testudata(lua, index, fd_metatable));
@@ -35,8 +34,8 @@ int fd_duplicate(lua_State* lua) {
     return protected_call(lua, [&](lua_State* lua) { push_descriptor(lua, *result); return 1; }, 1);
 }
 
-Bus& bus_handle(lua_State* lua, bool closed = false) {
-    auto* handle = static_cast<std::shared_ptr<Bus>*>(luaL_testudata(lua, 1, metatable));
+BusBinding& bus_handle(lua_State* lua, bool closed = false) {
+    auto* handle = static_cast<std::shared_ptr<BusBinding>*>(luaL_testudata(lua, 1, metatable));
     if (!handle) throw std::runtime_error("D-Bus handle expected");
     if (invocation(lua).closing) throw std::runtime_error("invocation is shutting down");
     auto& bus = **handle;
@@ -186,7 +185,7 @@ int bus_open(lua_State* lua) {
     }, 0, 0, 1);
     if (parsed < 0) return -1;
     auto& slot = vacant_slot(state.buses);
-    auto bus = std::make_shared<Bus>();
+    auto bus = std::make_shared<BusBinding>();
     const auto result = bus->connection.start(system, address);
     if (!result) return operation_result(lua, result);
     return open_active(lua, slot, bus, metatable);
@@ -426,7 +425,7 @@ void register_dbus(lua_State* lua) {
         {"close", guarded<bus_close>}, {nullptr, nullptr},
     };
     userdata_methods(lua, methods);
-    lua_pushcfunction(lua, release_userdata<Bus>); lua_setfield(lua, -2, "__gc");
+    lua_pushcfunction(lua, release_userdata<BusBinding>); lua_setfield(lua, -2, "__gc");
     lua_pushcfunction(lua, guarded<bus_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks D-Bus connection"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);
