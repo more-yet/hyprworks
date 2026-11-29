@@ -99,6 +99,17 @@ admission and signal submission. Requests retain their messages until reply,
 expiry, interface removal or caller departure. Received FDs are duplicated before
 message release, and delivered values retain their own ownership.
 
+Connectivity owns one system-bus connection and separate NetworkManager and BlueZ
+state. ObjectManager snapshots become typed records; saved NetworkManager settings
+are bounded and retained for profile updates. Signal-driven refreshes reject reads
+crossed by changes. Object removal, profile edits and daemon replacement retire
+IDs before later actions can use them.
+
+The connectivity owner also holds agent requests, bounded action completions and
+Bluetooth discovery sessions. Decisions are admitted against live request IDs.
+Discovery cancellation waits for an outstanding start before releasing its session;
+bus closure releases daemon-owned resources. Lua supplies presentation and policy.
+
 Portal routing authenticates bus ownership and dispatches protocol operations.
 Dialog admission converts recognized fields into native records before exporting
 the request. Snapshots serialize those records; decisions check the request

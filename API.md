@@ -112,6 +112,102 @@ Omit it or set it to zero to keep delegated notifications until dismissal.
 Positive sender timeouts take precedence.
 `notifications:close(id, reason)` requires the protocol close reason.
 
+### Connectivity
+
+`hw.connectivity()` observes NetworkManager and BlueZ through one system-bus
+connection. It provides `snapshot`, `status`, `on_change`, `on_status`,
+`on_result`, `refresh`, `restart` and `close`. Enable it with
+`HYPRWORKS_BUILD_CONNECTIVITY` (requires D-Bus support).
+
+The snapshot contains `revision`, `network`, `bluetooth` and `requests`.
+Each service reports `phase` (`unavailable`, `synchronizing`, `ready`, `failed`),
+`owner`, `error` and `agent`. Daemon replacement clears its state and pending
+interactions, then synchronizes with the new owner. A failed bus connection can
+be restarted.
+
+Object, action, request and revision IDs are decimal strings. Object dictionaries
+include `id` and `path`; relationships use IDs, with `"0"` for an absent object.
+Use IDs from the current snapshot for operations. Removed objects, replaced
+daemons and edited connection profiles retire their old IDs.
+
+| Snapshot | Fields |
+|---|---|
+| `network` | `enabled`, `wireless`, `wireless_hardware`, `state`, `connectivity`, `primary`, `devices`, `access_points`, `profiles`, `active` |
+| Network device | `interface`, `address`, `type`, `state`, `reason`, `managed`, `active`, `access_point`, `profiles`, `access_points` |
+| Access point | `ssid` (bytes), `address`, `strength` (0–100), `frequency`, `flags`, `wpa_flags`, `rsn_flags` |
+| Saved profile | `name`, `uuid`, `type`, optional `wifi` settings |
+| Active connection | `name`, `uuid`, `type`, `profile`, `devices`, `state`, `default_ipv4`, `default_ipv6` |
+| `bluetooth` | `adapters`, `devices` |
+| Bluetooth adapter | `name`, `address`, `powered`, `discovering`, `discoverable`, `pairable`, `discovery_owned` |
+| Bluetooth device | `adapter`, `name`, `address`, `icon`, `paired`, `connected`, `trusted`, `blocked`, `services_resolved`, `uuids`, optional `rssi` and `battery` |
+
+State codes and wireless flags retain their NetworkManager values. The shell
+chooses labels, grouping, sorting and preferred devices.
+
+#### Operations
+
+These methods return an action ID or `nil, error`:
+
+| Method | Operation |
+|---|---|
+| `set_networking(enabled)`, `set_wireless(enabled)` | Set NetworkManager networking or Wi-Fi radio state |
+| `scan(device)` | Request a Wi-Fi scan |
+| `activate(device, profile [, access_point])` | Activate an existing connection |
+| `connect_wifi(device, settings [, access_point])` | Create a persistent, user-scoped Wi-Fi profile and activate it |
+| `update_wifi(profile, settings)` | Replace wireless authentication settings while retaining other settings groups |
+| `deactivate(active)`, `forget_network(profile)` | Disconnect or delete a saved profile |
+| `set_bluetooth_powered(adapter, enabled)` | Set adapter power |
+| `discover(adapter [, seconds])` | Acquire a discovery session for 1–300 seconds; default 30 |
+| `pair(device)`, `connect_bluetooth(device)`, `disconnect_bluetooth(device)` | Pair or change device connection state |
+| `set_trusted(device, trusted)`, `forget_bluetooth(device)` | Set trust or remove the device |
+
+`on_result(connection, result)` receives `id`, `outcome`, `may_have_executed`,
+`error` and `path`. Outcomes are `acknowledged`, `rejected`, `failed` and `cancelled`.
+Activation results include the active connection's path. Acknowledgment means
+the daemon accepted the operation; observe the snapshot for connection state.
+
+`cancel(action)` consumes an outstanding action; pairing also sends
+`CancelPairing`. `stop_discovery(adapter)` releases the owned discovery session,
+including a start still awaiting its reply. Closing releases agents, requests
+and discovery ownership, and returns all undelivered action results as an array.
+Results remain owned until callback admission or close.
+
+Wi-Fi settings accept `name`, `ssid` (1–32 bytes), `security` (`open`, `owe`,
+`wpa-psk`, `sae`, `wpa-eap`), `password`, `hidden` and `autoconnect`.
+Enterprise settings add `eap` (`peap`, `ttls`, `tls`), `identity`,
+`anonymous_identity`, `domain`, `inner`, `ca_certificate`, `client_certificate`
+and `private_key`. Certificate fields are absolute file paths. An empty CA path
+uses system CAs. Defaults are open security, autoconnect enabled, PEAP and
+MSCHAPv2. Empty credentials allow NetworkManager to request them through an agent.
+Snapshot Wi-Fi settings contain public profile metadata.
+
+#### Credential and pairing requests
+
+Call `agent("network" | "bluetooth", enabled)` to register or withdraw an agent.
+The snapshot's `agent` flag reports successful registration. Bluetooth pairing
+requires that flag; registration uses `KeyboardDisplay`. The native owner
+authenticates the calling daemon and retains requests until response or cancellation.
+
+Each request contains `id`, `service`, `kind`, `object` and `name`. Kinds are:
+
+- `secrets`: `setting`, profile `uuid`, NetworkManager `flags` and required
+  credential names in `fields`.
+- `pin`, `passkey`: request a PIN or numeric passkey.
+- `confirmation`: confirm the numeric `passkey`.
+- `authorization`, `service`: authorize pairing or the service in `uuid`.
+- `display_pin`, `display_passkey`: display `value`, or `passkey` and `entered`.
+
+Respond with `respond(id, {accept = false})` to reject or dismiss, or
+`{accept = true, secrets = {psk = "..."}}` for credentials,
+`{accept = true, value = "123456"}` for PIN/passkey input, and
+`{accept = true}` for confirmation. Passkeys use up to six digits; display them
+with leading zeroes. Display requests acknowledge the daemon immediately and
+remain available for presentation.
+
+Responses validate before completing once. Cancellation, expiry and daemon
+departure retire request IDs. Requests expire after two minutes. Each connection
+admits 16 outstanding actions and eight agent requests.
+
 ### D-Bus services
 
 `hw.dbus {bus = "session"}` (or `"system"`) opens an asynchronous connection.

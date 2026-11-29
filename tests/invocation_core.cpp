@@ -119,6 +119,27 @@ int main() {
             script(closing ? "assert(result_deliveries == 0)" : "assert(result_deliveries == 1); result_owner:close()");
             script("collectgarbage('restart')");
         }
+#ifdef HYPRWORKS_HAS_CONNECTIVITY
+        state.connectivity.emplace();
+        lua_getglobal(state.lua, "hw"); register_connectivity(state.lua); lua_pop(state.lua, 1);
+        script(R"(
+            connectivity = hw.connectivity()
+            connectivity_deliveries = 0
+            connectivity:on_result(function(c, result)
+                assert(result.id == "31")
+                connectivity_deliveries = connectivity_deliveries + 1
+                local remaining = c:close()
+                assert(#remaining == 1 and remaining[1].id == "32")
+            end)
+        )");
+        state.connectivity->results = {
+            {{31, hyprworks::ActionOutcome::acknowledged, true, {}}, {}},
+            {{32, hyprworks::ActionOutcome::acknowledged, true, {}}, {}},
+        };
+        assert(dispatch_connectivity(state.lua, *state.connectivity) == 0);
+        assert(state.connectivity->closed && state.connectivity->results.empty());
+        script("assert(connectivity_deliveries == 1 and #connectivity:close() == 0)");
+#endif
         state.closing = true;
         lua_close(state.lua); state.lua = nullptr;
     }

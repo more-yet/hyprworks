@@ -27,6 +27,9 @@ void active_connections(InvocationState& state, Visit visit) {
 #ifdef HYPRWORKS_HAS_UPOWER
     if (auto& b = state.power; b && !b->closed) visit(*b, b->connection);
 #endif
+#ifdef HYPRWORKS_HAS_CONNECTIVITY
+    if (auto& b = state.connectivity; b && !b->closed) visit(*b, b->connection);
+#endif
 #ifdef HYPRWORKS_HAS_AUDIO
     if (auto& b = state.audio; b && !b->closed) visit(*b, b->connection);
 #endif
@@ -132,6 +135,9 @@ int open_module(lua_State* lua) {
     lua_setfield(lua, -2, "hyprland");
 #ifdef HYPRWORKS_HAS_UPOWER
     register_upower(lua);
+#endif
+#ifdef HYPRWORKS_HAS_CONNECTIVITY
+    register_connectivity(lua);
 #endif
 #ifdef HYPRWORKS_HAS_AUDIO
     register_audio(lua);
@@ -325,6 +331,9 @@ void Invocation::close() noexcept {
 #ifdef HYPRWORKS_HAS_UPOWER
     state.power.reset();
 #endif
+#ifdef HYPRWORKS_HAS_CONNECTIVITY
+    state.connectivity.reset();
+#endif
     state.loaded = false;
 }
 
@@ -516,6 +525,10 @@ void Invocation::dispatch() {
 #ifdef HYPRWORKS_HAS_UPOWER
     if (status >= 0 && state.power)
         status = deliver_observer(state.lua, *state.power);
+#endif
+#ifdef HYPRWORKS_HAS_CONNECTIVITY
+    if (status >= 0 && state.connectivity)
+        status = dispatch_connectivity(state.lua, *state.connectivity);
 #endif
 #ifdef HYPRWORKS_HAS_AUDIO
     if (status >= 0 && state.audio)

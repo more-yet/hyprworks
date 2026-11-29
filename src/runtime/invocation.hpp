@@ -6,6 +6,9 @@
 #ifdef HYPRWORKS_HAS_DBUS
 #include <hyprworks/dbus.hpp>
 #endif
+#ifdef HYPRWORKS_HAS_CONNECTIVITY
+#include <hyprworks/connectivity.hpp>
+#endif
 #ifdef HYPRWORKS_HAS_DESKTOP
 #include <hyprworks/desktop.hpp>
 #endif
@@ -296,6 +299,23 @@ struct PowerBinding {
 };
 #endif
 
+#ifdef HYPRWORKS_HAS_CONNECTIVITY
+struct ConnectivityBinding {
+    connectivity::Connection connection;
+    connectivity::WaitSet wait;
+    std::size_t offset = 0;
+    bool pending() const { return status_pending || change_pending || !results.empty(); }
+    void retain(connectivity::Update update) {
+        status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
+        for (auto& result : update.results) results.push_back(std::move(result));
+    }
+    std::vector<connectivity::Result> results;
+    int handle = LUA_NOREF, on_change = LUA_NOREF, on_status = LUA_NOREF, on_result = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false, change_pending = false, status_pending = false;
+};
+#endif
+
 #ifdef HYPRWORKS_HAS_POLKIT
 struct PolkitBinding {
     polkit::Agent agent;
@@ -373,6 +393,9 @@ struct InvocationState {
 #endif
 #ifdef HYPRWORKS_HAS_UPOWER
     std::optional<PowerBinding> power;
+#endif
+#ifdef HYPRWORKS_HAS_CONNECTIVITY
+    std::optional<ConnectivityBinding> connectivity;
 #endif
 #ifdef HYPRWORKS_HAS_GUI
     std::unique_ptr<Gui> gui;
@@ -479,6 +502,10 @@ void push_bus_event(lua_State* lua, const dbus::Event& event);
 
 #ifdef HYPRWORKS_HAS_UPOWER
 void register_upower(lua_State* lua);
+#endif
+#ifdef HYPRWORKS_HAS_CONNECTIVITY
+void register_connectivity(lua_State* lua);
+int dispatch_connectivity(lua_State* lua, ConnectivityBinding& binding);
 #endif
 
 #ifdef HYPRWORKS_HAS_AUDIO

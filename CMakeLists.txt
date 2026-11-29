@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.4.3 LANGUAGES CXX)
+project(hyprworks VERSION 0.4.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
@@ -13,6 +13,8 @@ option(HYPRWORKS_BUILD_GUI "Enable the Wayland/Cairo GUI" ${PROJECT_IS_TOP_LEVEL
 option(HYPRWORKS_BUILD_SHORTCUTS "Enable native Hyprland global shortcuts through Wayland" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_UPOWER "Enable native UPower observation through sd-bus" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_DBUS "Enable native D-Bus calls and services through sd-bus" ${PROJECT_IS_TOP_LEVEL})
+cmake_dependent_option(HYPRWORKS_BUILD_CONNECTIVITY "Enable NetworkManager and BlueZ contracts"
+    ${PROJECT_IS_TOP_LEVEL} "HYPRWORKS_BUILD_DBUS" OFF)
 option(HYPRWORKS_BUILD_MPRIS "Enable native MPRIS media control through sd-bus" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_NOTIFICATIONS "Enable native desktop notification serving through sd-bus" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_TRAY "Enable native StatusNotifier and D-Bus menus through sd-bus" ${PROJECT_IS_TOP_LEVEL})
@@ -131,6 +133,13 @@ if(HYPRWORKS_BUILD_LUA)
             add_test(NAME job-reconnect COMMAND "${DBUS_RUN_SESSION_EXECUTABLE}" -- sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/job.sh"
                 $<TARGET_FILE:hyprworks-cli>)
             set_tests_properties(job-reconnect PROPERTIES TIMEOUT 15 ENVIRONMENT "HYPRWORKS_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests")
+            if(HYPRWORKS_BUILD_CONNECTIVITY)
+                add_executable(hyprworks-connectivity-core tests/connectivity_core.cpp)
+                target_link_libraries(hyprworks-connectivity-core PRIVATE hyprworks PkgConfig::HYPRWORKS_libsystemd)
+                target_compile_options(hyprworks-connectivity-core PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+                add_test(NAME connectivity-core COMMAND "${DBUS_RUN_SESSION_EXECUTABLE}" -- $<TARGET_FILE:hyprworks-connectivity-core>)
+                set_tests_properties(connectivity-core PROPERTIES TIMEOUT 20)
+            endif()
         endif()
         if(HYPRWORKS_BUILD_POLKIT)
             add_executable(hyprworks-polkit-core tests/polkit_core.cpp src/native/polkit.cpp)
@@ -240,7 +249,7 @@ if(HYPRWORKS_BUILD_LUA)
     endif()
 endif()
 
-foreach(feature IN ITEMS AUDIO DBUS DESKTOP MPRIS NOTIFICATIONS POLKIT TRAY UPOWER)
+foreach(feature IN ITEMS AUDIO CONNECTIVITY DBUS DESKTOP MPRIS NOTIFICATIONS POLKIT TRAY UPOWER)
     if(HYPRWORKS_BUILD_${feature})
         string(TOLOWER "${feature}" source)
         target_sources(hyprworks PRIVATE "src/native/${source}.cpp")
