@@ -343,14 +343,14 @@ std::expected<std::uint64_t, std::string> MediaConnection::seek(const PlayerKey&
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
 
-std::expected<std::uint64_t, std::string> MediaConnection::set_position(const PlayerKey& key, const std::string& track_id, std::int64_t position) {
+std::expected<std::uint64_t, std::string> MediaConnection::set_position(const PlayerKey& key, std::string_view track_id, std::int64_t position) {
     try {
         const auto& player = state_->target(key);
         if (!player.can_control || !player.can_seek) throw std::runtime_error("MPRIS seeking is not supported");
         if (track_id.empty() || track_id != player.metadata.track_id || track_id == "/org/mpris/MediaPlayer2/TrackList/NoTrack" ||
             position < 0 || (player.metadata.length && position > *player.metadata.length)) throw std::runtime_error("stale track or invalid MPRIS position");
         auto message = dbus::method(state_->bus, key.owner.c_str(), path, player_interface, "SetPosition");
-        check(sd_bus_message_append(message.get(), "ox", track_id.c_str(), position));
+        check(sd_bus_message_append(message.get(), "ox", player.metadata.track_id.c_str(), position));
         return state_->send_command(key, message.get());
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
@@ -382,23 +382,24 @@ std::expected<std::uint64_t, std::string> MediaConnection::set_shuffle(const Pla
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
 
-std::expected<std::uint64_t, std::string> MediaConnection::set_loop_status(const PlayerKey& key, const std::string& loop_status) {
+std::expected<std::uint64_t, std::string> MediaConnection::set_loop_status(const PlayerKey& key, std::string_view loop_status) {
     try {
         const auto& player = state_->target(key);
         if (!player.can_control || !player.loop_status || (loop_status != "None" && loop_status != "Track" && loop_status != "Playlist"))
             throw std::runtime_error("unsupported MPRIS loop status");
-        return state_->set_property(key, "LoopStatus", "s", loop_status.c_str());
+        const char* value = loop_status == "None" ? "None" : loop_status == "Track" ? "Track" : "Playlist";
+        return state_->set_property(key, "LoopStatus", "s", value);
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
 
-std::expected<std::uint64_t, std::string> MediaConnection::open_uri(const PlayerKey& key, const std::string& uri) {
+std::expected<std::uint64_t, std::string> MediaConnection::open_uri(const PlayerKey& key, std::string_view uri) {
     try {
         const auto& player = state_->target(key);
         const auto colon = uri.find(':');
-        if (!player.can_control || uri.empty() || uri.size() > 16384 || uri.contains('\0') || colon == std::string::npos ||
+        if (!player.can_control || uri.size() > 16384 || uri.contains('\0') || colon == std::string_view::npos ||
             std::ranges::find(player.uri_schemes, uri.substr(0, colon)) == player.uri_schemes.end()) throw std::runtime_error("unsupported MPRIS URI");
         auto message = dbus::method(state_->bus, key.owner.c_str(), path, player_interface, "OpenUri");
-        check(sd_bus_message_append(message.get(), "s", uri.c_str()));
+        check(sd_bus_message_append(message.get(), "s", std::string(uri).c_str()));
         return state_->send_command(key, message.get());
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }

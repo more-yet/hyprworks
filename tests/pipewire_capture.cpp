@@ -87,9 +87,9 @@ int main(int argc, char** argv) {
     assert(argc == 2);
     Connection portal;
     hyprworks::dbus::FileDescriptor remote;
-    std::string node = argv[1], session;
-    if (node == "--portal" || node == "--portal-monitor") {
-        const std::uint64_t types = node == "--portal-monitor" ? 1 : 2;
+    std::string serial = argv[1], session;
+    if (serial == "--portal" || serial == "--portal-monitor") {
+        const std::uint64_t types = serial == "--portal-monitor" ? 1 : 2;
         assert(portal.start(false));
         assert(portal.subscribe("type='signal',interface='org.freedesktop.portal.Request',member='Response'"));
         const auto created = request(portal, "CreateSession", {options({
@@ -100,7 +100,8 @@ int main(int argc, char** argv) {
         const auto started = request(portal, "Start", {{"o", session}, {"s", std::string{}},
             options({{"handle_token", {"s", std::string("start")}}})});
         const auto& streams = std::get<Body>(field(started, "streams").data);
-        node = std::to_string(std::get<std::uint64_t>(std::get<Body>(streams.front().data).front().data));
+        serial = std::to_string(std::get<std::uint64_t>(
+            field(std::get<Body>(streams.front().data)[1], "pipewire-serial").data));
         const auto result = call(portal, "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote", {{"o", session}, {"a{sv}", Body{}}});
         remote = std::get<hyprworks::dbus::FileDescriptor>(result.front().data);
     }
@@ -115,7 +116,7 @@ int main(int argc, char** argv) {
         pw_context_connect_fd(context, fcntl(remote.get(), F_DUPFD_CLOEXEC, 3), nullptr, 0);
     assert(core);
     consumer.stream = pw_stream_new(core, "Hyprworks capture lifetime check",
-        pw_properties_new(PW_KEY_TARGET_OBJECT, node.c_str(), PW_KEY_MEDIA_TYPE, "Video",
+        pw_properties_new(PW_KEY_TARGET_OBJECT, serial.c_str(), PW_KEY_MEDIA_TYPE, "Video",
             PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", nullptr));
     assert(consumer.stream);
     pw_stream_events events{};

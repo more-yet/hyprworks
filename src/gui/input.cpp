@@ -175,9 +175,7 @@ const wl_pointer_listener pointer_listener{
     .axis_discrete = [](void*, wl_pointer*, std::uint32_t, int) {},
     .axis_value120 = [](void*, wl_pointer*, std::uint32_t, int) {},
     .axis_relative_direction = [](void*, wl_pointer*, std::uint32_t, std::uint32_t) {},
-#ifdef WL_POINTER_WARP_SINCE_VERSION
     .warp = nullptr,
-#endif
 };
 
 const wl_touch_listener touch_listener{
@@ -300,11 +298,9 @@ const zwp_text_input_v3_listener ime_listener{
             seat.delete_before = seat.delete_after = 0;
         });
     },
-#ifdef ZWP_TEXT_INPUT_V3_ACTION_SINCE_VERSION
     .action = nullptr,
     .language = nullptr,
     .preedit_hint = nullptr,
-#endif
 };
 
 Offer::~Offer() {
@@ -321,14 +317,14 @@ static void offer_type(Offer& offer, const char* mime) {
 
 static void send_payload(Gui& gui, const std::vector<ClipboardFormat>& formats, const char* mime, int fd) {
     const auto found = std::ranges::find(formats, mime, &ClipboardFormat::mime);
-    if (found == formats.end() || gui.transfers.size() >= 16) { close(fd); return; }
+    if (found == formats.end() || gui.clipboard.transfers.size() == 16) { close(fd); return; }
     const int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return; }
     protocol(gui, [&] {
         Transfer transfer; transfer.source = found->payload;
         transfer.deadline = Clock::now() + std::chrono::seconds(5);
-        gui.transfers.push_back(std::move(transfer));
-        gui.transfers.back().fd = fd; fd = -1;
+        gui.clipboard.transfers.push_back(std::move(transfer));
+        gui.clipboard.transfers.back().fd = fd; fd = -1;
     });
     if (fd >= 0) close(fd);
 }
@@ -416,7 +412,7 @@ static void capture_selection(Seat& seat, bool primary);
 static void retire_collection(Seat& seat, bool primary) {
     auto& selection = seat.selections[primary];
     ++selection.revision; selection.collection.reset();
-    for (auto& transfer : seat.gui->transfers)
+    for (auto& transfer : seat.gui->clipboard.transfers)
         if (transfer.history_seat == seat.id && transfer.primary == primary && transfer.fd >= 0)
             close(std::exchange(transfer.fd, -1));
 }
@@ -431,7 +427,7 @@ static void clear_control(Seat& seat) {
     seat.control_offers.clear();
     if (seat.control) ext_data_control_device_v1_destroy(seat.control);
     seat.control = nullptr; seat.primary_available = false;
-    seat.gui->clipboard_pending = true;
+    seat.gui->clipboard.pending = true;
 }
 
 const ext_data_control_offer_v1_listener control_offer_listener{
@@ -447,7 +443,7 @@ static void control_selection(Seat& seat, ext_data_control_offer_v1* native, boo
         std::erase_if(seat.control_offers, [&](const auto& offer) { return offer.get() == previous && offer.get() != selection.offer; });
         retire_collection(seat, primary);
         if (primary) seat.primary_available = true;
-        seat.gui->clipboard_pending = true;
+        seat.gui->clipboard.pending = true;
         capture_selection(seat, primary);
     });
 }
@@ -490,7 +486,7 @@ const ext_data_control_source_v1_listener control_source_listener{
 };
 
 void attach_seat_services(Seat& seat) {
-    if (seat.gui->clipboard_active && seat.gui->data_control && !seat.control) {
+    if (seat.gui->clipboard.active && seat.gui->data_control && !seat.control) {
         seat.control = ext_data_control_manager_v1_get_data_device(seat.gui->data_control, seat.native);
         if (!seat.control) throw std::runtime_error("cannot create clipboard control");
         ext_data_control_device_v1_add_listener(seat.control, &control_listener, &seat);
@@ -623,19 +619,17 @@ static int adjacent_cursor(Element& element, int position, int direction) {
 
 ClipboardPayload::~ClipboardPayload() { if (file >= 0) close(file); }
 
-static std::string clipboard_marker(const Gui& gui) {
-    return "application/x-hyprworks-owner-" + std::to_string(getpid()) + "-" +
-        std::to_string(reinterpret_cast<std::uintptr_t>(&gui));
-}
+Clipboard::Clipboard() : marker("application/x-hyprworks-owner-" + std::to_string(getpid()) + "-" +
+    std::to_string(reinterpret_cast<std::uintptr_t>(this))) {}
 
-static void publish_selection(Seat& seat, std::vector<ClipboardFormat> formats, bool primary = false) {
+static void publish_selection(Seat& seat, std::vector<ClipboardFormat> formats, bool primary = false, bool retained = false) {
     if (seat.control) {
         if (primary && !seat.primary_available) throw std::runtime_error("primary selection is unavailable");
         auto* source = ext_data_control_manager_v1_create_data_source(seat.gui->data_control);
         if (!source) throw std::runtime_error("cannot create clipboard source");
         ext_data_control_source_v1_add_listener(source, &control_source_listener, &seat);
         for (const auto& format : formats) ext_data_control_source_v1_offer(source, format.mime.c_str());
-        ext_data_control_source_v1_offer(source, clipboard_marker(*seat.gui).c_str());
+        if (retained) ext_data_control_source_v1_offer(source, seat.gui->clipboard.marker.c_str());
         if (primary) ext_data_control_device_v1_set_primary_selection(seat.control, source);
         else ext_data_control_device_v1_set_selection(seat.control, source);
         auto& selection = seat.selections[primary];
@@ -667,7 +661,7 @@ static const std::string& offered_mime(const Offer& offer, std::string_view mime
 }
 
 static void receive_offer(Offer& offer, const std::string& mime, Transfer transfer) {
-    auto& transfers = offer.gui->transfers;
+    auto& transfers = offer.gui->clipboard.transfers;
     if (transfers.size() == 16) throw std::runtime_error("clipboard transfer limit reached");
     transfer.deadline = Clock::now() + std::chrono::seconds(5);
     transfers.push_back(std::move(transfer));
@@ -686,12 +680,6 @@ static Offer* selection_offer(Seat& seat, bool primary) {
     return seat.control ? seat.selections[primary].offer : primary ? nullptr : seat.selection;
 }
 
-static void receive_selection(Seat& seat, std::string_view mime, Transfer transfer, bool primary = false) {
-    auto* offer = selection_offer(seat, primary);
-    if (!offer) throw std::runtime_error("seat has no selection");
-    receive_offer(*offer, offered_mime(*offer, mime), std::move(transfer));
-}
-
 static void collect_next(Seat& seat, bool primary) {
     auto& selection = seat.selections[primary];
     assert(selection.offer && selection.collection);
@@ -706,12 +694,12 @@ static void collect_next(Seat& seat, bool primary) {
 }
 
 static void capture_selection(Seat& seat, bool primary) {
-    auto& gui = *seat.gui;
+    auto& clipboard = seat.gui->clipboard;
     auto& selection = seat.selections[primary];
     const auto* offer = selection.offer;
-    if ((!gui.clipboard_history && !gui.clipboard_persist) || selection.collection || !offer ||
+    if ((!clipboard.history && !clipboard.persist) || selection.collection || !offer ||
         offer->types.empty() || offer->types.size() > 16 ||
-        std::ranges::contains(offer->types, clipboard_marker(gui)) ||
+        std::ranges::contains(offer->types, clipboard.marker) ||
         std::ranges::contains(offer->types, "x-kde-passwordManagerHint") ||
         std::ranges::contains(offer->types, "application/x-keepassxc")) return;
     selection.collection.emplace();
@@ -719,11 +707,12 @@ static void capture_selection(Seat& seat, bool primary) {
 }
 
 static void finish_history(Gui& gui, Transfer& transfer) {
+    auto& clipboard = gui.clipboard;
     auto* seat = find_seat(gui, transfer.history_seat);
     if (!seat) return;
     auto& selection = seat->selections[transfer.primary];
     if (!selection.collection || selection.revision != transfer.history_revision) return;
-    if (!transfer.error.empty() || (!gui.clipboard_history && !gui.clipboard_persist)) {
+    if (!transfer.error.empty()) {
         selection.collection.reset(); return;
     }
     auto& collection = *selection.collection;
@@ -732,18 +721,18 @@ static void finish_history(Gui& gui, Transfer& transfer) {
     collection.bytes += payload->size;
     collection.formats.push_back({selection.offer->types[collection.formats.size()], std::move(payload)});
     if (collection.formats.size() < selection.offer->types.size()) { collect_next(*seat, transfer.primary); return; }
-    if (gui.clipboard_history) {
-        while (!gui.clipboard_entries.empty() &&
-            (gui.clipboard_entries.size() == 32 || collection.bytes > 32 * 1024 * 1024 - gui.clipboard_bytes)) {
-            gui.clipboard_bytes -= gui.clipboard_entries.front().bytes;
-            gui.clipboard_entries.erase(gui.clipboard_entries.begin());
+    if (clipboard.history) {
+        while (!clipboard.entries.empty() &&
+            (clipboard.entries.size() == 32 || collection.bytes > 32 * 1024 * 1024 - clipboard.bytes)) {
+            clipboard.bytes -= clipboard.entries.front().bytes;
+            clipboard.entries.erase(clipboard.entries.begin());
         }
-        if (gui.next_clipboard == UINT64_MAX) throw std::runtime_error("clipboard identity limit reached");
-        gui.clipboard_entries.push_back({++gui.next_clipboard, seat->id, transfer.primary, collection.formats, collection.bytes});
-        gui.clipboard_bytes += collection.bytes;
+        if (clipboard.next_id == UINT64_MAX) throw std::runtime_error("clipboard identity limit reached");
+        clipboard.entries.push_back({++clipboard.next_id, seat->id, transfer.primary, collection.formats, collection.bytes});
+        clipboard.bytes += collection.bytes;
     }
-    if (gui.clipboard_persist) publish_selection(*seat, std::move(collection.formats), transfer.primary);
-    selection.collection.reset(); gui.clipboard_pending = true;
+    if (clipboard.persist) publish_selection(*seat, std::move(collection.formats), transfer.primary, true);
+    selection.collection.reset(); clipboard.pending = true;
 }
 
 static void paste(Seat& seat, Surface& surface) {
@@ -789,9 +778,12 @@ static int clipboard_read(lua_State* lua) {
     auto& seat = clipboard_seat(lua);
     lua_pushvalue(lua, 4); int callback = luaL_ref(lua, LUA_REGISTRYINDEX);
     try {
+        auto* offer = selection_offer(seat, primary);
+        if (!offer) throw std::runtime_error("seat has no selection");
+        const auto& type = offered_mime(*offer, {mime, size});
         Transfer transfer; transfer.callback = callback; transfer.limit = static_cast<std::size_t>(limit);
         if (path) transfer.destination = std::make_unique<host::FileWriter>(std::string(path, length));
-        receive_selection(seat, {mime, size}, std::move(transfer), primary);
+        receive_offer(*offer, type, std::move(transfer));
     } catch (...) { unref(lua, callback); throw; }
     lua_pushboolean(lua, true); return 1;
 }
@@ -907,7 +899,7 @@ static int drag_read(lua_State* lua) {
         Transfer transfer; transfer.callback = callback; transfer.limit = static_cast<std::size_t>(limit);
         receive_offer(*seat.drag_offer, offered_mime(*seat.drag_offer, {mime, size}), std::move(transfer));
         const auto found = std::ranges::find_if(seat.offers, [&](const auto& offer) { return offer.get() == seat.drag_offer; });
-        seat.gui->transfers.back().drop = std::move(*found);
+        seat.gui->clipboard.transfers.back().drop = std::move(*found);
         seat.offers.erase(found); seat.drag_offer = nullptr;
     } catch (...) { unref(lua, callback); throw; }
     return 0;
@@ -930,7 +922,7 @@ static int clipboard_snapshot(lua_State* lua) {
         }
         seats.push_back(std::move(record));
     }
-    const auto entries = gui.clipboard_entries;
+    const auto entries = gui.clipboard.entries;
     return protected_call(lua, [&](lua_State* lua) {
         lua_createtable(lua, 0, 2);
         lua_createtable(lua, static_cast<int>(seats.size()), 0);
@@ -971,18 +963,21 @@ static int clipboard_snapshot(lua_State* lua) {
 
 static int on_clipboard(lua_State* lua) {
     auto& gui = gui_state(lua);
+    auto& clipboard = gui.clipboard;
     if (!gui.data_control) throw std::runtime_error("background clipboard protocol is unavailable");
-    if (!lua_isnil(lua, 1)) luaL_checktype(lua, 1, LUA_TFUNCTION);
     bool history = false, persist = false;
     if (!lua_isnoneornil(lua, 2)) {
         luaL_checktype(lua, 2, LUA_TTABLE);
         history = boolean_field(lua, 2, "history", false); persist = boolean_field(lua, 2, "persist", false);
     }
-    gui.clipboard_pending = replace_callback(lua, 1, gui.on_clipboard, gui.owner.closing);
-    gui.clipboard_history = history; gui.clipboard_persist = persist; gui.clipboard_active = true;
+    clipboard.pending = replace_callback(lua, 1, clipboard.callback, gui.owner.closing);
+    clipboard.history = history; clipboard.persist = persist; clipboard.active = true;
     for (auto& seat : gui.seats) {
         attach_seat_services(*seat);
-        for (bool primary : {false, true}) capture_selection(*seat, primary);
+        for (bool primary : {false, true}) {
+            if (history || persist) capture_selection(*seat, primary);
+            else retire_collection(*seat, primary);
+        }
     }
     return 0;
 }
@@ -990,32 +985,32 @@ static int on_clipboard(lua_State* lua) {
 static int clipboard_restore(lua_State* lua) {
     auto& gui = gui_state(lua);
     const auto id = check_uint64(lua, 1, 1);
-    const auto found = std::ranges::find(gui.clipboard_entries, id, &ClipboardEntry::id);
-    if (found == gui.clipboard_entries.end()) throw std::runtime_error("clipboard history entry is unavailable");
+    const auto found = std::ranges::find(gui.clipboard.entries, id, &ClipboardEntry::id);
+    if (found == gui.clipboard.entries.end()) throw std::runtime_error("clipboard history entry is unavailable");
     auto* seat = find_seat(gui, found->seat);
     if (!seat || !seat->control) throw std::runtime_error("clipboard history seat is unavailable");
-    publish_selection(*seat, found->formats, found->primary);
+    publish_selection(*seat, found->formats, found->primary, true);
     return 0;
 }
 
 static int clipboard_forget(lua_State* lua) {
-    auto& gui = gui_state(lua);
+    auto& clipboard = gui_state(lua).clipboard;
     const auto id = lua_isnoneornil(lua, 1) ? 0 : check_uint64(lua, 1, 1);
-    std::erase_if(gui.clipboard_entries, [&](const auto& entry) {
+    std::erase_if(clipboard.entries, [&](const auto& entry) {
         if (id && entry.id != id) return false;
-        gui.clipboard_bytes -= entry.bytes; return true;
+        clipboard.bytes -= entry.bytes; return true;
     });
-    gui.clipboard_pending = true;
+    clipboard.pending = true;
     return 0;
 }
 
 static int clipboard_history_read(lua_State* lua) {
-    auto& gui = gui_state(lua);
+    auto& clipboard = gui_state(lua).clipboard;
     const auto id = check_uint64(lua, 1, 1);
     std::size_t size;
     const auto* mime = check_string(lua, 2, &size);
-    const auto found = std::ranges::find(gui.clipboard_entries, id, &ClipboardEntry::id);
-    if (found == gui.clipboard_entries.end()) throw std::runtime_error("clipboard history entry is unavailable");
+    const auto found = std::ranges::find(clipboard.entries, id, &ClipboardEntry::id);
+    if (found == clipboard.entries.end()) throw std::runtime_error("clipboard history entry is unavailable");
     const auto format = std::ranges::find(found->formats, std::string_view(mime, size), &ClipboardFormat::mime);
     if (format == found->formats.end()) throw std::runtime_error("clipboard history MIME type is unavailable");
     const auto payload = format->payload;
@@ -1065,6 +1060,30 @@ void transfer_io(Transfer& transfer, short events) {
         }
     } catch (const std::exception& e) { transfer.error = e.what(); }
     close(std::exchange(transfer.fd, -1));
+}
+
+void Clipboard::prepare(WaitSet& wait) {
+    wait_offset = wait.fds.size(); wait_count = transfers.size();
+    for (const auto& transfer : transfers) {
+        wait.append({transfer.fd, static_cast<short>(transfer.source ? POLLOUT : POLLIN), 0});
+        wait.due(transfer.fd < 0 ? Clock::time_point::min() : transfer.deadline);
+    }
+    if (pending) wait.due(Clock::time_point::min());
+}
+
+void Clipboard::read(const WaitSet& wait) {
+    assert(wait_count <= transfers.size() && wait_offset + wait_count <= wait.fds.size());
+    for (std::size_t i = 0; i < wait_count; ++i)
+        transfer_io(transfers[i], wait.fds[wait_offset + i].revents);
+}
+
+void Clipboard::close(lua_State* lua) {
+    for (auto& transfer : transfers) {
+        if (transfer.fd >= 0) ::close(transfer.fd);
+        unref(lua, transfer.callback);
+    }
+    transfers.clear(); entries.clear(); bytes = 0;
+    unref(lua, callback);
 }
 
 static void position_input_cursor(Surface& surface, Element& element, double x, double y, bool select) {
@@ -1455,9 +1474,16 @@ int dispatch_input(Gui& gui) {
     }
     gui.event_count = 0;
     for (auto& seat : gui.seats) if (seat->drag_dropped) clear_drag(*seat);
-    for (std::size_t i = 0; i < gui.transfers.size();) {
-        if (gui.transfers[i].fd >= 0) { ++i; continue; }
-        auto transfer = std::move(gui.transfers[i]); gui.transfers.erase(gui.transfers.begin() + static_cast<std::ptrdiff_t>(i));
+    return 0;
+}
+
+int dispatch_clipboard(Gui& gui) {
+    auto& state = gui.owner;
+    auto& clipboard = gui.clipboard;
+    auto& transfers = clipboard.transfers;
+    for (std::size_t i = 0; i < transfers.size();) {
+        if (transfers[i].fd >= 0) { ++i; continue; }
+        auto transfer = std::move(transfers[i]); transfers.erase(transfers.begin() + static_cast<std::ptrdiff_t>(i));
         if (transfer.source) continue;
         if (transfer.drop) {
             if (transfer.error.empty()) wl_data_offer_finish(transfer.drop->native);
@@ -1489,15 +1515,14 @@ int dispatch_input(Gui& gui) {
             lua_settop(state.lua, 0);
         }
     }
-    if (gui.clipboard_pending) {
-        gui.clipboard_pending = false;
-        const int reference = gui.on_clipboard;
+    if (std::exchange(clipboard.pending, false)) {
+        const int reference = clipboard.callback;
         if (reference >= 0) {
             lua_pushcfunction(state.lua, traceback);
             const auto result = protected_call(state.lua, [&](lua_State* lua) {
                 lua_rawgeti(lua, LUA_REGISTRYINDEX, reference);
                 lua_pushcfunction(lua, operation_call<clipboard_snapshot>); lua_call(lua, 0, 1);
-                if (callback_matches(lua, gui.on_clipboard, reference, 1) && !state.requests.load())
+                if (callback_matches(lua, clipboard.callback, reference, 1) && !state.requests.load())
                     lua_call(lua, 1, 0);
                 return 0;
             }, 0, 1);
@@ -1508,7 +1533,7 @@ int dispatch_input(Gui& gui) {
     return 0;
 }
 
-void register_input(lua_State* lua) {
+void register_clipboard(lua_State* lua) {
     const luaL_Reg functions[] = {
         {"clipboard_types", operation_call<clipboard_types>}, {"clipboard_read", operation_call<clipboard_read>},
         {"clipboard_write", operation_call<clipboard_write>}, {"on_clipboard", operation_call<on_clipboard>},

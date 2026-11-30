@@ -436,6 +436,9 @@ const pw_stream_events stream_events = [] {
         auto& stream = *static_cast<PortalStream*>(data);
         stream.state = state;
         if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) stream.failed = true;
+        if (state == PW_STREAM_STATE_PAUSED &&
+            (pw_properties_fetch_uint64(pw_stream_get_properties(stream.stream), PW_KEY_OBJECT_SERIAL, &stream.serial) < 0 || !stream.serial))
+            stream.failed = true;
         if (state == PW_STREAM_STATE_STREAMING) stream.next_process = Clock::now();
         else stream.next_process.reset();
     };
@@ -958,7 +961,7 @@ Portal::Portal(Gui& gui, int fps, std::string directory) : gui(gui), fps(fps), s
     require(bus.export_interface(path, screencast,
         {{"CreateSession", "oosa{sv}", "ua{sv}"}, {"SelectSources", "oosa{sv}", "ua{sv}"},
          {"Start", "oossa{sv}", "ua{sv}"}}, {},
-        {{"version", number(3), true}, {"AvailableSourceTypes", number(0), false},
+        {{"version", number(6), true}, {"AvailableSourceTypes", number(0), false},
          {"AvailableCursorModes", number(3), true}}, request_timeout));
     require(bus.export_interface(path, settings,
         {{"Read", "ss", "v"}, {"ReadAll", "as", "a{sa{sv}}"}}, {{"SettingChanged", "ssv"}},
@@ -2029,7 +2032,7 @@ void dispatch_portal(Portal& portal) {
                 if (pw_stream_trigger_process(stream->stream) < 0) failure = "PipeWire frame submission failed";
                 stream->next_process = Clock::now() + std::chrono::nanoseconds(1000000000 / portal.fps);
             }
-            ready &= stream->state >= PW_STREAM_STATE_PAUSED && pw_stream_get_node_id(stream->stream) != PW_ID_ANY;
+            ready &= stream->state >= PW_STREAM_STATE_PAUSED && stream->serial != 0;
         }
         if (!failure.empty()) {
             portal.close_session(i, 2, failure); continue;
@@ -2037,14 +2040,15 @@ void dispatch_portal(Portal& portal) {
         if (ready && session.phase == PortalSession::Phase::starting) {
             Body streams;
             for (const auto& stream : session.streams) {
-                auto properties = dictionary({{"source_type", number(stream->type)},
+                auto properties = dictionary({{"source_type", number(stream->type)}, {"pipewire-serial", number(stream->serial, "t")},
                     {"size", {"(ii)", Body{{"i", std::int64_t(stream->width)}, {"i", std::int64_t(stream->height)}}}}});
                 if (stream->type == 1)
                     std::get<Body>(properties.data).push_back({"{sv}", Body{text("position"), {"v", Body{
                         {"(ii)", Body{{"i", std::int64_t(stream->x)}, {"i", std::int64_t(stream->y)}}}}}}});
                 streams.push_back({"(ua{sv})", Body{number(pw_stream_get_node_id(stream->stream)), std::move(properties)}});
             }
-            if (!portal.bus.reply(session.request, {number(0), dictionary({{"streams", {"a(ua{sv})", std::move(streams)}}})})) {
+            if (!portal.bus.reply(session.request, {number(0), dictionary({
+                {"streams", {"a(ua{sv})", std::move(streams)}}, {"persist_mode", number(0)}})})) {
                 portal.close_session(i); continue;
             }
             session.request = 0;

@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <poll.h>
 
@@ -72,9 +73,9 @@ public:
     std::expected<void, std::string> start(const std::string& server = {});
     std::optional<ActionResult> stop() noexcept;
     std::expected<void, std::string> refresh();
-    std::expected<std::uint64_t, std::string> set_volume(Direction direction, const std::string& name, std::span<const double> volumes);
-    std::expected<std::uint64_t, std::string> set_mute(Direction direction, const std::string& name, bool mute);
-    std::expected<std::uint64_t, std::string> set_default(Direction direction, const std::string& name);
+    std::expected<std::uint64_t, std::string> set_volume(Direction direction, std::string_view name, std::span<const double> volumes);
+    std::expected<std::uint64_t, std::string> set_mute(Direction direction, std::string_view name, bool mute);
+    std::expected<std::uint64_t, std::string> set_default(Direction direction, std::string_view name);
     WaitSet prepare_wait();
     Update dispatch(const WaitSet& ready);
     const Status& status() const noexcept;

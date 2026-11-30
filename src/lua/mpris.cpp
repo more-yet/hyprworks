@@ -105,104 +105,61 @@ int media_restart(lua_State* lua) {
     return operation_result(lua, restart_observer(binding));
 }
 
-std::pair<std::string_view, std::string_view> read_player_key(lua_State* lua) {
+template<class Submit>
+int player_action(lua_State* lua, Submit submit) {
     luaL_checktype(lua, 2, LUA_TTABLE);
     field(lua, 2, "name");
-    std::size_t name_length, owner_length;
-    const char* name = check_string(lua, -1, &name_length);
+    const auto name = check_view(lua, -1);
     field(lua, 2, "owner");
-    const char* owner = check_string(lua, -1, &owner_length);
-    luaL_argcheck(lua, name_length <= 255 && owner_length <= 255, 2, "invalid player key");
-    return {{name, name_length}, {owner, owner_length}};
+    const auto owner = check_view(lua, -1);
+    luaL_argcheck(lua, name.size() <= 255 && owner.size() <= 255, 2, "invalid player key");
+    auto& binding = media_handle(lua);
+    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
+    const mpris::PlayerKey key{std::string(name), std::string(owner)};
+    return request_result(lua, submit(binding.connection, key));
 }
 
 int media_action(lua_State* lua) {
     static const char* actions[] = {"play", "pause", "play_pause", "stop", "next", "previous", "raise", "quit", nullptr};
     const auto action = check_option(lua, 3, nullptr, actions);
-    const auto [name, owner] = read_player_key(lua);
-    auto& binding = media_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
-    const mpris::PlayerKey key{std::string(name), std::string(owner)};
-    const auto result = binding.connection.action(key, static_cast<mpris::Action>(action));
-    return request_result(lua, result);
+    return player_action(lua, [&](auto& connection, const auto& key) { return connection.action(key, static_cast<mpris::Action>(action)); });
 }
 
 int media_seek(lua_State* lua) {
     const auto offset = check_integer(lua, 3);
-    const auto [name, owner] = read_player_key(lua);
-    auto& binding = media_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
-    const mpris::PlayerKey key{std::string(name), std::string(owner)};
-    const auto result = binding.connection.seek(key, offset);
-    return request_result(lua, result);
+    return player_action(lua, [&](auto& connection, const auto& key) { return connection.seek(key, offset); });
 }
 
 int media_set_position(lua_State* lua) {
-    std::size_t track_length;
-    const char* track = check_string(lua, 3, &track_length);
-    luaL_argcheck(lua, track_length <= 16384, 3, "text exceeds 16 KiB");
+    const auto track = check_view(lua, 3);
     const auto position = check_integer(lua, 4);
-    const auto [name, owner] = read_player_key(lua);
-    auto& binding = media_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
-    const mpris::PlayerKey key{std::string(name), std::string(owner)};
-    const auto result = binding.connection.set_position(key, std::string(track, track_length), position);
-    return request_result(lua, result);
+    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_position(key, track, position); });
 }
 
 int media_set_volume(lua_State* lua) {
     const auto volume = check_number(lua, 3);
-    const auto [name, owner] = read_player_key(lua);
-    auto& binding = media_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
-    const mpris::PlayerKey key{std::string(name), std::string(owner)};
-    const auto result = binding.connection.set_volume(key, volume);
-    return request_result(lua, result);
+    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_volume(key, volume); });
 }
 
 int media_set_rate(lua_State* lua) {
     const auto rate = check_number(lua, 3);
-    const auto [name, owner] = read_player_key(lua);
-    auto& binding = media_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
-    const mpris::PlayerKey key{std::string(name), std::string(owner)};
-    const auto result = binding.connection.set_rate(key, rate);
-    return request_result(lua, result);
+    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_rate(key, rate); });
 }
 
 int media_set_shuffle(lua_State* lua) {
     luaL_checktype(lua, 3, LUA_TBOOLEAN);
     const bool shuffle = lua_toboolean(lua, 3);
-    const auto [name, owner] = read_player_key(lua);
-    auto& binding = media_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
-    const mpris::PlayerKey key{std::string(name), std::string(owner)};
-    const auto result = binding.connection.set_shuffle(key, shuffle);
-    return request_result(lua, result);
+    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_shuffle(key, shuffle); });
 }
 
 int media_set_loop_status(lua_State* lua) {
-    std::size_t status_length;
-    const char* status = check_string(lua, 3, &status_length);
-    luaL_argcheck(lua, status_length <= 16384, 3, "text exceeds 16 KiB");
-    const auto [name, owner] = read_player_key(lua);
-    auto& binding = media_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
-    const mpris::PlayerKey key{std::string(name), std::string(owner)};
-    const auto result = binding.connection.set_loop_status(key, std::string(status, status_length));
-    return request_result(lua, result);
+    const auto status = check_view(lua, 3);
+    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_loop_status(key, status); });
 }
 
 int media_open_uri(lua_State* lua) {
-    std::size_t uri_length;
-    const char* uri = check_string(lua, 3, &uri_length);
-    luaL_argcheck(lua, uri_length <= 16384, 3, "text exceeds 16 KiB");
-    const auto [name, owner] = read_player_key(lua);
-    auto& binding = media_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
-    const mpris::PlayerKey key{std::string(name), std::string(owner)};
-    const auto result = binding.connection.open_uri(key, std::string(uri, uri_length));
-    return request_result(lua, result);
+    const auto uri = check_view(lua, 3);
+    return player_action(lua, [&](auto& connection, const auto& key) { return connection.open_uri(key, uri); });
 }
 
 int media_close(lua_State* lua) {

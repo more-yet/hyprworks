@@ -29,7 +29,9 @@ Inputs expose `selection_color`, `caret_color`, `caret_width` and
 Password inputs require a one-character UTF-8 `mask`. Text clips at its bounds;
 `wrap = true` enables wrapping, and `ellipsize = true` enables end ellipsis for
 unwrapped text. Image sources select `path`, `icon` or `data` in that order.
-Icons require `theme` and logical `pixels`; the runtime handles output scaling.
+Icons require `theme` and logical `pixels`; themes are resolved through
+`$XDG_DATA_HOME/icons` and `$XDG_DATA_DIRS/icons`. The runtime uses compositor
+surface-scale events for output scaling.
 SVGs use intrinsic dimensions or explicit `pixels`, with `viewBox` aspect ratio.
 Percentage-sized SVGs require `pixels`.
 
@@ -125,6 +127,17 @@ compositor's numeric monitor ID when assigned; `number` is present for numbered
 workspaces. Native events refresh membership, renames, focus and window lifetime.
 Retain `id` for capture operations and resolve
 relationships from the current snapshot.
+
+### Desktop entries
+
+`hw.desktop_entries():snapshot()` contains `revision` and `entries`.
+Each entry exposes `startup_wm_class`, the desktop file's `StartupWMClass` value,
+for matching window classes to applications. It preserves the declared spelling
+and is an empty string when absent. Metadata changes update the snapshot revision.
+
+`entries:launch(id, uris, action)` launches a published entry. Omit `action` for
+a normal launch with up to 256 URIs; supplying an action ID selects that desktop
+action and ignores `uris`.
 
 ### Content types
 
@@ -389,12 +402,14 @@ IDs survive UI reconnection; revisions bind decisions to the displayed choices.
 
 #### ScreenCast
 
-ScreenCast version 3 provides monitor and window capture, single or multiple
+ScreenCast version 6 provides monitor and window capture, single or multiple
 selection, and hidden or embedded cursors. Session dictionaries contain `id` (`t`),
 `app_id`, `parent_window`, `phase`, `types` and `multiple`. Source dictionaries
 contain `id`, `title`, `app_id` and `type`. Each start requires explicit selection.
 
-The frontend returns a permission-scoped PipeWire remote. Streams deliver BGRA
+The frontend returns a permission-scoped PipeWire remote. Target streams using
+their `pipewire-serial` (`t`) property with `PW_KEY_TARGET_OBJECT`.
+Sessions return `persist_mode = 0`. Streams deliver BGRA
 frames within 4096×4096 and renegotiate dimensions on resize. `max_fps` accepts
 1–60. Each invocation supports eight sessions and captures, with up to four
 sources per selection. Snapshots publish up to 512 sources within a 2 MiB metadata budget.
@@ -559,9 +574,8 @@ session-bus name. `--no-watch` keeps that invocation running across file edits.
 
 ### Clipboard and files
 
-Save `event.seat` from a surface input or input-driven element callback. Use
-that ID even if the copy or paste happens later. The seat needs an input serial
-for a write; the compositor decides whether to grant the selection.
+Use `event.seat` from an input callback or a seat ID from `clipboard_snapshot()`.
+Foreground writes require an input serial; background writes use clipboard control.
 
 ```lua
 assert(hw.clipboard_write(seat, {{mime = "image/png", image = capture_event.source}}))
@@ -605,7 +619,9 @@ generation `revision` and offered `types`. History records contain decimal-strin
 History retains 32 entries within 32 MiB. Collection admits up to 16
 representations, 8 MiB per representation and 16 MiB per selection. Persistence
 reclaims ownership only after every representation is received successfully.
-Replacement cancels stale collection. Password-manager hints exclude collection.
+History includes fresh local writes. Persistence and restoration suppress duplicate
+collection. Selection replacement and disabling collection cancel pending reads.
+Password-manager hints exclude collection.
 History is invocation-local; Lua can use file primitives for longer-term storage.
 All clipboard reads and writes share 16 transfers with five-second deadlines.
 

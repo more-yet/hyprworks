@@ -136,6 +136,7 @@ struct DesktopEntries::State {
                 entry.comment = copy_text(g_app_info_get_description(app), bytes);
                 entry.executable = copy_text(g_app_info_get_executable(app), bytes);
                 entry.filename = copy_text(g_desktop_app_info_get_filename(info.get()), bytes);
+                entry.startup_wm_class = copy_text(g_desktop_app_info_get_startup_wm_class(info.get()), bytes);
                 if (auto* icon = g_app_info_get_icon(app)) {
                     if (G_IS_THEMED_ICON(icon)) {
                         const auto* names = g_themed_icon_get_names(G_THEMED_ICON(icon));
@@ -249,24 +250,30 @@ Update DesktopEntries::dispatch(const WaitSet& ready) {
     return {std::exchange(state.status_pending, false), std::exchange(state.change_pending, false)};
 }
 
-std::expected<void, std::string> DesktopEntries::launch(const std::string& id, std::span<const std::string> uris, const std::string& action) {
+std::expected<void, std::string> DesktopEntries::launch(std::string_view id, std::span<const std::string_view> uris, std::string_view action) {
     auto& state = *state_;
     if (state.status.phase != Phase::ready) return std::unexpected("desktop entries are not ready");
     const auto found = std::ranges::lower_bound(state.snapshot->entries, id, {}, &Entry::id);
     if (found == state.snapshot->entries.end() || found->id != id) return std::unexpected("unknown desktop entry");
     auto* info = state.apps[static_cast<std::size_t>(found - state.snapshot->entries.begin())].get();
+    const Action* selected = nullptr;
+    std::vector<std::string> retained;
     std::unique_ptr<GList, decltype(&g_list_free)> arguments(nullptr, g_list_free);
     if (action.empty()) {
         if (uris.size() > 256) return std::unexpected("desktop launch exceeds 256 URIs");
         std::size_t bytes = 0;
-        for (auto it = uris.rbegin(); it != uris.rend(); ++it) {
-            const auto& uri = *it;
+        retained.reserve(uris.size());
+        for (const auto uri : uris) {
             if (uri.size() > 65536 || uri.contains('\0') || (bytes += uri.size()) > 1024 * 1024)
                 return std::unexpected("invalid desktop launch URI or URI budget exceeded");
-            arguments.reset(g_list_prepend(arguments.release(), const_cast<char*>(uri.c_str())));
+            retained.emplace_back(uri);
         }
-    } else if (std::ranges::find(found->actions, action, &Action::id) == found->actions.end()) {
-        return std::unexpected("unknown desktop action");
+        for (auto it = retained.rbegin(); it != retained.rend(); ++it)
+            arguments.reset(g_list_prepend(arguments.release(), it->data()));
+    } else {
+        const auto target = std::ranges::find(found->actions, action, &Action::id);
+        if (target == found->actions.end()) return std::unexpected("unknown desktop action");
+        selected = &*target;
     }
     const std::unique_ptr<GMainContext, decltype(&g_main_context_unref)> context(g_main_context_new(), g_main_context_unref);
     ContextScope scope(context.get());
@@ -283,7 +290,7 @@ std::expected<void, std::string> DesktopEntries::launch(const std::string& id, s
             completion.done = true;
         }, &completion);
     } else {
-        g_desktop_app_info_launch_action(info, action.c_str(), nullptr);
+        g_desktop_app_info_launch_action(info, selected->id.c_str(), nullptr);
         const std::unique_ptr<GDBusConnection, decltype(&g_object_unref)> bus(g_bus_get_sync(G_BUS_TYPE_SESSION, cancel.get(), nullptr), g_object_unref);
         if (bus) {
             g_dbus_connection_flush(bus.get(), cancel.get(), [](GObject* object, GAsyncResult* result, void* data) {

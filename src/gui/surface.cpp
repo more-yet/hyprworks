@@ -176,11 +176,8 @@ void reposition_popup(Surface& surface) {
     surface.popup_reposition_pending = false;
 }
 
-void update_scale(Surface& surface) {
-    if (surface.fractional) return;
-    int scale = 1;
-    for (const auto& output : surface.gui->outputs)
-        if (std::ranges::find(surface.outputs, output->id) != surface.outputs.end()) scale = std::max(scale, output->state.scale);
+static void set_scale(Surface& surface, double scale) {
+    if (scale <= 0 || scale > 8) { surface.gui->error = "unsupported surface scale"; return; }
     if (surface.scale != scale) {
         surface.scale = scale; dirty(surface); surface.configure_pending = true;
         if (surface.frame) wl_callback_destroy(std::exchange(surface.frame, nullptr));
@@ -300,26 +297,23 @@ const wl_surface_listener surface_listener{
                 if (output->native == native && std::ranges::find(surface.outputs, output->id) == surface.outputs.end())
                     surface.outputs.push_back(output->id);
             surface.configure_pending = true;
-            update_scale(surface);
         });
     },
     .leave = [](void* data, wl_surface*, wl_output* native) {
         auto& surface = *static_cast<Surface*>(data);
         for (const auto& output : surface.gui->outputs) if (output->native == native) std::erase(surface.outputs, output->id);
         surface.configure_pending = true;
-        update_scale(surface);
     },
-    .preferred_buffer_scale = [](void*, wl_surface*, int) {},
+    .preferred_buffer_scale = [](void* data, wl_surface*, int scale) {
+        auto& surface = *static_cast<Surface*>(data);
+        if (!surface.fractional) set_scale(surface, scale);
+    },
     .preferred_buffer_transform = [](void*, wl_surface*, std::uint32_t) {},
 };
 const wp_fractional_scale_v1_listener scale_listener{
     .preferred_scale = [](void* data, wp_fractional_scale_v1*, std::uint32_t scale) {
         auto& surface = *static_cast<Surface*>(data);
-        if (!scale || scale > 960) { surface.gui->error = "unsupported fractional scale"; return; }
-        if (surface.scale == scale / 120.0) return;
-        surface.scale = scale / 120.0;
-        if (surface.frame) wl_callback_destroy(std::exchange(surface.frame, nullptr));
-        surface.configure_pending = true; dirty(surface);
+        set_scale(surface, scale / 120.0);
     }
 };
 bool container(Kind kind) {
@@ -805,7 +799,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
             if (seat->ime_surface != surface.id || seat->ime_revision != surface.revision - 1 || seat->ime_element != previous_focus) continue;
             seat->ime_revision = surface.revision; seat->ime_element = next_focus;
         }
-        for (auto& transfer : gui.transfers) {
+        for (auto& transfer : gui.clipboard.transfers) {
             if (transfer.surface != surface.id || transfer.revision != surface.revision - 1 || transfer.element != previous_focus) continue;
             transfer.revision = surface.revision; transfer.element = next_focus;
         }

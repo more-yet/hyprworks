@@ -294,6 +294,20 @@ struct Transfer {
     std::unique_ptr<Offer> drop;
 };
 
+struct Clipboard {
+    const std::string marker;
+    bool active = false, pending = false, history = false, persist = false;
+    int callback = -2;
+    std::vector<ClipboardEntry> entries;
+    std::vector<Transfer> transfers;
+    std::uint64_t next_id = 0;
+    std::size_t bytes = 0, wait_offset = 0, wait_count = 0;
+    Clipboard();
+    void prepare(WaitSet& wait);
+    void read(const WaitSet& wait);
+    void close(lua_State* lua);
+};
+
 struct Gui {
     InvocationState& owner;
     wl_display* display = nullptr;
@@ -312,11 +326,7 @@ struct Gui {
     zwp_text_input_manager_v3* text_input = nullptr;
     wl_data_device_manager* data = nullptr;
     ext_data_control_manager_v1* data_control = nullptr;
-    bool clipboard_active = false, clipboard_pending = false, clipboard_history = false, clipboard_persist = false;
-    int on_clipboard = -2;
-    std::vector<ClipboardEntry> clipboard_entries;
-    std::uint64_t next_clipboard = 0;
-    std::size_t clipboard_bytes = 0;
+    Clipboard clipboard;
     hyprland_focus_grab_manager_v1* focus_grabs = nullptr;
     xkb_context* xkb = nullptr;
     xkb_compose_table* compose = nullptr;
@@ -345,10 +355,8 @@ struct Gui {
     std::vector<std::unique_ptr<Buffer>> buffers;
     std::vector<std::unique_ptr<Output>> outputs;
     std::vector<std::unique_ptr<Seat>> seats;
-    std::vector<Transfer> transfers;
     std::array<Input, 256> events;
     std::size_t event_count = 0, buffer_bytes = 0, wait_offset = static_cast<std::size_t>(-1);
-    std::size_t transfer_wait_count = 0;
     std::uint64_t next_surface = 0;
     bool read_prepared = false, outputs_pending = true, focus_pending = false, stopping = false;
     const char* error = nullptr;
@@ -403,7 +411,6 @@ int dispatch_activation(Surface& surface);
 void retire_surface(std::unique_ptr<Surface>& slot);
 void reposition_popup(Surface& surface);
 void initialize_popup(Surface& surface);
-void update_scale(Surface& surface);
 int notify_surface(Surface& surface, const int& callback, std::optional<std::uint64_t> grab_generation = {});
 int notify_element(Surface& surface, int index, const char* kind, std::shared_ptr<Image> loaded = {});
 void register_surfaces(lua_State* lua);
@@ -424,9 +431,10 @@ void destroy_seat(Seat& seat);
 void update_ime(Seat& seat);
 int process_input(Surface& surface, Input& event);
 int dispatch_input(Gui& gui);
+int dispatch_clipboard(Gui& gui);
 int dispatch_scroll(Surface& surface);
 bool replace_text(Surface& surface, Element& element, int begin, int end, std::string_view inserted);
 void transfer_io(Transfer& transfer, short events);
-void register_input(lua_State* lua);
+void register_clipboard(lua_State* lua);
 
 }

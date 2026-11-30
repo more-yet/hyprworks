@@ -42,7 +42,6 @@ const wl_output_listener output_listener{
             if (output.ready && output.state == output.pending) return;
             output.state = output.pending; output.ready = true;
             output.gui->outputs_pending = true;
-            for (auto& surface : output.gui->surfaces) if (surface) update_scale(*surface);
         });
     },
     .scale = [](void* data, wl_output*, int scale) {
@@ -78,17 +77,17 @@ const wl_registry_listener registry_listener{
     .global = [](void* data, wl_registry* registry, std::uint32_t name, const char* interface, std::uint32_t version) {
         auto& gui = *static_cast<Gui*>(data);
         protocol(gui, [&] {
-            const auto bind = [&]<class T>(T*& target, const wl_interface& type, std::uint32_t maximum, std::uint32_t minimum = 1) {
-                if (target || std::strcmp(interface, type.name) || version < minimum) return false;
-                target = static_cast<T*>(wl_registry_bind(registry, name, &type, std::min(version, maximum)));
+            const auto bind = [&]<class T>(T*& target, const wl_interface& type, std::uint32_t required) {
+                if (target || std::strcmp(interface, type.name) || version < required) return false;
+                target = static_cast<T*>(wl_registry_bind(registry, name, &type, required));
                 if (!target) throw std::runtime_error("cannot bind Wayland global");
                 return true;
             };
-            bind(gui.compositor, wl_compositor_interface, 6, 4);
+            bind(gui.compositor, wl_compositor_interface, 6);
             bind(gui.shm, wl_shm_interface, 1);
-            if (bind(gui.shell, xdg_wm_base_interface, 6, 3))
+            if (bind(gui.shell, xdg_wm_base_interface, 6))
                 xdg_wm_base_add_listener(gui.shell, &shell_listener, &gui);
-            bind(gui.layers, zwlr_layer_shell_v1_interface, 4, 4);
+            bind(gui.layers, zwlr_layer_shell_v1_interface, 4);
             bind(gui.importer, zxdg_importer_v2_interface, 1);
             bind(gui.activation, xdg_activation_v1_interface, 1);
             bind(gui.dialogs, xdg_wm_dialog_v1_interface, 1);
@@ -96,12 +95,12 @@ const wl_registry_listener registry_listener{
             bind(gui.fractions, wp_fractional_scale_manager_v1_interface, 1);
             bind(gui.cursors, wp_cursor_shape_manager_v1_interface, 1);
             bind(gui.text_input, zwp_text_input_manager_v3_interface, 1);
-            bind(gui.data, wl_data_device_manager_interface, 3, 3);
+            bind(gui.data, wl_data_device_manager_interface, 3);
             bind(gui.data_control, ext_data_control_manager_v1_interface, 1);
             bind(gui.focus_grabs, hyprland_focus_grab_manager_v1_interface, 1);
-            bind(gui.output_manager, zxdg_output_manager_v1_interface, 3, 3);
+            bind(gui.output_manager, zxdg_output_manager_v1_interface, 3);
 #ifdef HYPRWORKS_HAS_PORTAL
-            if (bind(gui.input_capture_manager, hyprland_input_capture_manager_v1_interface, 2, 2))
+            if (bind(gui.input_capture_manager, hyprland_input_capture_manager_v1_interface, 2))
                 gui.input_capture_manager_name = name;
 #endif
             bind_captures(gui, registry, name, interface);
@@ -113,11 +112,11 @@ const wl_registry_listener registry_listener{
                 if (!output->native) throw std::runtime_error("cannot bind output");
                 wl_output_add_listener(output->native, &output_listener, output.get());
             }
-            if (!std::strcmp(interface, wl_seat_interface.name) && version >= 5) {
+            if (!std::strcmp(interface, wl_seat_interface.name) && version >= 8) {
                 if (gui.seats.size() >= 8) throw std::runtime_error("seat limit reached");
                 auto& seat = gui.seats.emplace_back(std::make_unique<Seat>());
                 seat->gui = &gui; seat->id = name;
-                seat->native = static_cast<wl_seat*>(wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 8u)));
+                seat->native = static_cast<wl_seat*>(wl_registry_bind(registry, name, &wl_seat_interface, 8));
                 if (!seat->native) throw std::runtime_error("cannot bind seat");
                 if (gui.compose) seat->compose = xkb_compose_state_new(gui.compose, XKB_COMPOSE_STATE_NO_FLAGS);
                 wl_seat_add_listener(seat->native, &seat_listener, seat.get());
@@ -141,7 +140,7 @@ const wl_registry_listener registry_listener{
         }
 #endif
         remove_capture_global(gui, name);
-        const auto removed_outputs = std::erase_if(gui.outputs, [&](auto& output) {
+        std::erase_if(gui.outputs, [&](auto& output) {
             if (output->id != name) return false;
             for (auto& surface : gui.surfaces) if (surface) {
                 if (surface->layer && surface->output == name) request_surface_close(*surface, "output_removed");
@@ -150,8 +149,6 @@ const wl_registry_listener registry_listener{
             if (output->logical) zxdg_output_v1_destroy(output->logical);
             wl_output_release(output->native); gui.outputs_pending = true; return true;
         });
-        if (removed_outputs)
-            for (auto& surface : gui.surfaces) if (surface) update_scale(*surface);
         std::erase_if(gui.seats, [&](auto& seat) {
             if (seat->id != name) return false;
             for (auto& surface : gui.surfaces)
@@ -296,7 +293,7 @@ void start_gui(InvocationState& state) {
     if (!gui.registry) throw std::runtime_error("cannot create Wayland registry");
     wl_registry_add_listener(gui.registry, &registry_listener, &gui);
     synchronize(gui); synchronize(gui);
-    if (!gui.compositor || !gui.shm || !gui.shell) throw std::runtime_error("compositor requires wl_compositor v4, wl_shm and xdg-shell v3");
+    if (!gui.compositor || !gui.shm || !gui.shell) throw std::runtime_error("compositor requires wl_compositor v6, wl_shm and xdg-shell v6");
     gui.images.start(state.wake_fd);
 }
 
@@ -317,11 +314,7 @@ void close_gui(Gui& gui) noexcept {
     }
     close_captures(gui);
     for (auto& surface : gui.surfaces) if (surface) retire_surface(surface);
-    for (auto& transfer : gui.transfers) {
-        if (transfer.fd >= 0) close(transfer.fd);
-        unref(state.lua, transfer.callback);
-    }
-    gui.transfers.clear();
+    gui.clipboard.close(state.lua);
     for (auto& seat : gui.seats) destroy_seat(*seat);
     gui.seats.clear();
     for (auto& output : gui.outputs) {
@@ -330,7 +323,6 @@ void close_gui(Gui& gui) noexcept {
     }
     gui.outputs.clear();
     unref(state.lua, gui.on_outputs);
-    unref(state.lua, gui.on_clipboard);
     if (gui.data_control) ext_data_control_manager_v1_destroy(gui.data_control);
     if (gui.focus_grabs) hyprland_focus_grab_manager_v1_destroy(gui.focus_grabs);
     if (gui.output_manager) zxdg_output_manager_v1_destroy(gui.output_manager);
@@ -363,12 +355,8 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
     wl_display_dispatch_pending(gui.display);
     check_display(gui);
     gui.wait_offset = wait.append({wl_display_get_fd(gui.display), POLLIN, 0});
-    gui.transfer_wait_count = gui.transfers.size();
-    for (const auto& transfer : gui.transfers) {
-        wait.fds.push_back({transfer.fd, static_cast<short>(transfer.source ? POLLOUT : POLLIN), 0});
-        wait.due(transfer.fd < 0 ? Clock::time_point::min() : transfer.deadline);
-    }
-    if (gui.event_count || gui.outputs_pending || gui.focus_pending || gui.clipboard_pending) wait.due(Clock::time_point::min());
+    gui.clipboard.prepare(wait);
+    if (gui.event_count || gui.outputs_pending || gui.focus_pending) wait.due(Clock::time_point::min());
     for (const auto& seat : gui.seats) wait.due(seat->repeat_at);
     for (const auto& surface : gui.surfaces) if (surface) {
         if (surface->activation)
@@ -412,8 +400,7 @@ void read_gui(Gui& gui, const WaitSet& wait) {
     if (events & (POLLERR | POLLHUP | POLLNVAL)) {
         check_display(gui); throw std::runtime_error("Wayland display disconnected");
     }
-    for (std::size_t i = 0; i < gui.transfer_wait_count; ++i)
-        transfer_io(gui.transfers[i], wait.fds[gui.wait_offset + 1 + i].revents);
+    gui.clipboard.read(wait);
     wl_display_dispatch_pending(gui.display);
     check_display(gui);
     if (gui.windows) read_windows(*gui.windows, wait);
@@ -449,6 +436,7 @@ int dispatch_gui(Gui& gui) {
     if (std::exchange(gui.outputs_pending, false) && gui.on_outputs >= 0 && !state.requests.load(std::memory_order_relaxed) &&
         call_no_args(state.lua, gui.on_outputs) < 0) return -1;
     if (dispatch_input(gui) < 0) return -1;
+    if (dispatch_clipboard(gui) < 0) return -1;
     for (auto& surface : gui.surfaces)
         if (surface && surface->close_pending && dispatch_close(*surface) < 0) return -1;
     for (auto& surface : gui.surfaces) {
@@ -505,7 +493,7 @@ void open_gui(lua_State* lua) {
     register_portal(lua);
 #endif
     register_surfaces(lua);
-    register_input(lua);
+    register_clipboard(lua);
     register_media(lua);
     const luaL_Reg functions[] = {
         {"outputs", operation_call<outputs>}, {"on_outputs", operation_call<on_outputs>}, {"capabilities", operation_call<capabilities>},

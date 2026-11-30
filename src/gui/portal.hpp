@@ -41,6 +41,7 @@ struct PortalStream {
     spa_hook listener{};
     pw_stream_state state = PW_STREAM_STATE_UNCONNECTED;
     std::uint32_t format_width = 0, format_height = 0, sequence = 0;
+    std::uint64_t serial = 0;
     std::size_t reserved = 0;
     std::optional<dbus::Clock::time_point> next_process;
     bool failed = false;

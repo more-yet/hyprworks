@@ -21,7 +21,7 @@ struct Action {
     bool operator==(const Action&) const = default;
 };
 struct Entry {
-    std::string id, name, generic_name, comment, icon, executable, filename;
+    std::string id, name, generic_name, comment, icon, executable, filename, startup_wm_class;
     std::vector<std::string> keywords, categories, mime_types;
     std::vector<Action> actions;
     bool visible = false, terminal = false, supports_files = false, supports_uris = false;
@@ -79,7 +79,7 @@ public:
     Update dispatch(const WaitSet& ready);
     const Status& status() const noexcept;
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
-    std::expected<void, std::string> launch(const std::string& id, std::span<const std::string> uris = {}, const std::string& action = {});
+    std::expected<void, std::string> launch(std::string_view id, std::span<const std::string_view> uris = {}, std::string_view action = {});
 private:
     struct State;
     std::unique_ptr<State> state_;

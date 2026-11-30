@@ -149,8 +149,8 @@ begin = function()
             call(frontend, screen, "Start", "oossa{sv}", {request_path, session_path, "org.hyprworks.Test", "", {}}, function(started)
                 local data = success(started)
                 assert(data[1] == 0, "portal could not start capture")
-                local node = data[2].streams.value[1][1]
-                local consumer = assert(hw.process({assert(os.getenv("HYPRWORKS_PIPEWIRE_CHECK")), tostring(node)},
+                local serial = data[2].streams.value[1][2]["pipewire-serial"].value
+                local consumer = assert(hw.process({assert(os.getenv("HYPRWORKS_PIPEWIRE_CHECK")), tostring(serial)},
                     {timeout = 10000, output_limit = 65536}))
                 consumer:on_exit(function(_, result)
                     assert(result.outcome == "exited" and result.exit_code == 0,

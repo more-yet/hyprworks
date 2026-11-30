@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.4.8 LANGUAGES CXX)
+project(hyprworks VERSION 0.4.9 LANGUAGES CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
@@ -51,7 +51,7 @@ endif()
 add_library(hyprworks src/native/hyprland/workspaces.cpp src/native/hyprland/protocol.cpp src/native/host.cpp)
 add_library(hyprworks::hyprworks ALIAS hyprworks)
 target_compile_features(hyprworks PUBLIC cxx_std_23)
-set_target_properties(hyprworks PROPERTIES CXX_EXTENSIONS OFF VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+set_target_properties(hyprworks PROPERTIES CXX_EXTENSIONS OFF VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION})
 target_include_directories(hyprworks PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
@@ -111,7 +111,7 @@ if(HYPRWORKS_BUILD_LUA)
         target_compile_definitions(hyprworks-lua PRIVATE HYPRWORKS_HAS_RECORDING)
     endif()
     set_target_properties(hyprworks-lua PROPERTIES
-        CXX_EXTENSIONS OFF EXPORT_NAME lua VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+        CXX_EXTENSIONS OFF EXPORT_NAME lua VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION})
     target_compile_options(hyprworks-lua PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
     if(HYPRWORKS_BUILD_PORTAL)
         find_package(Cups 2.4 REQUIRED)
@@ -125,7 +125,7 @@ if(HYPRWORKS_BUILD_LUA)
     endif()
 
     if(HYPRWORKS_BUILD_GUI)
-        pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.45)
+        pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.50)
         pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
         set(GUI_PROTOCOLS
             "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml"
@@ -231,6 +231,6 @@ install(EXPORT hyprworks-targets NAMESPACE hyprworks:: DESTINATION "${CMAKE_INST
 configure_package_config_file(cmake/hyprworksConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfigVersion.cmake"
-    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion)
+    VERSION ${PROJECT_VERSION} COMPATIBILITY ExactVersion)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfig.cmake" "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfigVersion.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")

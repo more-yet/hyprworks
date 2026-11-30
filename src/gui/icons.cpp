@@ -26,7 +26,7 @@ IconTheme read_theme(const std::string& name) {
     if (!component(name)) throw std::runtime_error("invalid icon theme name");
     IconTheme result;
     result.name = name;
-    std::vector<std::string> roots{std::string(g_get_home_dir()) + "/.icons"};
+    std::vector<std::string> roots;
     std::vector<std::string> data_paths{g_get_user_data_dir()};
     for (const char* const* path = g_get_system_data_dirs(); *path; ++path) {
         if (data_paths.size() == 64) throw std::runtime_error("icon search exceeds 64 data paths");
@@ -37,7 +37,6 @@ IconTheme read_theme(const std::string& name) {
         result.fallback_paths.push_back(path + "/icons");
         result.fallback_paths.push_back(path + "/pixmaps");
     }
-    result.fallback_paths.insert(result.fallback_paths.begin(), roots.front());
 
     std::vector<std::string> pending{"hicolor", name}, visited;
     std::size_t bytes = 0;

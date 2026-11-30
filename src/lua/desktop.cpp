@@ -20,16 +20,11 @@ int mime_lookup(lua_State* lua) {
     std::array<std::string_view, 256> paths;
     const auto count = lua_rawlen(lua, 1);
     luaL_argcheck(lua, count <= paths.size(), 1, "expected at most 256 paths");
-    lua_pushvalue(lua, 1);
-    if (protected_call(lua, [&](lua_State* lua) {
-        for (std::size_t i = 0; i < count; ++i) {
-            lua_rawgeti(lua, 2, static_cast<lua_Integer>(i + 1));
-            std::size_t size;
-            const auto* value = check_string(lua, -1, &size);
-            paths[i] = {value, size}; lua_pop(lua, 1);
-        }
-        return 0;
-    }, 0, 0, 1) < 0) return -1;
+    luaL_checkstack(lua, static_cast<int>(count), "MIME lookup paths");
+    for (std::size_t i = 0; i < count; ++i) {
+        lua_rawgeti(lua, 1, static_cast<lua_Integer>(i + 1));
+        paths[i] = check_view(lua, -1);
+    }
     const auto slot = std::ranges::find(state.mime_jobs, nullptr);
     if (slot == state.mime_jobs.end()) throw std::runtime_error("MIME lookup limit reached (4)");
     auto binding = std::make_shared<MimeBinding>(std::span(paths).first(count), state.wake_fd);
@@ -75,9 +70,10 @@ int desktop_snapshot(lua_State* lua) {
         lua_createtable(lua, 0, 2); identifier(lua, snapshot->revision); lua_setfield(lua, -2, "revision");
         lua_createtable(lua, static_cast<int>(snapshot->entries.size()), 0); lua_Integer index = 0;
         for (const auto& entry : snapshot->entries) {
-            lua_createtable(lua, 0, 15);
+            lua_createtable(lua, 0, 16);
             for (const auto& [key, text] : {std::pair{"id", &entry.id}, {"name", &entry.name}, {"generic_name", &entry.generic_name},
-                {"comment", &entry.comment}, {"icon", &entry.icon}, {"executable", &entry.executable}, {"filename", &entry.filename}}) string_field(lua, key, *text);
+                {"comment", &entry.comment}, {"icon", &entry.icon}, {"executable", &entry.executable}, {"filename", &entry.filename},
+                {"startup_wm_class", &entry.startup_wm_class}}) string_field(lua, key, *text);
             for (const auto& [key, flag] : {std::pair{"visible", entry.visible}, {"terminal", entry.terminal},
                 {"supports_files", entry.supports_files}, {"supports_uris", entry.supports_uris}}) { lua_pushboolean(lua, flag); lua_setfield(lua, -2, key); }
             for (const auto& [key, list] : {std::pair{"keywords", &entry.keywords}, {"categories", &entry.categories}, {"mime_types", &entry.mime_types}}) {
@@ -126,28 +122,20 @@ int desktop_close(lua_State* lua) {
 }
 
 int desktop_launch(lua_State* lua) {
-    auto& binding = desktop_handle(lua);
-    std::string id, action; std::vector<std::string> uris;
-    lua_settop(lua, 4); lua_pushvalue(lua, 2); lua_pushvalue(lua, 3); lua_pushvalue(lua, 4);
-    if (protected_call(lua, [&](lua_State* lua) {
-        std::size_t length; const char* text = check_string(lua, 2, &length);
-        luaL_argcheck(lua, length <= 65536, 2, "desktop id exceeds 64 KiB"); id.assign(text, length);
-        if (!lua_isnil(lua, 4)) {
-            text = check_string(lua, 4, &length); luaL_argcheck(lua, length <= 65536, 4, "action id exceeds 64 KiB"); action.assign(text, length);
+    const auto id = check_view(lua, 2);
+    const auto action = lua_isnoneornil(lua, 4) ? std::string_view{} : check_view(lua, 4);
+    std::array<std::string_view, 256> uris;
+    std::size_t count = 0;
+    if (action.empty() && !lua_isnoneornil(lua, 3)) {
+        luaL_checktype(lua, 3, LUA_TTABLE); count = lua_rawlen(lua, 3);
+        luaL_argcheck(lua, count <= uris.size(), 3, "expected at most 256 URIs");
+        luaL_checkstack(lua, static_cast<int>(count), "desktop launch URIs");
+        for (std::size_t i = 0; i < count; ++i) {
+            lua_rawgeti(lua, 3, static_cast<lua_Integer>(i + 1));
+            uris[i] = check_view(lua, -1);
         }
-        if (action.empty() && !lua_isnil(lua, 3)) {
-            luaL_checktype(lua, 3, LUA_TTABLE); const auto count = lua_rawlen(lua, 3);
-            luaL_argcheck(lua, count <= 256, 3, "expected at most 256 URIs"); std::size_t bytes = 0;
-            for (std::size_t i = 0; i < count; ++i) {
-                lua_rawgeti(lua, 3, static_cast<lua_Integer>(i + 1)); text = check_string(lua, -1, &length);
-                luaL_argcheck(lua, length <= 65536 && (bytes += length) <= 1024 * 1024, 3, "URI budget exceeded");
-                uris.emplace_back(text, length); lua_pop(lua, 1);
-            }
-        }
-        return 0;
-    }, 0, 0, 3) < 0) return -1;
-    if (binding.closed) throw std::runtime_error("desktop entries closed while parsing launch");
-    const auto result = binding.entries.launch(id, uris, action);
+    }
+    const auto result = desktop_handle(lua).entries.launch(id, std::span(uris).first(count), action);
     return operation_result(lua, result);
 }
 

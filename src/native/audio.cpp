@@ -277,7 +277,7 @@ struct AudioConnection::State {
         deadline.reset();
     }
 
-    std::expected<const Device*, std::string> target(Direction direction, const std::string& name) const {
+    std::expected<const Device*, std::string> target(Direction direction, std::string_view name) const {
         if (status.phase != Phase::ready && !(status.phase == Phase::synchronizing && snapshot))
             return std::unexpected("audio connection is not ready");
         if (command || result) return std::unexpected("an audio request is already outstanding");
@@ -349,7 +349,7 @@ std::expected<void, std::string> AudioConnection::refresh() {
     return {};
 }
 
-std::expected<std::uint64_t, std::string> AudioConnection::set_volume(Direction direction, const std::string& name, std::span<const double> volumes) {
+std::expected<std::uint64_t, std::string> AudioConnection::set_volume(Direction direction, std::string_view name, std::span<const double> volumes) {
     auto& state = *state_;
     const auto device = state.target(direction, name);
     if (!device) return std::unexpected(device.error());
@@ -362,24 +362,26 @@ std::expected<std::uint64_t, std::string> AudioConnection::set_volume(Direction 
         volume.values[i] = static_cast<pa_volume_t>(std::round(volumes[i] * PA_VOLUME_NORM));
     }
     return state.sent(direction == Direction::output ?
-        pa_context_set_sink_volume_by_name(state.context, name.c_str(), &volume, State::command_reply, &state) :
-        pa_context_set_source_volume_by_name(state.context, name.c_str(), &volume, State::command_reply, &state));
+        pa_context_set_sink_volume_by_name(state.context, (*device)->name.c_str(), &volume, State::command_reply, &state) :
+        pa_context_set_source_volume_by_name(state.context, (*device)->name.c_str(), &volume, State::command_reply, &state));
 }
 
-std::expected<std::uint64_t, std::string> AudioConnection::set_mute(Direction direction, const std::string& name, bool mute) {
+std::expected<std::uint64_t, std::string> AudioConnection::set_mute(Direction direction, std::string_view name, bool mute) {
     auto& state = *state_;
-    if (const auto device = state.target(direction, name); !device) return std::unexpected(device.error());
+    const auto device = state.target(direction, name);
+    if (!device) return std::unexpected(device.error());
     return state.sent(direction == Direction::output ?
-        pa_context_set_sink_mute_by_name(state.context, name.c_str(), mute, State::command_reply, &state) :
-        pa_context_set_source_mute_by_name(state.context, name.c_str(), mute, State::command_reply, &state));
+        pa_context_set_sink_mute_by_name(state.context, (*device)->name.c_str(), mute, State::command_reply, &state) :
+        pa_context_set_source_mute_by_name(state.context, (*device)->name.c_str(), mute, State::command_reply, &state));
 }
 
-std::expected<std::uint64_t, std::string> AudioConnection::set_default(Direction direction, const std::string& name) {
+std::expected<std::uint64_t, std::string> AudioConnection::set_default(Direction direction, std::string_view name) {
     auto& state = *state_;
-    if (const auto device = state.target(direction, name); !device) return std::unexpected(device.error());
+    const auto device = state.target(direction, name);
+    if (!device) return std::unexpected(device.error());
     return state.sent(direction == Direction::output ?
-        pa_context_set_default_sink(state.context, name.c_str(), State::command_reply, &state) :
-        pa_context_set_default_source(state.context, name.c_str(), State::command_reply, &state));
+        pa_context_set_default_sink(state.context, (*device)->name.c_str(), State::command_reply, &state) :
+        pa_context_set_default_source(state.context, (*device)->name.c_str(), State::command_reply, &state));
 }
 
 WaitSet AudioConnection::prepare_wait() {

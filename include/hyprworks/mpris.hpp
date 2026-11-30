@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <poll.h>
 
@@ -84,12 +85,12 @@ public:
     std::expected<void, std::string> refresh();
     std::expected<std::uint64_t, std::string> action(const PlayerKey& player, Action action);
     std::expected<std::uint64_t, std::string> seek(const PlayerKey& player, std::int64_t offset);
-    std::expected<std::uint64_t, std::string> set_position(const PlayerKey& player, const std::string& track_id, std::int64_t position);
+    std::expected<std::uint64_t, std::string> set_position(const PlayerKey& player, std::string_view track_id, std::int64_t position);
     std::expected<std::uint64_t, std::string> set_volume(const PlayerKey& player, double volume);
     std::expected<std::uint64_t, std::string> set_rate(const PlayerKey& player, double rate);
     std::expected<std::uint64_t, std::string> set_shuffle(const PlayerKey& player, bool shuffle);
-    std::expected<std::uint64_t, std::string> set_loop_status(const PlayerKey& player, const std::string& loop_status);
-    std::expected<std::uint64_t, std::string> open_uri(const PlayerKey& player, const std::string& uri);
+    std::expected<std::uint64_t, std::string> set_loop_status(const PlayerKey& player, std::string_view loop_status);
+    std::expected<std::uint64_t, std::string> open_uri(const PlayerKey& player, std::string_view uri);
     WaitSet prepare_wait();
     Update dispatch(const WaitSet& ready);
     const Status& status() const noexcept;

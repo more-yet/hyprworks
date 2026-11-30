@@ -91,6 +91,12 @@ inline const char* check_string(lua_State* lua, int index, std::size_t* length =
     return lua_tolstring(lua, index, length);
 }
 
+inline std::string_view check_view(lua_State* lua, int index) {
+    std::size_t size;
+    const char* text = check_string(lua, index, &size);
+    return {text, size};
+}
+
 inline std::uint64_t check_uint64(lua_State* lua, int index, std::uint64_t minimum = 0) {
     if (lua_type(lua, index) != LUA_TSTRING) throw std::runtime_error("expected a uint64 decimal string");
     std::size_t size;
@@ -114,13 +120,7 @@ inline lua_Number check_number(lua_State* lua, int index) {
 }
 
 inline int check_option(lua_State* lua, int index, const char* absent, const char* const* choices) {
-    std::string_view value;
-    if (absent && lua_isnoneornil(lua, index)) value = absent;
-    else {
-        std::size_t length;
-        const char* text = check_string(lua, index, &length);
-        value = {text, length};
-    }
+    const auto value = absent && lua_isnoneornil(lua, index) ? std::string_view(absent) : check_view(lua, index);
     for (int i = 0; choices[i]; ++i)
         if (value == choices[i]) return i;
     return luaL_argerror(lua, index, "invalid option");

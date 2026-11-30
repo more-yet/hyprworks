@@ -104,8 +104,7 @@ int audio_refresh(lua_State* lua) {
 int audio_set_volume(lua_State* lua) {
     static const char* directions[] = {"output", "input", nullptr};
     const auto direction = check_option(lua, 2, nullptr, directions) == 0 ? audio::Direction::output : audio::Direction::input;
-    std::size_t length = 0;
-    const auto* name = check_string(lua, 3, &length);
+    const auto name = check_view(lua, 3);
     std::array<double, 32> volumes{};
     luaL_checktype(lua, 4, LUA_TTABLE);
     const auto count = lua_rawlen(lua, 4);
@@ -117,31 +116,29 @@ int audio_set_volume(lua_State* lua) {
     }
     auto& binding = audio_handle(lua);
     if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an audio result awaits delivery"); return 2; }
-    const auto result = binding.connection.set_volume(direction, std::string(name, length), {volumes.data(), count});
+    const auto result = binding.connection.set_volume(direction, name, {volumes.data(), count});
     return request_result(lua, result);
 }
 
 int audio_set_mute(lua_State* lua) {
     static const char* directions[] = {"output", "input", nullptr};
     const auto direction = check_option(lua, 2, nullptr, directions) == 0 ? audio::Direction::output : audio::Direction::input;
-    std::size_t length;
-    const char* name = check_string(lua, 3, &length);
+    const auto name = check_view(lua, 3);
     luaL_checktype(lua, 4, LUA_TBOOLEAN);
     const bool mute = lua_toboolean(lua, 4);
     auto& binding = audio_handle(lua);
     if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an audio result awaits delivery"); return 2; }
-    const auto result = binding.connection.set_mute(direction, std::string(name, length), mute);
+    const auto result = binding.connection.set_mute(direction, name, mute);
     return request_result(lua, result);
 }
 
 int audio_set_default(lua_State* lua) {
     static const char* directions[] = {"output", "input", nullptr};
     const auto direction = check_option(lua, 2, nullptr, directions) == 0 ? audio::Direction::output : audio::Direction::input;
-    std::size_t length;
-    const char* name = check_string(lua, 3, &length);
+    const auto name = check_view(lua, 3);
     auto& binding = audio_handle(lua);
     if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an audio result awaits delivery"); return 2; }
-    const auto result = binding.connection.set_default(direction, std::string(name, length));
+    const auto result = binding.connection.set_default(direction, name);
     return request_result(lua, result);
 }
 

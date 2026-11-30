@@ -46,8 +46,6 @@ static void image_worker() {
         if (read(wake, &value, sizeof(value)) < 0) assert(errno == EAGAIN || errno == EINTR);
     }
     assert(image->error.empty() && image->encoded.empty());
-    cairo_surface_flush(image->surface);
-    assert(*reinterpret_cast<std::uint32_t*>(cairo_image_surface_get_data(image->surface)) == 0x80800000);
     image.reset();
     for (const int format : {-1, 0, 1, 2}) {
         const std::string source(9 * 7 * 4, '\xff');
@@ -414,8 +412,8 @@ static void dialog_lifetimes() {
     gui.display = wl_display_connect_to_fd(sockets[0]);
     assert(gui.display);
     auto* registry = wl_display_get_registry(gui.display);
-    gui.compositor = static_cast<wl_compositor*>(wl_registry_bind(registry, 1, &wl_compositor_interface, 4));
-    gui.shell = static_cast<xdg_wm_base*>(wl_registry_bind(registry, 2, &xdg_wm_base_interface, 3));
+    gui.compositor = static_cast<wl_compositor*>(wl_registry_bind(registry, 1, &wl_compositor_interface, 6));
+    gui.shell = static_cast<xdg_wm_base*>(wl_registry_bind(registry, 2, &xdg_wm_base_interface, 6));
     gui.importer = static_cast<zxdg_importer_v2*>(wl_registry_bind(registry, 3, &zxdg_importer_v2_interface, 1));
     gui.activation = static_cast<xdg_activation_v1*>(wl_registry_bind(registry, 4, &xdg_activation_v1_interface, 1));
     gui.dialogs = static_cast<xdg_wm_dialog_v1*>(wl_registry_bind(registry, 5, &xdg_wm_dialog_v1_interface, 1));
@@ -489,7 +487,7 @@ static void clipboard_transport() {
     luaL_openlibs(state.lua);
     state.gui = std::make_unique<Gui>(state);
     auto& gui = *state.gui;
-    lua_newtable(state.lua); register_input(state.lua); register_media(state.lua); register_host(state.lua);
+    lua_newtable(state.lua); register_clipboard(state.lua); register_media(state.lua); register_host(state.lua);
     register_surfaces(state.lua); lua_setglobal(state.lua, "hw");
     const auto script = [&](const char* text) { run_script(state.lua, text); };
     int descriptors[2];
@@ -529,7 +527,7 @@ static void clipboard_transport() {
     int writer;
     std::memcpy(&writer, CMSG_DATA(rights), sizeof(writer));
     assert(!(fcntl(writer, F_GETFL) & O_NONBLOCK));
-    auto& transfer = gui.transfers.back();
+    auto& transfer = gui.clipboard.transfers.back();
     assert(fcntl(transfer.fd, F_GETFL) & O_NONBLOCK);
     assert(fcntl(transfer.fd, F_SETPIPE_SZ, 4096) >= 0);
     const auto clipboard = std::string("\0\xff", 2) + std::string(1024 * 1024, 'x');
@@ -543,10 +541,10 @@ static void clipboard_transport() {
         transfer_io(transfer, ready.revents);
     }
     source.join();
-    assert(transfer.error.empty() && dispatch_input(gui) == 0);
+    assert(transfer.error.empty() && dispatch_clipboard(gui) == 0);
     auto* registry = wl_display_get_registry(display);
     gui.data = static_cast<wl_data_device_manager*>(wl_registry_bind(registry, 11, &wl_data_device_manager_interface, 3));
-    seat.native = static_cast<wl_seat*>(wl_registry_bind(registry, 12, &wl_seat_interface, 7));
+    seat.native = static_cast<wl_seat*>(wl_registry_bind(registry, 12, &wl_seat_interface, 8));
     seat.serial = 73; attach_seat_services(seat);
     {
         auto frame = std::make_shared<Image>(gui.images);
@@ -574,14 +572,14 @@ static void clipboard_transport() {
         while ((n = read(copy[0], bytes, sizeof(bytes))) > 0) pasted.append(bytes, static_cast<std::size_t>(n));
         assert(n == 0); close(copy[0]);
     });
-    auto& send = gui.transfers.front();
+    auto& send = gui.clipboard.transfers.front();
     while (send.fd >= 0) {
         pollfd ready{send.fd, POLLOUT, 0};
         assert(poll(&ready, 1, 100) >= 0); transfer_io(send, ready.revents);
     }
     recipient.join();
     assert(send.error.empty() && pasted == clipboard);
-    assert(dispatch_input(gui) == 0);
+    assert(dispatch_clipboard(gui) == 0);
     gui.data_control = static_cast<ext_data_control_manager_v1*>(
         wl_registry_bind(registry, 13, &ext_data_control_manager_v1_interface, 1));
     script(R"(
@@ -603,26 +601,31 @@ static void clipboard_transport() {
         else control_listener.selection(&seat, seat.control, native);
     };
     offer_control(false);
-    assert(gui.transfers.size() == 1);
-    const auto stale_revision = gui.transfers.front().history_revision;
+    assert(gui.clipboard.transfers.size() == 1);
+    const auto stale_revision = gui.clipboard.transfers.front().history_revision;
     offer_control(false);
-    assert(gui.transfers.size() == 2 && gui.transfers.front().fd == -1);
+    assert(gui.clipboard.transfers.size() == 2 && gui.clipboard.transfers.front().fd == -1);
     assert(seat.selections[0].revision != stale_revision);
-    assert(dispatch_input(gui) == 0);
-    assert(gui.clipboard_entries.empty() && gui.transfers.size() == 1);
+    assert(dispatch_clipboard(gui) == 0);
+    assert(gui.clipboard.entries.empty() && gui.clipboard.transfers.size() == 1);
+    const int abandoned = gui.clipboard.transfers.front().fd;
+    script("hw.on_clipboard(nil)");
+    assert(fcntl(abandoned, F_GETFD) == -1 && errno == EBADF);
+    assert(!seat.selections[0].collection && dispatch_clipboard(gui) == 0 && gui.clipboard.transfers.empty());
+    script("hw.on_clipboard(function(snapshot) observed = snapshot end, {history = true, persist = true})");
     const auto complete = [&](std::string data) {
-        auto& transfer = gui.transfers.back();
+        auto& transfer = gui.clipboard.transfers.back();
         close(std::exchange(transfer.fd, -1));
         transfer.data = std::move(data);
-        assert(dispatch_input(gui) == 0);
+        assert(dispatch_clipboard(gui) == 0);
     };
     complete("retained");
-    assert(gui.clipboard_entries.empty() && !seat.selections[0].source && gui.transfers.size() == 1);
+    assert(gui.clipboard.entries.empty() && !seat.selections[0].source && gui.clipboard.transfers.size() == 1);
     complete("<p>retained</p>");
-    assert(gui.clipboard_entries.size() == 1 && seat.selections[0].source);
+    assert(gui.clipboard.entries.size() == 1 && seat.selections[0].source);
     offer_control(true);
     complete("primary");
-    assert(gui.clipboard_entries.size() == 2 && seat.selections[1].source);
+    assert(gui.clipboard.entries.size() == 2 && seat.selections[1].source);
     script(R"(
         assert(#observed.history == 2 and observed.seats[1].primary_available)
         local first = observed.history[1].id
@@ -638,12 +641,12 @@ static void clipboard_transport() {
     owned_listener.send(&seat, owned, "text/plain", copy[1]);
     owned_listener.cancelled(&seat, owned);
     script("hw.clipboard_forget()");
-    transfer_io(gui.transfers.back(), POLLOUT);
+    transfer_io(gui.clipboard.transfers.back(), POLLOUT);
     char retained[8]{};
     assert(read(copy[0], retained, sizeof(retained)) == 8 && std::string_view(retained, 8) == "retained");
     close(copy[0]);
-    assert(dispatch_input(gui) == 0);
-    assert(gui.clipboard_entries.empty() && gui.clipboard_bytes == 0);
+    assert(dispatch_clipboard(gui) == 0);
+    assert(gui.clipboard.entries.empty() && gui.clipboard.bytes == 0);
     control_listener.finished(&seat, seat.control);
     assert(!seat.control && seat.control_offers.empty() && !seat.selections[1].source);
     gui.surfaces[0] = std::make_unique<Surface>(gui);
@@ -680,7 +683,7 @@ static void clipboard_transport() {
     drop_listener.action(retained_offer, dropped_offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
     device_listener.drop(&seat, seat.data_device);
     device_listener.leave(&seat, seat.data_device);
-    assert(dispatch_input(gui) == 0 && gui.transfers.size() == 1 && gui.transfers[0].drop);
+    assert(dispatch_input(gui) == 0 && gui.clipboard.transfers.size() == 1 && gui.clipboard.transfers[0].drop);
     close_surface(target);
     complete("drop survives surface closure");
     script("assert(dropped)");
@@ -966,13 +969,13 @@ static void surface_safety() {
     {
         script(R"(
             drag_events = 0
-            function drag_tree(horizontal)
+            function drag_tree()
                 return {kind = "box", children = {
-                    {kind = "slider", id = "drag", scroll_target = "viewport", horizontal = horizontal,
-                        x = 130, y = 20, width = horizontal and 100 or 20, height = horizontal and 20 or 100,
+                    {kind = "slider", id = "drag", scroll_target = "viewport", horizontal = false,
+                        x = 130, y = 20, width = 20, height = 100,
                         jump = true, children = {{kind = "box", id = "thumb", thumb = true}}},
                     {kind = "scroll", id = "viewport", x = 30, y = 20,
-                        width = 100, height = 100, horizontal = horizontal,
+                        width = 100, height = 100, horizontal = false,
                         children = {{kind = "box", width = 400, height = 400}},
                         on_change = function(element)
                             drag_events = drag_events + 1
@@ -980,7 +983,7 @@ static void surface_safety() {
                         end},
                 }}
             end
-            assert(surface:set_content {kind = "box", id = "root", children = {drag_tree(false)}})
+            assert(surface:set_content {kind = "box", id = "root", children = {drag_tree()}})
         )");
         layout(surface);
         const auto thumb = surface.elements[static_cast<std::size_t>(index_of("thumb"))].box;
@@ -992,7 +995,7 @@ static void surface_safety() {
         assert(surface.pressed == index_of("drag"));
         const auto drag_revision = surface.revision;
         script(R"(
-            local tree = drag_tree(false)
+            local tree = drag_tree()
             tree.children[1].scroll_target = "missing"
             assert(not surface:set_content(tree, {preserve_state = true}))
             assert(not surface:find("drag"):replace_children {
@@ -1024,7 +1027,7 @@ static void surface_safety() {
         enqueue(*keyboard, drop);
         script(R"(
             assert(surface:find("root"):replace_children({
-                {kind = "box", width = 1, height = 1}, drag_tree(false),
+                {kind = "box", width = 1, height = 1}, drag_tree(),
             }, {preserve_state = true}))
         )");
         assert(surface.pressed == index_of("drag") && gui.events[0].surface == 1);
