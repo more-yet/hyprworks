@@ -460,8 +460,9 @@ binds up to 128 Hyprland shortcuts per session. The trigger description is
 `app_id:shortcut_id`, usable in Hyprland `global` bindings. Registration completes
 asynchronously; closing destroys the session's shortcut proxies.
 
-InputCapture version 2 uses compositor protocol version 2. Start requests appear
-as `kind = "input"`, `phase = "choosing"` sessions. `Respond(id, revision, 0, {})`
+InputCapture uses the version 2 `CreateSession2`/`Start` lifecycle and compositor
+protocol version 2. Start requests appear as `kind = "input"`, `phase = "choosing"`
+sessions. `Respond(id, revision, 0, {})`
 grants the requested keyboard/pointer capabilities; other response codes close
 the request. The backend owns zones, up to 64 validated pointer barriers, enable/
 disable/release transitions and the EIS connection. `ConnectToEIS` transfers the

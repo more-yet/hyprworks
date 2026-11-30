@@ -420,10 +420,12 @@ int main() {
     network.failures = 4;
     const auto read_count = network.reads.size();
     network.updated();
-    until([&] { return network.reads.size() == read_count + 4 && connection.snapshot()->network.status.phase == Phase::failed; });
+    until([&] {
+        return network.reads.size() == read_count + 4 && connection.snapshot()->network.status.phase == Phase::failed &&
+            !connection.prepare_wait().deadline;
+    });
     for (std::size_t i = read_count + 1; i < network.reads.size(); ++i)
         assert(network.reads[i] - network.reads[i - 1] >= 900ms);
-    assert(!connection.prepare_wait().deadline);
     check(sd_bus_release_name(network.bus, nm));
     until([&] { return connection.snapshot()->network.status.phase == Phase::unavailable; });
     network.registrations.clear(); network.failures = 1;

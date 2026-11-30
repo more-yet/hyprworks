@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 export HYPRWORKS_CONFIG_DIR="$root/tests"
 directory=$(mktemp -d "${TMPDIR:-/tmp}/hyprworks-public.XXXXXX")
 cp "$root/share/hyprworks.portal" "$root/tests/portal-public/xdg-desktop-portal/portals.conf" "$directory"
-"$1" --no-watch --entry portal_service.lua &
+HYPRWORKS_TEST_SCREENSHOTS="$directory/screenshots" "$1" --no-watch --entry portal_service.lua &
 service=$!
 ui=
 frontend=

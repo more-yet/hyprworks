@@ -107,9 +107,10 @@ See the [portal API](API.md#desktop-portals) for shell integration.
 
 ## Development
 
-CTest covers core lifetimes, transactions and isolated D-Bus services.
-Live Wayland and portal fixtures are in [tests/](tests/); run them in a
-Hyprland session. [Architecture](ARCHITECTURE.md#verification) describes the checks.
+CTest covers resource lifetimes, transaction integrity, reentrant callbacks and
+bounded work. [tests/](tests/) owns the test targets and live Wayland/portal fixtures.
+Run live fixtures in a Hyprland session; [Verification](ARCHITECTURE.md#verification)
+lists the commands.
 
 For C++ embedding, link `hyprworks::hyprworks` or `hyprworks::lua` through CMake.
 See [Embedding](API.md#embedding) for the host lifecycle.

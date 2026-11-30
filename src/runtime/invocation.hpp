@@ -454,6 +454,7 @@ int dispatch_callback(lua_State* lua, Binding& binding, const int& callback,
     const int reference = callback;
     lua_pushcfunction(lua, traceback);
     lua_rawgeti(lua, LUA_REGISTRYINDEX, reference);
+    bool delivered = false;
     const int result = protected_call(lua, [&](lua_State* lua) {
         lua_rawgeti(lua, LUA_REGISTRYINDEX, binding.handle);
         const int count = arguments(lua);
@@ -463,10 +464,12 @@ int dispatch_callback(lua_State* lua, Binding& binding, const int& callback,
         if constexpr (!std::is_same_v<Admit, std::nullptr_t>)
             if (!admit()) return 0;
         lua_call(lua, count + 1, 0);
+        delivered = true;
         return 0;
     }, 0, 1, 1);
-    if (result >= 0) lua_settop(lua, 0);
-    return result;
+    if (result < 0) return -1;
+    lua_settop(lua, 0);
+    return delivered ? 1 : 0;
 }
 
 template<class Binding, class... Options>
@@ -496,11 +499,11 @@ int deliver_observer(lua_State* lua, Binding& binding, Push push_result = nullpt
             if (binding.on_result < 0) { binding.result.reset(); return 0; }
             // Allocation can run close(); retain the result until callback admission.
             const auto result = binding.result;
-            return dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
+            if (dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
                 push_result(lua, *result); return 1;
             }, [&] {
                 binding.result.reset(); return true;
-            });
+            }) < 0) return -1;
         }
     }
     return 0;
@@ -510,16 +513,14 @@ template<class Binding, class Push>
 int deliver_results(lua_State* lua, Binding& binding, Push push) {
     const auto generation = binding.generation;
     if (deliver_observer(lua, binding) < 0) return -1;
-    for (std::size_t count = 0; count < 16 && binding.on_result >= 0 && !binding.results.empty() && !binding.closed &&
-        binding.generation == generation && !invocation(lua).requests.load(); ++count) {
+    for (std::size_t count = 0; count < 16 && !binding.results.empty(); ++count) {
         const auto result = binding.results.front();
-        bool admitted = false;
-        if (dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
+        const int status = dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
             push(lua, result); return 1;
         }, [&] {
-            binding.results.erase(binding.results.begin()); admitted = true; return true;
-        }) < 0) return -1;
-        if (!admitted) break;
+            binding.results.erase(binding.results.begin()); return true;
+        });
+        if (status <= 0) return status;
     }
     return 0;
 }

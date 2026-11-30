@@ -6,6 +6,7 @@
 #include <cassert>
 #include <filesystem>
 #include <iostream>
+#include <poll.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -35,7 +36,7 @@ int main() {
             if (read(wake, &value, sizeof(value)) < 0) assert(errno == EAGAIN || errno == EINTR);
         }
     };
-    auto cropped = crop_image(image, 7, 5, 17, 19);
+    auto cropped = image->crop(7, 5, 17, 19);
     assert(images.submit(image) && images.submit(cropped));
     assert(images.queue.empty() && image->ready() && cropped->ready());
     {
@@ -45,7 +46,7 @@ int main() {
         wait(first); wait(second);
         assert(first.error.empty() && second.error.empty());
     }
-    try { (void)crop_image(image, 63, 0, 2, 1); assert(false); }
+    try { (void)image->crop(63, 0, 2, 1); assert(false); }
     catch (const std::runtime_error&) {}
 #ifdef HYPRWORKS_HAS_PORTAL
     dbus::FileDescriptor encoded;

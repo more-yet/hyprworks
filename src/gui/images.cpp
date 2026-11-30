@@ -7,9 +7,11 @@
 #include <webp/decode.h>
 #include <algorithm>
 #include <cassert>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 #include <unistd.h>
 #ifdef __SSE2__
 #include <emmintrin.h>
@@ -56,7 +58,7 @@ void premultiply(Image& image, const unsigned char* source) {
             const auto high_alpha = _mm_shufflehi_epi16(_mm_shufflelo_epi16(high, _MM_SHUFFLE(3, 3, 3, 3)), _MM_SHUFFLE(3, 3, 3, 3));
             low = _mm_add_epi16(_mm_mullo_epi16(low, low_alpha), rounding);
             high = _mm_add_epi16(_mm_mullo_epi16(high, high_alpha), rounding);
-            // Exact rounded /255 for products in 0..65025, without overflowing 16 bits.
+            // Exact rounded /255 for products in 0..65025; intermediates fit in 16 bits.
             low = _mm_srli_epi16(_mm_add_epi16(low, _mm_srli_epi16(low, 8)), 8);
             high = _mm_srli_epi16(_mm_add_epi16(high, _mm_srli_epi16(high, 8)), 8);
             const auto scaled = _mm_packus_epi16(low, high);
@@ -132,9 +134,10 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         image.allocate();
         check_cancelled(image);
         auto* pixels = cairo_image_surface_get_data(image.surface);
+        constexpr int format = std::endian::native == std::endian::little ? TJPF_BGRA : TJPF_ARGB;
         check(tj3Decompress8(jpeg.get(), reinterpret_cast<const unsigned char*>(image.encoded.data()), image.encoded.size(),
-            pixels, cairo_image_surface_get_stride(image.surface), TJPF_RGBA));
-        premultiply<4>(image, pixels);
+            pixels, cairo_image_surface_get_stride(image.surface), format));
+        cairo_surface_mark_dirty(image.surface);
     } else if (image.encoded.size() >= 12 && image.encoded.compare(0, 4, "RIFF") == 0 &&
         image.encoded.compare(8, 4, "WEBP") == 0) {
         WebPDecoderConfig config{};
@@ -244,8 +247,30 @@ Image::~Image() {
 
 void Image::publish() {
     assert(state != State::ready && (surface || !error.empty()));
+    if (!error.empty() && surface) cairo_surface_destroy(std::exchange(surface, nullptr));
+    std::string{}.swap(encoded);
+    const auto retained = surface ? static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4 : 0;
+    assert(bytes >= retained);
+    images.bytes.fetch_sub(bytes - retained, std::memory_order_relaxed);
+    bytes = retained;
     if (surface) cairo_surface_flush(surface);
     state.store(State::ready, std::memory_order_release);
+}
+
+std::shared_ptr<Image> Image::crop(std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height) const {
+    assert(ready() && surface);
+    if (x < 0 || y < 0 || width < 1 || height < 1 ||
+        width > this->width - x || height > this->height - y) throw std::runtime_error("crop is outside the image");
+    auto image = std::make_shared<Image>(images);
+    image->width = static_cast<int>(width); image->height = static_cast<int>(height); image->allocate();
+    const auto stride = cairo_image_surface_get_stride(surface);
+    const auto target_stride = cairo_image_surface_get_stride(image->surface);
+    const auto* data = cairo_image_surface_get_data(surface);
+    auto* target = cairo_image_surface_get_data(image->surface);
+    for (int row = 0; row < height; ++row)
+        std::memcpy(target + row * target_stride, data + (row + y) * stride + x * 4, static_cast<std::size_t>(width) * 4);
+    cairo_surface_mark_dirty(image->surface); image->publish();
+    return image;
 }
 
 bool Images::submit(const std::shared_ptr<Image>& image) {
@@ -276,13 +301,6 @@ void Images::start(int wake) {
                 try { decode(*image, icon_cache); }
                 catch (const std::exception& error) { image->error = error.what(); }
                 catch (...) { image->error = "image decoding failed"; }
-                if (!image->error.empty() && image->surface) {
-                    cairo_surface_destroy(image->surface); image->surface = nullptr;
-                }
-                std::string{}.swap(image->encoded);
-                const auto pixels = image->surface ? static_cast<std::size_t>(image->width) * static_cast<std::size_t>(image->height) * 4 : 0;
-                bytes.fetch_sub(image->bytes - pixels, std::memory_order_relaxed);
-                image->bytes = pixels;
                 image->publish();
             }
             image.reset();

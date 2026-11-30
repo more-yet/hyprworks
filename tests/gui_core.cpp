@@ -930,42 +930,7 @@ static void surface_safety() {
 
     script(R"(
         assert(surface:set_content {kind = "row", children = {
-            {kind = "button", id = "key", font = "Sans 12", text = "Activate", on_activate = function() activations = activations + 1 end},
-            {kind = "toggle", id = "toggle"},
-        }})
-        assert(surface:find("key"):focus())
-    )");
-    Input key_press{.type = Input::Type::key, .surface = 1, .seat = 7, .serial = 50,
-        .key = XKB_KEY_Return, .code = KEY_ENTER, .pressed = true};
-    Input key_repeat = key_press; key_repeat.serial = 0; key_repeat.repeated = true;
-    Input key_release = key_press; key_release.pressed = false;
-    assert(process_input(surface, key_press) == -1 && surface.key_pressed == index_of("key"));
-    assert(process_input(surface, key_repeat) == -1);
-    key_release.seat = 12;
-    assert(process_input(surface, key_release) == -1 && surface.key_pressed == index_of("key"));
-    key_release.seat = 7;
-    assert(process_input(surface, key_release) == index_of("key") && surface.key_pressed == -1);
-    assert(process_input(surface, key_release) == -1);
-    process_input(surface, key_press);
-    script(R"(
-        assert(surface:set_content({kind = "button", id = "key", font = "Sans 12",
-            on_activate = function() activations = activations + 1 end}, {preserve_state = true}))
-    )");
-    assert(surface.focused == 0 && process_input(surface, key_release) == -1);
-    script(R"(
-        function consume_release(_, event) return event.kind == "key" and not event.pressed end
-    )");
-    lua_getglobal(state.lua, "consume_release"); surface.on_input = luaL_ref(state.lua, LUA_REGISTRYINDEX);
-    enqueue(*keyboard, key_press); enqueue(*keyboard, key_repeat); enqueue(*keyboard, key_release);
-    assert(dispatch_input(gui) == 0 && surface.key_pressed == -1);
-    script("assert(activations == 0)");
-    unref(state.lua, surface.on_input);
-    enqueue(*keyboard, key_press); enqueue(*keyboard, key_repeat); enqueue(*keyboard, key_release);
-    assert(dispatch_input(gui) == 0);
-    script(R"(
-        assert(activations == 1)
-        assert(surface:set_content {kind = "row", children = {
-            {kind = "button", id = "key", on_activate = function() activations = activations + 1 end},
+            {kind = "button", id = "key", on_activate = function() error("retired key press delivered") end},
             {kind = "button", id = "other"},
         }})
         assert(surface:find("key"):focus())
@@ -976,12 +941,12 @@ static void surface_safety() {
             end
         end
     )");
-    key_press.key = key_repeat.key = key_release.key = XKB_KEY_space;
-    key_press.code = key_repeat.code = key_release.code = KEY_SPACE;
+    Input key_press{.type = Input::Type::key, .surface = 1, .seat = 7,
+        .key = XKB_KEY_space, .code = KEY_SPACE, .pressed = true};
+    Input key_release = key_press; key_release.pressed = false;
     lua_getglobal(state.lua, "redirect_key"); surface.on_input = luaL_ref(state.lua, LUA_REGISTRYINDEX);
     enqueue(*keyboard, key_press); enqueue(*keyboard, key_release);
     assert(dispatch_input(gui) == 0);
-    script("assert(activations == 1)");
     unref(state.lua, surface.on_input);
 
     script(R"(

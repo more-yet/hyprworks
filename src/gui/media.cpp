@@ -255,7 +255,7 @@ int media_status(lua_State* lua) {
     const auto done = job.done.load(std::memory_order_acquire);
     lua_createtable(lua, 0, 6);
     string_field(lua, "phase", binding->closed ? "closed" : done ? (job.error.empty() && binding->error.empty() ? "completed" : "failed") :
-        binding->finishing ? "finishing" : "running");
+        job.finishing || job.cancelled ? "finishing" : "running");
     string_field(lua, "path", job.path);
     identifier(lua, job.bytes.load()); lua_setfield(lua, -2, "bytes");
     identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");
@@ -297,7 +297,7 @@ int image_crop(lua_State* lua) {
     const auto& source = checked_image(lua, 1);
     const auto x = check_integer(lua, 2), y = check_integer(lua, 3);
     const auto width = check_integer(lua, 4), height = check_integer(lua, 5);
-    auto image = crop_image(source, x, y, width, height);
+    auto image = source->crop(x, y, width, height);
     return protected_call(lua, [&](lua_State* lua) { return push_image(lua, image); }, 1);
 }
 
@@ -461,9 +461,10 @@ void MediaJob::cancel() { std::lock_guard lock(mutex); cancelled = true; changed
 MediaFileBinding::MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image)
     : gui(gui), job(kind, std::move(path), gui.owner.wake_fd, fps, std::move(image)) {}
 
+MediaFileBinding::~MediaFileBinding() = default;
+
 void MediaFileBinding::stop() {
-    if (closed || finishing) return;
-    finishing = true;
+    if (closed) return;
     capture.reset();
     job.finish();
 }
@@ -474,22 +475,6 @@ void MediaFileBinding::close() {
     capture.reset();
     job.cancel();
     unref(gui.owner.lua, callback); unref(gui.owner.lua, handle);
-}
-
-std::shared_ptr<Image> crop_image(const std::shared_ptr<Image>& source,
-    std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height) {
-    if (x < 0 || y < 0 || width < 1 || height < 1 || x > source->width || y > source->height ||
-        width > source->width - x || height > source->height - y) throw std::runtime_error("crop is outside the image");
-    auto image = std::make_shared<Image>(source->images);
-    image->width = static_cast<int>(width); image->height = static_cast<int>(height); image->allocate();
-    const auto stride = cairo_image_surface_get_stride(source->surface);
-    const auto target_stride = cairo_image_surface_get_stride(image->surface);
-    const auto* data = cairo_image_surface_get_data(source->surface);
-    auto* target = cairo_image_surface_get_data(image->surface);
-    for (int row = 0; row < height; ++row)
-        std::memcpy(target + row * target_stride, data + (row + y) * stride + x * 4, static_cast<std::size_t>(width) * 4);
-    cairo_surface_mark_dirty(image->surface); image->publish();
-    return image;
 }
 
 void prepare_media(Gui& gui, WaitSet& wait) {
@@ -510,14 +495,13 @@ int dispatch_media(Gui& gui) {
             try {
                 if (auto image = advance_capture(*binding->capture)) {
                     const auto [x, y, width, height] = binding->crop;
-                    if (width) image = crop_image(image, x, y, width, height);
+                    if (width) image = image->crop(x, y, width, height);
                     if (!job.submit(std::move(image))) ++binding->dropped;
                 }
                 if (binding->capture->error) throw std::runtime_error(binding->capture->error);
                 if (Clock::now() >= job.started + std::chrono::hours(4)) binding->stop();
             } catch (const std::exception& error) {
-                binding->error = error.what(); binding->capture.reset();
-                binding->finishing = true; job.cancel();
+                binding->error = error.what(); binding->capture.reset(); job.cancel();
             }
         }
         if (!job.done.load(std::memory_order_acquire)) continue;

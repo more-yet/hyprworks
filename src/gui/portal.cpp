@@ -976,7 +976,7 @@ Portal::Portal(Gui& gui, int fps, std::string directory) : gui(gui), fps(fps), s
         {{"Activated", "osta{sv}"}, {"Deactivated", "osta{sv}"}, {"ShortcutsChanged", "oa(sa{sv})"}},
         {{"version", number(1), true}}, request_timeout));
     require(bus.export_interface(path, input_capture,
-        {{"CreateSession", "oossa{sv}", "ua{sv}"}, {"CreateSession2", "osa{sv}", "a{sv}"},
+        {{"CreateSession2", "osa{sv}", "a{sv}"},
          {"Start", "oossa{sv}", "ua{sv}"}, {"GetZones", "oosa{sv}", "ua{sv}"},
          {"SetPointerBarriers", "oosa{sv}aa{sv}u", "ua{sv}"}, {"Enable", "osa{sv}", "ua{sv}"},
          {"Disable", "osa{sv}", "ua{sv}"}, {"Release", "osa{sv}", "ua{sv}"}, {"ConnectToEIS", "osa{sv}", "h"}},
@@ -1591,7 +1591,7 @@ void Portal::input_method(const dbus::Event& event) {
         if (!replied) { close_session(sessions.size() - 1); require(replied); }
         return;
     }
-    if (event.member == "Start" || event.member == "CreateSession") {
+    if (event.member == "Start") {
         if (!gui.input_capture_manager) throw std::runtime_error("compositor input capture is unavailable");
         std::size_t bytes = 0;
         const auto& request_path = dialog_text(args[0], bytes, 1024);
@@ -1600,7 +1600,6 @@ void Portal::input_method(const dbus::Event& event) {
         auto parent = dialog_text(args[3], bytes, 4096);
         const auto* capabilities = option(args[4], "capabilities", "u");
         if (!capabilities || !(integer(*capabilities) & 3)) throw std::runtime_error("input capture requires supported capabilities");
-        if (event.member == "CreateSession") create_session(string(args[1]), string(args[2]), PortalSession::Kind::input);
         const auto found = std::ranges::find(sessions, string(args[1]), &PortalSession::path);
         if (found == sessions.end() || found->kind != PortalSession::Kind::input || found->app != string(args[2]) ||
             found->phase != PortalSession::Phase::created) throw std::runtime_error("input capture session is not ready to start");

@@ -1,17 +1,23 @@
 #pragma once
 
 #include "images.hpp"
-#include "windows.hpp"
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <lua.hpp>
 #ifdef HYPRWORKS_HAS_DBUS
 #include <hyprworks/dbus.hpp>
 #endif
 
 namespace hyprworks::lua {
+
+struct Gui;
+struct Capture;
+struct WaitSet;
 
 inline constexpr char image_type[] = "hyprworks.image";
 struct ImageLoadBinding {
@@ -59,17 +65,16 @@ struct MediaFileBinding {
     MediaJob job;
     std::unique_ptr<Capture> capture;
     std::array<int, 4> crop{};
-    int handle = -2, callback = -2;
+    int handle = LUA_NOREF, callback = LUA_NOREF;
     std::uint64_t generation = 0, dropped = 0;
     std::string error;
-    bool closed = false, finishing = false;
+    bool closed = false;
     MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image = {});
+    ~MediaFileBinding();
     void stop();
     void close();
 };
 
-std::shared_ptr<Image> crop_image(const std::shared_ptr<Image>& source,
-    std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height);
 void register_media(lua_State* lua);
 int push_image(lua_State* lua, const std::shared_ptr<Image>& image);
 void prepare_media(Gui& gui, WaitSet& wait);

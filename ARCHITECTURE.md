@@ -4,11 +4,6 @@ Lua owns desktop composition, appearance and application decisions. Native code
 owns protocols, rendering, asynchronous work and resource lifetimes. Authored
 entries, dialogs, preferences and themes live in the configuration directory.
 
-The shell, Polkit agent and persistent portal backend belong to
-`graphical-session.target`. The shell owns portal presentation and its UI bus name.
-Attachment publishes appearance and returns sources, sessions and dialogs in one
-transaction.
-
 ## Ownership
 
 ```text
@@ -27,8 +22,8 @@ CLI: signals and reload loop
       │  ├─ Print tokens: admitted native settings and application identity
       │  ├─ Screenshot store: sealed inputs, copy workers and retained results
       │  └─ Print/mail jobs: retained resources, cancellation and completion
-      ├─ Media: image bindings, capture, encoding workers and Lua delivery
-      └─ Images: bounded decode queue, worker and icon-theme cache
+      ├─ Media: capture, encoding jobs and Lua delivery
+      └─ Images: pixel ownership, accounting, crop and bounded decoding
 ```
 
 Each capture has one owner. The GUI indexes active captures for protocol events,
@@ -37,7 +32,8 @@ Delivered images have independent shared ownership.
 
 Public C++ contracts live in `include/hyprworks/`, protocol implementations in
 `src/native/`, Lua translation in `src/lua/`, and display operations in `src/gui/`.
-Each native connection can also be driven by a C++ host.
+`src/runtime/` owns the event loop. `tests/` owns verification and its build targets.
+Native connections also support C++ hosts.
 
 ## Execution and shutdown
 
@@ -64,11 +60,16 @@ The wake descriptor closes after producers have finished.
 
 ## Admission and publication
 
-Lua readers establish types and bound allocation while translating arguments.
-Native public entry points enforce their operation contracts; wire readers establish
-protocol types, framing and resource bounds. Consumers use the admitted data.
+Each boundary establishes the guarantees its consumers need:
+
+- Lua readers translate types and bound allocations.
+- Public native entry points admit operation inputs.
+- Wire readers establish protocol types, framing and resource bounds.
+- Internal operations consume admitted records.
+
 Property readers consume recognized fields; the shared D-Bus reader skips extensions.
-sd-bus validates addresses and exported declarations at transport admission.
+State that changes asynchronously is resolved at use: action targets, source
+identities, editor revisions and callback registrations.
 
 Observers assemble candidates and publish changed immutable snapshots. Lua pins
 the publication while building tables. The window catalog confirms its compositor
@@ -81,19 +82,17 @@ Tree commits resolve IDs, slider links and preserved editor state before transfe
 resources. Structural commits advance the revision. Layout supplies geometry to
 painting, hit testing, scrolling and IME.
 
-State that can change asynchronously is resolved at use: action targets, source
-identities, editor revisions and callback registrations.
-
 ## Lua delivery
 
 Lua allocation can run author finalizers. Owning C++ locals stay outside the
 `protected_call` frame whose Lua errors use longjmp. Delivery pins its binding
 and callback across argument construction, then checks identity before calling Lua.
 
-Observers deliver status, change, then result. A result stays with the binding
-until callback admission or `close()`, which consumes it once. Event batches move
-into local storage before delivery. Polkit checks request and prompt identity
-at admission; process output advances its delivery offset there.
+The callback dispatcher reports delivery, skipped admission or failure. Result
+queues use that outcome to advance or stop. Observers deliver status, change,
+then result. A result stays with the binding until callback admission or `close()`,
+which consumes it once. Event batches move into local storage before delivery.
+Polkit resolves prompt identity and process output advances its offset at admission.
 
 Singleton bindings live through Lua shutdown. Multi-instance bindings are pinned
 by active slots and Lua userdata; closing releases the slot and registry root.
@@ -108,26 +107,15 @@ admission and signal submission. Requests retain their messages until reply,
 expiry, interface removal or caller departure. Received FDs are duplicated before
 message release, and delivered values retain their own ownership.
 
-Connectivity owns one system-bus connection, a unique agent identity and separate
-NetworkManager and BlueZ synchronization state. Ingestion publishes typed snapshots
-and retains bounded profile settings. Reads carry an invalidation generation;
-transient failures use delayed, budgeted retries.
+Connectivity owns system-bus synchronization and a bounded operation table for
+daemon calls and authentication. Prompts bind to operation and device identities.
+Cancellation retires prompts, drains calls and cleanup, then releases the target.
+Daemon replacement invalidates dependent work. Reads carry invalidation generations
+and transient failures use delayed, budgeted retries.
 
-One bounded operation table owns daemon calls and authentication interactions.
-Its monotonic IDs also identify pairing generations. Prompts bind to an interaction,
-device identity and, for Wi-Fi, profile UUID. Activation acknowledgment retains the
-interaction until a subsequent snapshot observes connection establishment or termination.
-Cancellation retires prompts immediately and drains the original calls and cleanup
-before releasing the target. Object retirement and daemon replacement invalidate
-their dependent work. Discovery owns its start/release lifetime separately.
-Lua supplies presentation and policy.
-
-Session/power owns logind and power-profile synchronization, backlight observation,
-actions and inhibitor descriptors. Its current records own session/device
-identities; removal retires dependent actions before publishing the next snapshot.
-Switching locks the current session and waits for its locked hint before activating
-the target. Cancellation, session replacement and owner loss retire pending
-activation and release leases. Lua chooses session/power presentation and policy.
+Session/power owns logind, power profiles, backlight observation and inhibitor
+descriptors. Session switching waits for the current session's locked hint.
+Cancellation and identity replacement retire pending activation and release leases.
 
 Portal routing authenticates bus ownership and dispatches protocol operations.
 Dialog admission converts recognized fields into native records before exporting
@@ -135,20 +123,15 @@ the request. Snapshots serialize those records; decisions check the request
 revision and offered choices. Completion replies and retires the export in one
 operation. UI reconnection preserves requests; frontend departure retires them.
 
-Appearance publication commits with attachment. Capture selection admits all
-captures and streams before committing. The portal polls PipeWire alongside
-D-Bus and Wayland; streams retain the latest image and publish on bounded deadlines.
-Cancellation, source loss and shutdown converge on session cleanup.
+The shell owns presentation and attaches appearance in one transaction. The
+persistent backend owns sessions across shell reloads. Capture selection admits
+all streams before committing; PipeWire runs alongside D-Bus and Wayland.
+Shortcut and input-capture sessions own their proxies, barriers and EIS handoff.
+Inhibitors own logind leases; notifications own generation-bound action targets.
 
-Global shortcut sessions own their compositor proxies. Input capture sessions own
-barriers and a single-use EIS handoff; compositor version 2 supplies destruction.
-Inhibit reservations own logind leases where applicable. Notifications retain
-validated action targets under generation-bound IDs. Print preparation admits
-native settings once and retains them in an application-bound, single-use token.
-Document admission pins a descriptor and byte extent. Workers own these inputs
-through completion, including cancellation after request retirement. Printer
-discovery retains display metadata; submission resolves the selected destination.
-Email callbacks run on a private GLib context that is drained after cancellation.
+Print preparation retains admitted settings in application-bound, single-use
+tokens. Document admission pins a descriptor and extent through worker completion.
+Email callbacks use a private GLib context drained after cancellation.
 
 Screenshot decisions transfer sealed PNG descriptors. Admission validates the
 header and extent and reserves file/byte capacity. The store owns copy workers,
@@ -157,13 +140,12 @@ delivery and cancellation retire the output; successful delivery transfers the
 path into expiring storage. Startup recovers retained results and cleans abandoned
 staging files. UI reloads preserve the store and its deadlines.
 
-Surfaces own imported parents, modal hints and one pending activation request.
-Token delivery detaches that request before calling Lua and checks surface
-lifetime after argument allocation. Surface closure cancels pending delivery.
+Surfaces own imported parents, modal hints and activation requests. Token delivery
+detaches its request before calling Lua and resolves surface lifetime after
+argument allocation.
 
-Polkit owns the authority registration, helper, offered identities, retries and
-prompt IDs. Its private GLib context contributes descriptors to the same poll set.
-Lua supplies the identity and prompt UI.
+Polkit owns authority registration, helpers, offered identities and prompts.
+Its private GLib context contributes descriptors to the invocation's poll set.
 
 ## Buffers, images and transfers
 
@@ -172,14 +154,16 @@ A frame callback permits presentation; buffer release permits reuse. Busy buffer
 accumulate damage for later repair. Capture constraint batches establish dimensions
 and formats before allocation; completed frames publish independent images.
 
-Images charge input, pixel and resize storage to a shared budget. Surface sources
-and explicit image loads use one decode queue and worker. Format readers establish
-dimensions before allocation; JPEG and WebP can decode at reduced dimensions.
-Images progress from pending through decoding to ready. Capture, crop and
-composition publish directly. Publication transfers immutable pixels to consumers
-with release/acquire synchronization. Media owns the shared Lua image type and
-exposes completed sources with independent ownership. Image accounting outlives
-Lua finalization.
+Images charge input, pixels and resize storage to a shared budget. One worker
+serves surface sources and explicit loads. Format readers establish dimensions
+before allocation; JPEG decodes directly into Cairo's native opaque pixel format.
+Images progress from pending through decoding to ready; capture, crop and
+composition publish directly.
+
+Image publication releases encoded input and failed surfaces, settles accounting,
+then transfers immutable pixels with release/acquire synchronization. Crop belongs
+to the image owner. Media exposes completed sources through shared Lua userdata.
+Image accounting outlives Lua finalization.
 
 MIME jobs admit bounded path batches, inspect regular-file prefixes off-thread and
 publish ordered per-path results. Cancellation suppresses delivery; active slots
@@ -195,13 +179,12 @@ optional persistent ownership together.
 History and snapshots pin immutable payloads. A drop transfer owns its offer until
 EOF, then finishes and destroys it; rejected or abandoned offers are destroyed.
 
-Media slots admit fully constructed jobs and retain them through worker joining.
-Completion releases the slot before Lua delivery. The binding owns capture, stop
-and cancellation; workers consume immutable pixels through independent Cairo
-wrappers or FFmpeg conversion.
-The invocation advances Wayland capture. Recording backpressure drops excess
-frames within a fixed queue; timestamps remain monotonic.
-PNG, print-to-file and video output use the same atomic file writer.
+Media slots retain jobs through worker joining, then release the slot before Lua
+delivery. Bindings own capture and callbacks; jobs own finish, cancellation and
+completion state. Workers consume immutable pixels through independent Cairo
+wrappers or FFmpeg conversion. Recording uses a fixed queue and monotonic timestamps,
+dropping excess frames under backpressure. PNG, print-to-file and video share the
+atomic file writer.
 
 ## Processes and files
 
@@ -231,9 +214,9 @@ HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry windows.lua
 HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry workspace_capture.lua
 HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry media.lua
 HYPRWORKS_CONFIG_DIR="$PWD/tests" dbus-run-session -- sh tests/portal.sh \
-  build/local/hyprworks build/local/hyprworks-pipewire-capture
+  build/local/hyprworks build/local/tests/hyprworks-pipewire-capture
 dbus-run-session -- sh tests/portal_public.sh \
-  build/local/hyprworks build/local/hyprworks-pipewire-capture
+  build/local/hyprworks build/local/tests/hyprworks-pipewire-capture
 ```
 
 Portal fixtures use private D-Bus sessions and the running Wayland/PipeWire servers.
