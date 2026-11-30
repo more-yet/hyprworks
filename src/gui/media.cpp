@@ -8,6 +8,8 @@
 #include <cstring>
 #include <cerrno>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #ifdef HYPRWORKS_HAS_RECORDING
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -21,18 +23,47 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr char media_type[] = "hyprworks.media";
+constexpr char load_type[] = "hyprworks.image_load";
 constexpr std::uint64_t png_limit = 128 * 1024 * 1024, video_limit = UINT64_C(8) * 1024 * 1024 * 1024;
 
 struct Output {
     MediaJob& job;
-    host::FileWriter writer;
-    explicit Output(MediaJob& job) : job(job), writer(job.path) {}
+    std::optional<host::FileWriter> writer;
+    int fd = -1;
+    explicit Output(MediaJob& job) : job(job) {
+        if (job.kind == MediaJob::Kind::encoded_png) {
+            fd = memfd_create("hyprworks-image", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+            if (fd < 0) throw std::system_error(errno, std::generic_category(), "create encoded image");
+        } else writer.emplace(job.path);
+    }
+    ~Output() { if (fd >= 0) close(fd); }
     void write(std::string_view data) {
         if (job.cancelled) throw std::runtime_error("media operation cancelled");
-        const auto limit = job.kind == MediaJob::Kind::png ? png_limit : video_limit;
+        const auto limit = job.kind == MediaJob::Kind::video ? video_limit : png_limit;
         if (data.size() > limit - job.bytes.load(std::memory_order_relaxed))
             throw std::runtime_error("media file size limit reached");
-        writer.append(data); job.bytes.fetch_add(data.size(), std::memory_order_relaxed);
+        const auto size = data.size();
+        if (writer) writer->append(data);
+        else while (!data.empty()) {
+            const auto count = ::write(fd, data.data(), data.size());
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) throw std::system_error(count < 0 ? errno : EIO, std::generic_category(), "write encoded image");
+            data.remove_prefix(static_cast<std::size_t>(count));
+        }
+        job.bytes.fetch_add(size, std::memory_order_relaxed);
+    }
+    void commit() {
+        if (job.cancelled) throw std::runtime_error("media operation cancelled");
+        if (writer) writer->commit(false);
+#ifdef HYPRWORKS_HAS_DBUS
+        else {
+            if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
+                throw std::system_error(errno, std::generic_category(), "seal encoded image");
+            auto descriptor = dbus::FileDescriptor::duplicate(fd);
+            if (!descriptor) throw std::runtime_error(descriptor.error());
+            job.encoded = std::move(*descriptor);
+        }
+#endif
     }
 };
 
@@ -50,8 +81,7 @@ void save_png(MediaJob& job, const MediaJob::Frame& frame) {
         }
     }, &output);
     if (result != CAIRO_STATUS_SUCCESS) throw std::runtime_error(job.error.empty() ? cairo_status_to_string(result) : job.error);
-    if (job.cancelled) throw std::runtime_error("image save cancelled");
-    output.writer.commit(false); job.frames = 1;
+    output.commit(); job.frames = 1;
 }
 
 #ifdef HYPRWORKS_HAS_RECORDING
@@ -146,8 +176,7 @@ struct Video {
     void finish() {
         video_check(avcodec_send_frame(codec, nullptr)); drain();
         video_check(av_write_trailer(format)); avio_flush(io); video_check(io->error);
-        if (output.job.cancelled) throw std::runtime_error("recording cancelled");
-        output.writer.commit(false);
+        output.commit();
     }
 };
 
@@ -177,13 +206,41 @@ void record_video(MediaJob& job, int fps) {
 #endif
 
 const std::shared_ptr<Image>& checked_image(lua_State* lua, int index) {
-    return *static_cast<std::shared_ptr<Image>*>(luaL_checkudata(lua, index, captured_image_type));
+    return *static_cast<std::shared_ptr<Image>*>(luaL_checkudata(lua, index, image_type));
 }
 
-int push_image(lua_State* lua, const std::shared_ptr<Image>& image) {
-    auto* storage = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<Image>), 0)) std::shared_ptr<Image>();
-    luaL_setmetatable(lua, captured_image_type); *storage = image;
-    return 1;
+int image_load_close(lua_State* lua) {
+    (*static_cast<std::shared_ptr<ImageLoadBinding>*>(luaL_checkudata(lua, 1, load_type)))->close();
+    return 0;
+}
+
+int image_load(lua_State* lua) {
+    luaL_checktype(lua, 1, LUA_TTABLE);
+    luaL_checktype(lua, 2, LUA_TFUNCTION);
+    auto& gui = gui_state(lua);
+    auto image = std::make_shared<Image>(gui.images);
+    lua_pushvalue(lua, 1);
+    if (protected_call(lua, [&](lua_State* lua) {
+        image->max_width = static_cast<int>(integer_field(lua, 2, "max_width", 8192, 1, 8192));
+        image->max_height = static_cast<int>(integer_field(lua, 2, "max_height", 8192, 1, 8192));
+        image->pixels = static_cast<int>(integer_field(lua, 2, "pixels", 0, 0, 4096));
+        if (!text_field(lua, 2, "path", image->path, 4096)) {
+            field(lua, 2, "data");
+            std::size_t size;
+            const auto* data = check_string(lua, -1, &size);
+            image->set_data({data, size});
+        }
+        return 0;
+    }, 0, 0, 1) < 0) return -1;
+    auto binding = std::make_shared<ImageLoadBinding>(gui, image);
+    auto& slot = vacant_slot(gui.image_loads);
+    const auto result = open_active(lua, slot, binding, load_type, &binding->callback);
+    if (result < 0) return result;
+    if (!gui.images.submit(image)) {
+        binding->close();
+        throw std::runtime_error("image decode queue is full");
+    }
+    return result;
 }
 
 const std::shared_ptr<MediaFileBinding>& media_handle(lua_State* lua) {
@@ -191,13 +248,6 @@ const std::shared_ptr<MediaFileBinding>& media_handle(lua_State* lua) {
 }
 
 int media_close(lua_State* lua) { media_handle(lua)->close(); return 0; }
-int media_gc(lua_State* lua) {
-    auto* handle = static_cast<std::shared_ptr<MediaFileBinding>*>(luaL_checkudata(lua, 1, media_type));
-    if (*handle) (*handle)->close();
-    std::destroy_at(handle);
-    lua_pushnil(lua); lua_setmetatable(lua, 1);
-    return 0;
-}
 int media_stop(lua_State* lua) { media_handle(lua)->stop(); return 0; }
 int media_status(lua_State* lua) {
     const auto& binding = media_handle(lua);
@@ -220,21 +270,6 @@ std::shared_ptr<MediaFileBinding>& media_slot(Gui& gui) {
     return *slot;
 }
 
-int retain_media(lua_State* lua, std::shared_ptr<MediaFileBinding>& slot,
-    const std::shared_ptr<MediaFileBinding>& binding, int callback) {
-    slot = binding;
-    lua_pushvalue(lua, callback);
-    const auto result = protected_call(lua, [&](lua_State* lua) {
-        auto* handle = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<MediaFileBinding>), 0)) std::shared_ptr<MediaFileBinding>();
-        luaL_setmetatable(lua, media_type); *handle = binding;
-        lua_pushvalue(lua, -1); binding->handle = luaL_ref(lua, LUA_REGISTRYINDEX);
-        lua_pushvalue(lua, 2); binding->callback = luaL_ref(lua, LUA_REGISTRYINDEX);
-        return 1;
-    }, 1, 0, 1);
-    if (result < 0) binding->close();
-    return result;
-}
-
 int image_save(lua_State* lua) {
     const auto& source = checked_image(lua, 1);
     std::size_t length;
@@ -244,8 +279,19 @@ int image_save(lua_State* lua) {
     auto& gui = gui_state(lua);
     auto& slot = media_slot(gui);
     auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::png, std::string(filename, length), 0, source);
-    return retain_media(lua, slot, binding, 3);
+    return open_active(lua, slot, binding, media_type, &binding->callback, 3);
 }
+
+#ifdef HYPRWORKS_HAS_DBUS
+int image_encode(lua_State* lua) {
+    const auto& source = checked_image(lua, 1);
+    luaL_checktype(lua, 2, LUA_TFUNCTION);
+    auto& gui = gui_state(lua);
+    auto& slot = media_slot(gui);
+    auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::encoded_png, std::string{}, 0, source);
+    return open_active(lua, slot, binding, media_type, &binding->callback);
+}
+#endif
 
 int image_crop(lua_State* lua) {
     const auto& source = checked_image(lua, 1);
@@ -304,7 +350,7 @@ int compose_images(lua_State* lua) {
         cairo_restore(painter.get());
     }
     if (cairo_status(painter.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(painter.get())));
-    cairo_surface_flush(image->surface); image->ready.store(true, std::memory_order_release);
+    image->publish();
     return protected_call(lua, [&](lua_State* lua) { return push_image(lua, image); }, 1);
 }
 
@@ -342,15 +388,32 @@ int recording_open(lua_State* lua) {
     auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::video, std::move(path), fps);
     binding->crop = crop;
     binding->capture = std::move(capture);
-    return retain_media(lua, slot, binding, 2);
+    return open_active(lua, slot, binding, media_type, &binding->callback);
 }
 #endif
 
 }
 
+int push_image(lua_State* lua, const std::shared_ptr<Image>& image) {
+    assert(image && image->ready() && image->surface);
+    auto* storage = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<Image>), 0)) std::shared_ptr<Image>();
+    luaL_setmetatable(lua, image_type);
+    *storage = image;
+    return 1;
+}
+
+void ImageLoadBinding::close() {
+    if (closed) return;
+    ++generation;
+    image->cancelled = true;
+    unref(gui.owner.lua, callback);
+    untrack(gui.owner.lua, gui.image_loads, *this);
+    image.reset();
+}
+
 MediaJob::MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_ptr<Image> image)
     : kind(kind), path(std::move(path)), started(Clock::now()) {
-    assert(kind != Kind::png || image);
+    assert(kind == Kind::video || image);
     Frame initial;
     if (image) {
         initial.pixels = cairo_image_surface_get_data(image->surface);
@@ -359,7 +422,7 @@ MediaJob::MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_p
     }
     worker = std::thread([this, wake, fps, initial = std::move(initial)] {
         try {
-            if (this->kind == Kind::png) save_png(*this, initial);
+            if (this->kind != Kind::video) save_png(*this, initial);
 #ifdef HYPRWORKS_HAS_RECORDING
             else record_video(*this, fps);
 #else
@@ -416,7 +479,7 @@ void MediaFileBinding::close() {
 std::shared_ptr<Image> crop_image(const std::shared_ptr<Image>& source,
     std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height) {
     if (x < 0 || y < 0 || width < 1 || height < 1 || x > source->width || y > source->height ||
-        width > source->width - x || height > source->height - y) throw std::runtime_error("crop is outside the captured image");
+        width > source->width - x || height > source->height - y) throw std::runtime_error("crop is outside the image");
     auto image = std::make_shared<Image>(source->images);
     image->width = static_cast<int>(width); image->height = static_cast<int>(height); image->allocate();
     const auto stride = cairo_image_surface_get_stride(source->surface);
@@ -425,11 +488,13 @@ std::shared_ptr<Image> crop_image(const std::shared_ptr<Image>& source,
     auto* target = cairo_image_surface_get_data(image->surface);
     for (int row = 0; row < height; ++row)
         std::memcpy(target + row * target_stride, data + (row + y) * stride + x * 4, static_cast<std::size_t>(width) * 4);
-    cairo_surface_mark_dirty(image->surface); image->ready.store(true, std::memory_order_release);
+    cairo_surface_mark_dirty(image->surface); image->publish();
     return image;
 }
 
 void prepare_media(Gui& gui, WaitSet& wait) {
+    for (const auto& binding : gui.image_loads)
+        if (binding && binding->image->ready()) wait.due(Clock::time_point::min());
     for (const auto& binding : gui.media) if (binding) {
         if (binding->job.done.load(std::memory_order_acquire)) wait.due(Clock::time_point::min());
         else wait.due(binding->job.started + std::chrono::hours(4));
@@ -456,29 +521,49 @@ int dispatch_media(Gui& gui) {
             }
         }
         if (!job.done.load(std::memory_order_acquire)) continue;
-        if (job.worker.joinable()) job.worker.join();
+        job.worker.join();
+        slot.reset();
         binding->capture.reset();
-        if (!binding->closed && binding->callback >= 0) {
-            const auto generation = binding->generation;
-            bool admitted = false;
-            if (dispatch_callback(gui.owner.lua, *binding, binding->callback, generation, [&](lua_State* lua) {
-                lua_createtable(lua, 0, 5);
-                string_field(lua, "path", job.path);
-                string_field(lua, "error", binding->error.empty() ? job.error : binding->error);
-                lua_pushboolean(lua, job.error.empty() && binding->error.empty()); lua_setfield(lua, -2, "success");
-                identifier(lua, job.bytes.load()); lua_setfield(lua, -2, "bytes");
-                identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");
-                return 1;
-            }, [&] { admitted = true; return true; }) < 0) return -1;
-            if (!admitted) continue;
-        }
+        if (dispatch_callback(gui.owner.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
+            lua_createtable(lua, 0, 6);
+            string_field(lua, "path", job.path);
+            string_field(lua, "error", binding->error.empty() ? job.error : binding->error);
+            lua_pushboolean(lua, job.error.empty() && binding->error.empty()); lua_setfield(lua, -2, "success");
+            identifier(lua, job.bytes.load()); lua_setfield(lua, -2, "bytes");
+            identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");
+#ifdef HYPRWORKS_HAS_DBUS
+            if (job.encoded.get() >= 0) { push_descriptor(lua, job.encoded); lua_setfield(lua, -2, "fd"); }
+#endif
+            return 1;
+        }) < 0) return -1;
         unref(gui.owner.lua, binding->callback); unref(gui.owner.lua, binding->handle);
-        if (slot == binding) slot.reset();
+#ifdef HYPRWORKS_HAS_DBUS
+        job.encoded = {};
+#endif
+    }
+    for (auto& slot : std::span(gui.image_loads)) {
+        auto binding = slot;
+        if (!binding || !binding->image->ready()) continue;
+        const auto image = binding->image;
+        slot.reset();
+        if (dispatch_callback(gui.owner.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
+            lua_createtable(lua, 0, 5);
+            lua_pushboolean(lua, image->surface != nullptr); lua_setfield(lua, -2, "success");
+            string_field(lua, "error", image->error);
+            if (image->surface) {
+                push_image(lua, image); lua_setfield(lua, -2, "source");
+                lua_pushinteger(lua, image->width); lua_setfield(lua, -2, "width");
+                lua_pushinteger(lua, image->height); lua_setfield(lua, -2, "height");
+            }
+            return 1;
+        }) < 0) return -1;
+        binding->close();
     }
     return 0;
 }
 
 void close_media(Gui& gui) {
+    for (auto binding : std::span(gui.image_loads)) if (binding) binding->close();
     for (auto& binding : gui.media) if (binding) binding->close();
     for (auto& binding : gui.media) if (binding) {
         if (binding->job.worker.joinable()) binding->job.worker.join();
@@ -487,20 +572,33 @@ void close_media(Gui& gui) {
 }
 
 void register_media(lua_State* lua) {
+    luaL_newmetatable(lua, image_type);
+    const luaL_Reg image_methods[] = {{"crop", guarded<image_crop>}, {"pixel", guarded<image_pixel>},
+        {"save", guarded<image_save>}, {nullptr, nullptr}};
+    luaL_setfuncs(lua, image_methods, 0);
+    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    lua_pushcfunction(lua, release_userdata<Image>); lua_setfield(lua, -2, "__gc");
+#ifdef HYPRWORKS_HAS_DBUS
+    lua_pushcfunction(lua, guarded<image_encode>); lua_setfield(lua, -2, "encode");
+#endif
+    lua_pushliteral(lua, "hyprworks image"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
+    luaL_newmetatable(lua, load_type);
+    const luaL_Reg load_methods[] = {{"close", guarded<image_load_close>}, {nullptr, nullptr}};
+    luaL_setfuncs(lua, load_methods, 0);
+    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    lua_pushcfunction(lua, guarded<image_load_close>); lua_setfield(lua, -2, "__close");
+    lua_pushcfunction(lua, release_userdata<ImageLoadBinding>); lua_setfield(lua, -2, "__gc");
+    lua_pushliteral(lua, "hyprworks image load"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
+    lua_pushcfunction(lua, guarded<image_load>); lua_setfield(lua, -2, "load_image");
     luaL_newmetatable(lua, media_type);
     const luaL_Reg methods[] = {{"status", guarded<media_status>}, {"stop", guarded<media_stop>}, {"close", guarded<media_close>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
     lua_pushcfunction(lua, guarded<media_close>); lua_setfield(lua, -2, "__close");
-    lua_pushcfunction(lua, guarded<media_gc>); lua_setfield(lua, -2, "__gc");
+    lua_pushcfunction(lua, release_userdata<MediaFileBinding>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks media operation"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<compose_images>); lua_setfield(lua, -2, "compose_images");
 #ifdef HYPRWORKS_HAS_RECORDING
     lua_pushcfunction(lua, guarded<recording_open>); lua_setfield(lua, -2, "record");
 #endif
 }
-void register_image_methods(lua_State* lua) {
-    const luaL_Reg methods[] = {{"crop", guarded<image_crop>}, {"pixel", guarded<image_pixel>}, {"save", guarded<image_save>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
-}
-
 }

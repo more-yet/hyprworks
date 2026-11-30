@@ -379,7 +379,7 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
             wait.due(Clock::time_point::min());
         for (const int index : surface->image_elements) {
             const auto& element = surface->elements[static_cast<std::size_t>(index)];
-            if (element.image && !element.image_notified && element.image->ready.load(std::memory_order_acquire))
+            if (element.image && !element.image_notified && element.image->ready())
                 wait.due(Clock::time_point::min());
         }
     }
@@ -473,8 +473,8 @@ int dispatch_gui(Gui& gui) {
                     element.image = std::move(image); element.image_notified = false;
                 }
             }
-            if (!element.image->submitted) gui.images.submit(element.image);
-            if (element.image_notified || !element.image->ready.load(std::memory_order_acquire)) continue;
+            gui.images.submit(element.image);
+            if (element.image_notified || !element.image->ready()) continue;
             element.image_notified = true; invalidate_element(*surface, index, geometry_changed);
             if (notify_element(*surface, index, "loaded", element.image) < 0) return -1;
         }

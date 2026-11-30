@@ -1,5 +1,5 @@
 local hw = require("hyprworks")
-assert(hw.portal {max_fps = 30})
+assert(hw.portal {max_fps = 30, screenshot_directory = os.getenv("HYPRWORKS_TEST_SCREENSHOTS")})
 local window = assert(hw.window {width = 320, height = 240,
     app_id = "org.hyprworks.PortalFixture",
     title = "Hyprworks portal lifetime fixture " .. assert(os.getenv("DBUS_SESSION_BUS_ADDRESS"))})

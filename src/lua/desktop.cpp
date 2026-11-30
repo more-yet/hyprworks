@@ -6,6 +6,35 @@ namespace hyprworks::lua {
 namespace {
 
 constexpr char desktop_metatable[] = "hyprworks.desktop_entries";
+constexpr char mime_type[] = "hyprworks.mime_lookup";
+
+int mime_close(lua_State* lua) {
+    close_mime(lua, **static_cast<std::shared_ptr<MimeBinding>*>(luaL_checkudata(lua, 1, mime_type)));
+    return 0;
+}
+
+int mime_lookup(lua_State* lua) {
+    luaL_checktype(lua, 1, LUA_TTABLE); luaL_checktype(lua, 2, LUA_TFUNCTION);
+    auto& state = invocation(lua);
+    if (state.closing) return luaL_error(lua, "invocation is shutting down");
+    std::array<std::string_view, 256> paths;
+    const auto count = lua_rawlen(lua, 1);
+    luaL_argcheck(lua, count <= paths.size(), 1, "expected at most 256 paths");
+    lua_pushvalue(lua, 1);
+    if (protected_call(lua, [&](lua_State* lua) {
+        for (std::size_t i = 0; i < count; ++i) {
+            lua_rawgeti(lua, 2, static_cast<lua_Integer>(i + 1));
+            std::size_t size;
+            const auto* value = check_string(lua, -1, &size);
+            paths[i] = {value, size}; lua_pop(lua, 1);
+        }
+        return 0;
+    }, 0, 0, 1) < 0) return -1;
+    const auto slot = std::ranges::find(state.mime_jobs, nullptr);
+    if (slot == state.mime_jobs.end()) throw std::runtime_error("MIME lookup limit reached (4)");
+    auto binding = std::make_shared<MimeBinding>(std::span(paths).first(count), state.wake_fd);
+    return open_active(lua, *slot, binding, mime_type, &binding->callback);
+}
 
 DesktopBinding& desktop_handle(lua_State* lua, bool allow_closed = false) {
     auto& binding = **static_cast<DesktopBinding**>(luaL_checkudata(lua, 1, desktop_metatable));
@@ -124,7 +153,45 @@ int desktop_launch(lua_State* lua) {
 
 }
 
+void close_mime(lua_State* lua, MimeBinding& binding) {
+    if (binding.closed) return;
+    binding.closed = true; ++binding.generation;
+    binding.job.cancel();
+    unref(lua, binding.callback); unref(lua, binding.handle);
+}
+
+int dispatch_mime(lua_State* lua, InvocationState& state) {
+    for (auto& slot : state.mime_jobs) {
+        const auto binding = slot;
+        if (!binding || !binding->job.done()) continue;
+        const auto results = binding->job.take_results();
+        slot.reset();
+        if (dispatch_callback(lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
+            lua_createtable(lua, static_cast<int>(results.size()), 0);
+            lua_Integer i = 0;
+            for (const auto& result : results) {
+                lua_createtable(lua, 0, 4);
+                string_field(lua, "path", result.path); string_field(lua, "mime", result.mime);
+                string_field(lua, "error", result.error);
+                lua_pushboolean(lua, result.uncertain); lua_setfield(lua, -2, "uncertain");
+                lua_rawseti(lua, -2, ++i);
+            }
+            return 1;
+        }) < 0) return -1;
+        close_mime(lua, *binding);
+    }
+    return 0;
+}
+
 void register_desktop(lua_State* lua) {
+    luaL_newmetatable(lua, mime_type);
+    const luaL_Reg mime_methods[] = {{"close", guarded<mime_close>}, {nullptr, nullptr}};
+    luaL_setfuncs(lua, mime_methods, 0);
+    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    lua_pushcfunction(lua, guarded<mime_close>); lua_setfield(lua, -2, "__close");
+    lua_pushcfunction(lua, release_userdata<MimeBinding>); lua_setfield(lua, -2, "__gc");
+    lua_pushliteral(lua, "hyprworks MIME lookup"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
+    lua_pushcfunction(lua, guarded<mime_lookup>); lua_setfield(lua, -2, "mime_types");
     luaL_newmetatable(lua, desktop_metatable);
     const luaL_Reg desktop_methods[] = {{"status", guarded<desktop_status>}, {"snapshot", guarded<desktop_snapshot>},
         {"on_status", guarded<desktop_on_status>}, {"on_change", guarded<desktop_on_change>},

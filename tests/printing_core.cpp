@@ -30,7 +30,7 @@ int main() {
             pollfd event{wake, POLLIN, 0};
             assert(poll(&event, 1, 10) >= 0);
             std::uint64_t value;
-            (void)read(wake, &value, sizeof(value));
+            if (read(wake, &value, sizeof(value)) < 0) assert(errno == EAGAIN || errno == EINTR);
         }
     };
     {

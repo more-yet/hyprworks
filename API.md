@@ -112,6 +112,31 @@ Omit it or set it to zero to keep delegated notifications until dismissal.
 Positive sender timeouts take precedence.
 `notifications:close(id, reason)` requires the protocol close reason.
 
+### Window catalog
+
+`hw.hyprland.windows()` publishes `snapshot()`, `status()`, `on_change(callback)`,
+`on_status(callback)`, `restart()` and `close()`. Snapshots contain `revision` and
+`windows`. Each window has `id`, `address`, `capture_id`, `class`, `title`, `width`,
+`height`, `mapped` and `focused`.
+
+The optional `workspace = {address, type, name, number}` identifies its workspace;
+`address` and `type` join the workspace observer's records. `output` is the
+compositor's numeric monitor ID when assigned; `number` is present for numbered
+workspaces. Native events refresh membership, renames, focus and window lifetime.
+Retain `id` for capture operations and resolve
+relationships from the current snapshot.
+
+### Content types
+
+With `HYPRWORKS_BUILD_DESKTOP`, `hw.mime_types(paths, callback)` detects content
+types asynchronously. The callback receives `(operation, results)` in input order;
+each result contains `path`, `mime`, `uncertain` and `error`.
+
+An invocation admits four operations, each with 1–256 paths of up to 4096 bytes.
+Detection combines the filename with up to 16 KiB of file content. Directories
+report `inode/directory`. Per-path failures populate `error`. `close()` cancels
+delivery; completion closes the operation after its callback.
+
 ### Connectivity
 
 `hw.connectivity()` observes NetworkManager and BlueZ through one system-bus
@@ -323,6 +348,8 @@ Start the backend with `assert(hw.portal {max_fps = 30})`. It owns
 `org.freedesktop.impl.portal.desktop.hyprworks` and accepts protocol calls from
 the current owner of `org.freedesktop.portal.Desktop`. The desktop portal
 frontend owns the application-facing API, permission policy and application launch.
+`screenshot_directory` selects an absolute, private result directory; its default
+is `$XDG_RUNTIME_DIR/hyprworks-screenshots`.
 
 The shell owns `org.hyprworks.PortalUI`. Subscribe to `Changed`, then `Attach`
 when the backend becomes available. Attachment publishes appearance and returns
@@ -474,8 +501,17 @@ The backend retains up to 32 notifications with three buttons each.
   atomically. PreparePrint tokens retain the selected native operation, are
   application-bound and single-use, and expire after five minutes.
 - Screenshot dialogs (`screenshot`) expose interactive/target hints. Accepted
-  results provide a local file `uri`; color dialogs (`color`) return `color`
-  (`(ddd)`) with RGB channels in `[0,1]`.
+  decisions provide `image` (`h`), a sealed PNG descriptor from `source:encode`.
+  The backend retains the descriptor, copies it asynchronously and returns the
+  published file `uri` to the frontend. During copying, options include
+  `saving = true`. The UI can close its descriptor after submitting the decision.
+- Screenshot storage admits four workers within 32 files/256 MiB. Each input
+  is bounded to 128 MiB and the image dimension budget. Successful results remain
+  available for five minutes; reopening the backend restores their remaining
+  lifetime. Expiry unlinks files while existing readers retain their descriptors.
+  Cancellation and failed delivery remove owned output. Capacity is reserved
+  before copying and released after worker joining or file expiry.
+- Color dialogs (`color`) return `color` (`(ddd)`) with RGB channels in `[0,1]`.
 - Lockdown publishes the desktop's unrestricted default policy.
 
 ### Interactive children
@@ -682,6 +718,31 @@ bound delivered images, while compositor buffers retain their native size.
 Retained frame sources share the image subsystem's separate 128 MiB budget.
 Release captures when their previews leave the viewport.
 
+### Images
+
+Image sources support PNG, JPEG, WebP and SVG. `hw.load_image(options, callback)`
+loads a source independently of a surface:
+
+```lua
+local operation = assert(hw.load_image({
+    path = wallpaper, max_width = 512, max_height = 512,
+}, function(_, result)
+    if result.success then preview:set {source = result.source} end
+end))
+```
+
+Options accept `path` or encoded `data`. `max_width` and `max_height` default to
+8192 and preserve aspect ratio while reducing larger images. SVGs can supply
+`pixels` for their rasterization width. Completion receives `(operation, result)`
+with `success`, `error` and, on success, `source`, `width` and `height`.
+The operation closes after delivery; `close()` cancels delivery and discards
+unfinished work. Delivered sources retain their own pixels.
+
+An invocation admits 16 loads through the shared 32-entry decode queue.
+Encoded input is bounded to 8 MiB; raster images to 8192 per axis and 16 million
+pixels. Inputs, decoded pixels and resize buffers share the 128 MiB image budget.
+JPEG and WebP decoding can reduce dimensions before allocating output pixels.
+
 ### Screenshots and recording
 
 `hw.hyprland.capture_output({output = name, once = true}, callback)` captures
@@ -691,6 +752,8 @@ Delivered sources are immutable and provide:
 - `source:crop(x, y, width, height)` → cropped source in image pixel coordinates.
 - `source:pixel(x, y)` → RGB numbers in `[0,1]`.
 - `source:save(path, callback)` → asynchronous PNG operation.
+- `source:encode(callback)` → asynchronous PNG operation returning an owned,
+  sealed D-Bus descriptor in `result.fd` when D-Bus support is enabled.
 
 `hw.compose_images{width = ..., height = ..., layers = {
 {source = image, x = ..., y = ..., width = ..., height = ...}, ...}}`
@@ -709,8 +772,9 @@ Completion calls `callback(operation, result)` with `success`, `path`, `error`,
 `bytes` and `frames`. Status also includes `phase` and `dropped` frames.
 An invocation admits four media operations. Recording queues two frames, drops
 excess frames, and stops after four hours or fails at 8 GiB.
-Successful operations atomically publish a new file;
-cancellation and failure remove the temporary sibling.
+File operations atomically publish a new file; cancellation and failure remove
+the temporary sibling. Encoded descriptors remain valid until their last owner
+closes them.
 
 Workspace capture uses `ext-workspace-v1`,
 `hyprland-workspace-image-capture-source-v1` and `ext-image-copy-capture-v1`.

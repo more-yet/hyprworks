@@ -300,6 +300,9 @@ void Invocation::close() noexcept {
     for (auto& timer : state.timers) if (timer) timer->timer.stop();
     for (auto& process : state.processes) if (process) process->process.cancel();
     for (auto& watch : state.watches) if (watch) watch->watch.stop();
+#ifdef HYPRWORKS_HAS_DESKTOP
+    for (auto& binding : state.mime_jobs) if (binding) { close_mime(state.lua, *binding); binding.reset(); }
+#endif
 #ifdef HYPRWORKS_HAS_GUI
     if (state.gui) close_gui(*state.gui);
 #endif
@@ -456,6 +459,10 @@ void Invocation::prepare_wait() {
     if (state.clock_pending) wait.due(WaitSet::Clock::time_point::min());
     if (state.reload_watch.running()) state.reload_offset = wait.append(state.reload_watch.prepare_wait());
     wait.due(state.reload_at);
+#ifdef HYPRWORKS_HAS_DESKTOP
+    for (const auto& binding : state.mime_jobs)
+        if (binding && binding->job.done()) wait.due(WaitSet::Clock::time_point::min());
+#endif
 #ifdef HYPRWORKS_HAS_GUI
     if (state.gui) prepare_gui(*state.gui, wait);
 #endif
@@ -565,6 +572,7 @@ void Invocation::dispatch() {
         status = deliver_events(state.lua, *state.shortcuts, push_shortcut_event);
 #endif
 #ifdef HYPRWORKS_HAS_DESKTOP
+    if (status >= 0) status = dispatch_mime(state.lua, state);
     if (status >= 0 && state.desktop)
         status = deliver_observer(state.lua, *state.desktop);
 #endif

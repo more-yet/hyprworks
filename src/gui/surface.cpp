@@ -1,5 +1,6 @@
 #include "../runtime/invocation.hpp"
 #include "gui.hpp"
+#include "media.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -474,7 +475,7 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
         callback_field(lua, table, kind == Kind::button ? "on_activate" : kind == Kind::image ? "on_loaded" : "on_change", patch.callback);
     if (kind == Kind::image) {
         field(lua, table, "source");
-        if (auto* image = static_cast<std::shared_ptr<Image>*>(luaL_testudata(lua, -1, captured_image_type))) {
+        if (auto* image = static_cast<std::shared_ptr<Image>*>(luaL_testudata(lua, -1, image_type))) {
             patch.image = *image;
         } else if (!lua_isnil(lua, -1)) {
             luaL_checktype(lua, -1, LUA_TTABLE);
@@ -894,7 +895,7 @@ int set_element(lua_State* lua) {
         if (live.pressed == identity.element || pressed.target_index == identity.element) live.pressed = -1;
     }
     invalidate_element(live, identity.element, damage);
-    if (element.image && !element.image->submitted) wake(gui.owner);
+    if (element.image && !element.image_notified) wake(gui.owner);
     lua_pushboolean(lua, true); return 1;
 }
 

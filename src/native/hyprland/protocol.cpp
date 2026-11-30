@@ -50,7 +50,9 @@ bool boolean(json_object* object, const char* name) {
     return json_object_get_boolean(value) != 0;
 }
 
-Workspace identity(json_object* object) {
+}
+
+std::expected<Workspace, Error> parse_workspace_identity(json_object* object) try {
     Workspace workspace;
     workspace.key.address = text(object, "address");
     workspace.name = text(object, "name");
@@ -78,7 +80,11 @@ Workspace identity(json_object* object) {
         workspace.key.address.find_first_not_of("0123456789") == std::string::npos)
         invalid("numbered workspace is missing its number");
     return workspace;
+} catch (const Error& error) {
+    return std::unexpected(error);
 }
+
+namespace {
 
 std::optional<WorkspaceKey> reference(json_object* object, const char* name, WorkspaceType type) {
     auto* value = member(object, name);
@@ -192,7 +198,9 @@ std::expected<Snapshot, Error> parse_snapshot(std::string_view reply) {
         snapshot.outputs.reserve(output_count);
         for (std::size_t i = 0; i < workspace_count; ++i) {
             auto* object = json_object_array_get_idx(workspaces.get(), i);
-            auto workspace = identity(object);
+            auto parsed = parse_workspace_identity(object);
+            if (!parsed) throw parsed.error();
+            auto workspace = std::move(*parsed);
             if (auto* output = member(object, "monitorID"))
                 workspace.output_id = static_cast<std::int64_t>(integer(output, INT64_MAX, "monitorID"));
             snapshot.workspaces.push_back(std::move(workspace));

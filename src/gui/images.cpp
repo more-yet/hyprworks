@@ -3,6 +3,8 @@
 #include <hyprworks/host.hpp>
 #include <librsvg/rsvg.h>
 #include <png.h>
+#include <turbojpeg.h>
+#include <webp/decode.h>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -18,6 +20,16 @@ namespace {
 
 constexpr std::size_t input_limit = 8 * 1024 * 1024;
 constexpr std::size_t image_limit = 128 * 1024 * 1024;
+
+void dimensions(std::int64_t width, std::int64_t height) {
+    if (width < 1 || height < 1 || width > 8192 || height > 8192 ||
+        std::uint64_t(width) * std::uint64_t(height) > 16 * 1024 * 1024)
+        throw std::runtime_error("image exceeds 8192 per axis or 16 million pixels");
+}
+
+void check_cancelled(const Image& image) {
+    if (image.cancelled || image.images.stopping) throw std::runtime_error("image load cancelled");
+}
 
 void reserve(Image& image, std::size_t bytes) {
     auto used = image.images.bytes.load(std::memory_order_relaxed);
@@ -64,6 +76,7 @@ void premultiply(Image& image, const unsigned char* source) {
 }
 
 void decode(Image& image, std::optional<IconTheme>& icons) {
+    check_cancelled(image);
     std::string resolved;
     if (!image.icon.empty()) {
         resolved = icon_path(icons, image.theme, image.icon, image.pixels);
@@ -86,7 +99,7 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         struct Cleanup { png_image& png; ~Cleanup() { png_image_free(&png); } } cleanup{png};
         if (!png_image_begin_read_from_memory(&png, image.encoded.data(), image.encoded.size()))
             throw std::runtime_error(png.message);
-        if (png.width > 4096 || png.height > 4096) throw std::runtime_error("PNG dimensions exceed 4096");
+        dimensions(png.width, png.height);
         image.width = static_cast<int>(png.width); image.height = static_cast<int>(png.height);
         image.allocate();
         png.format = PNG_FORMAT_RGBA;
@@ -94,12 +107,62 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         if (!png_image_finish_read(&png, nullptr, pixels, cairo_image_surface_get_stride(image.surface), nullptr))
             throw std::runtime_error(png.message);
         premultiply<4>(image, pixels);
+    } else if (image.encoded.size() >= 2 && static_cast<unsigned char>(image.encoded[0]) == 0xff &&
+        static_cast<unsigned char>(image.encoded[1]) == 0xd8) {
+        const std::unique_ptr<void, decltype(&tj3Destroy)> jpeg(tj3Init(TJINIT_DECOMPRESS), tj3Destroy);
+        if (!jpeg) throw std::bad_alloc();
+        const auto check = [&](int result) {
+            if (result < 0) throw std::runtime_error(tj3GetErrorStr(jpeg.get()));
+        };
+        check(tj3Set(jpeg.get(), TJPARAM_MAXMEMORY, 64));
+        check(tj3Set(jpeg.get(), TJPARAM_SCANLIMIT, 100));
+        check(tj3DecompressHeader(jpeg.get(), reinterpret_cast<const unsigned char*>(image.encoded.data()), image.encoded.size()));
+        const int width = tj3Get(jpeg.get(), TJPARAM_JPEGWIDTH), height = tj3Get(jpeg.get(), TJPARAM_JPEGHEIGHT);
+        dimensions(width, height);
+        int count = 0;
+        const auto* factors = tj3GetScalingFactors(&count);
+        tjscalingfactor scale{1, 1};
+        const double ratio = std::min({1.0, double(image.max_width) / width, double(image.max_height) / height});
+        for (int i = 0; i < count; ++i)
+            if (double(factors[i].num) / factors[i].denom >= ratio &&
+                double(factors[i].num) / factors[i].denom < double(scale.num) / scale.denom)
+                scale = factors[i];
+        check(tj3SetScalingFactor(jpeg.get(), scale));
+        image.width = TJSCALED(width, scale); image.height = TJSCALED(height, scale);
+        image.allocate();
+        check_cancelled(image);
+        auto* pixels = cairo_image_surface_get_data(image.surface);
+        check(tj3Decompress8(jpeg.get(), reinterpret_cast<const unsigned char*>(image.encoded.data()), image.encoded.size(),
+            pixels, cairo_image_surface_get_stride(image.surface), TJPF_RGBA));
+        premultiply<4>(image, pixels);
+    } else if (image.encoded.size() >= 12 && image.encoded.compare(0, 4, "RIFF") == 0 &&
+        image.encoded.compare(8, 4, "WEBP") == 0) {
+        WebPDecoderConfig config{};
+        if (!WebPInitDecoderConfig(&config)) throw std::runtime_error("cannot initialize WebP decoder");
+        struct Cleanup { WebPDecBuffer& buffer; ~Cleanup() { WebPFreeDecBuffer(&buffer); } } cleanup{config.output};
+        const auto* input = reinterpret_cast<const std::uint8_t*>(image.encoded.data());
+        if (WebPGetFeatures(input, image.encoded.size(), &config.input) != VP8_STATUS_OK)
+            throw std::runtime_error("invalid WebP header");
+        dimensions(config.input.width, config.input.height);
+        const double scale = std::min({1.0, double(image.max_width) / config.input.width, double(image.max_height) / config.input.height});
+        image.width = std::max(1, static_cast<int>(config.input.width * scale));
+        image.height = std::max(1, static_cast<int>(config.input.height * scale));
+        image.allocate();
+        config.options.use_scaling = 1;
+        config.options.scaled_width = image.width; config.options.scaled_height = image.height;
+        config.output.colorspace = MODE_RGBA; config.output.is_external_memory = 1;
+        config.output.u.RGBA.rgba = cairo_image_surface_get_data(image.surface);
+        config.output.u.RGBA.stride = cairo_image_surface_get_stride(image.surface);
+        config.output.u.RGBA.size = static_cast<std::size_t>(config.output.u.RGBA.stride) * static_cast<std::size_t>(image.height);
+        check_cancelled(image);
+        if (WebPDecode(input, image.encoded.size(), &config) != VP8_STATUS_OK) throw std::runtime_error("WebP decode failed");
+        premultiply<4>(image, config.output.u.RGBA.rgba);
     } else {
         GError* error = nullptr;
         const std::unique_ptr<RsvgHandle, decltype(&g_object_unref)> svg(
             rsvg_handle_new_from_data(reinterpret_cast<const guint8*>(image.encoded.data()), image.encoded.size(), &error), g_object_unref);
         if (!svg) {
-            std::string message = error ? error->message : "expected PNG or SVG";
+            std::string message = error ? error->message : "expected PNG, JPEG, WebP or SVG";
             g_clear_error(&error);
             throw std::runtime_error(message);
         }
@@ -117,9 +180,12 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         if (image.pixels > 0) {
             height = image.pixels * (height / width); width = image.pixels;
         }
-        if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0 || width > 4096 || height > 4096)
-            throw std::runtime_error("SVG dimensions must be in 1..4096");
+        const auto scale = std::min({1.0, image.max_width / width, image.max_height / height});
+        width *= scale; height *= scale;
+        if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0 || width > 8192 || height > 8192)
+            throw std::runtime_error("SVG dimensions must be in 1..8192");
         image.width = static_cast<int>(std::ceil(width)); image.height = static_cast<int>(std::ceil(height));
+        dimensions(image.width, image.height);
         image.allocate();
         const std::unique_ptr<cairo_t, decltype(&cairo_destroy)> cr(cairo_create(image.surface), cairo_destroy);
         const RsvgRectangle viewport{0, 0, static_cast<double>(image.width), static_cast<double>(image.height)};
@@ -129,12 +195,31 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
             throw std::runtime_error(message);
         }
     }
+    check_cancelled(image);
+    if (image.width > image.max_width || image.height > image.max_height) {
+        Image scaled(image.images);
+        const double ratio = std::min(double(image.max_width) / image.width, double(image.max_height) / image.height);
+        scaled.width = std::max(1, static_cast<int>(image.width * ratio));
+        scaled.height = std::max(1, static_cast<int>(image.height * ratio));
+        scaled.allocate();
+        const std::unique_ptr<cairo_t, decltype(&cairo_destroy)> cr(cairo_create(scaled.surface), cairo_destroy);
+        cairo_scale(cr.get(), double(scaled.width) / image.width, double(scaled.height) / image.height);
+        cairo_set_source_surface(cr.get(), image.surface, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr.get()), CAIRO_FILTER_BILINEAR);
+        cairo_paint(cr.get());
+        if (cairo_status(cr.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(cr.get())));
+        const auto source_bytes = static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4;
+        image.bytes = image.bytes - source_bytes + scaled.bytes;
+        scaled.bytes = source_bytes;
+        std::swap(image.surface, scaled.surface);
+        image.width = scaled.width; image.height = scaled.height;
+    }
 }
 
 }
 
 void Image::set_data(std::string_view data) {
-    assert(!submitted && !bytes);
+    assert(state == State::pending && !bytes);
     if (data.size() > input_limit) throw std::runtime_error("image input exceeds 8 MiB");
     if (channels && ((channels != 3 && channels != 4) || width < 1 || height < 1 || width > 4096 || height > 4096 ||
         data.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * static_cast<std::size_t>(channels)))
@@ -157,13 +242,21 @@ Image::~Image() {
     images.bytes.fetch_sub(bytes, std::memory_order_relaxed);
 }
 
+void Image::publish() {
+    assert(state != State::ready && (surface || !error.empty()));
+    if (surface) cairo_surface_flush(surface);
+    state.store(State::ready, std::memory_order_release);
+}
+
 bool Images::submit(const std::shared_ptr<Image>& image) {
-    assert(!image->submitted && image->bytes == image->encoded.size());
+    assert(&image->images == this);
+    if (image->state.load(std::memory_order_acquire) != Image::State::pending) return true;
+    assert(!image->surface && image->bytes == image->encoded.size());
     std::lock_guard lock(mutex);
-    std::erase_if(queue, [](const auto& job) { return job.use_count() == 1; });
+    std::erase_if(queue, [](const auto& job) { return job.use_count() == 1 || job->cancelled; });
     if (stopping || queue.size() >= 32) return false;
     queue.push_back(image);
-    image->submitted = true;
+    image->state = Image::State::decoding;
     changed.notify_one();
     return true;
 }
@@ -190,7 +283,7 @@ void Images::start(int wake) {
                 const auto pixels = image->surface ? static_cast<std::size_t>(image->width) * static_cast<std::size_t>(image->height) * 4 : 0;
                 bytes.fetch_sub(image->bytes - pixels, std::memory_order_relaxed);
                 image->bytes = pixels;
-                image->ready.store(true, std::memory_order_release);
+                image->publish();
             }
             image.reset();
             const std::uint64_t value = 1;

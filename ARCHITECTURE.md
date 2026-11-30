@@ -15,6 +15,7 @@ transaction.
 CLI: signals and reload loop
 └─ Invocation: Lua state, wake descriptor, poll set and configuration watch
    ├─ Bindings: native connections, callbacks and pending delivery
+   ├─ MIME operations: bounded prefix reads, worker and Lua delivery
    └─ Gui: Wayland display, protocol globals and memory budgets
       ├─ Surfaces: element trees, layout, interaction state and activation requests
       ├─ Seats: input, IME, selections, clipboard control and drag offers
@@ -24,8 +25,9 @@ CLI: signals and reload loop
       │  ├─ Dialogs: admitted metadata, document extents and offered choices
       │  ├─ Streams: an owned native capture, latest image and PipeWire node
       │  ├─ Print tokens: admitted native settings and application identity
+      │  ├─ Screenshot store: sealed inputs, copy workers and retained results
       │  └─ Print/mail jobs: retained resources, cancellation and completion
-      ├─ Media operations: capture, bounded frame queue, worker and Lua delivery
+      ├─ Media: image bindings, capture, encoding workers and Lua delivery
       └─ Images: bounded decode queue, worker and icon-theme cache
 ```
 
@@ -40,7 +42,8 @@ Each native connection can also be driven by a C++ host.
 ## Execution and shutdown
 
 Lua, protocol dispatch and PipeWire callbacks run on the invocation thread.
-Image decoding, PNG/video encoding and CUPS operations use bounded workers.
+Image decoding, MIME detection, screenshot copying, PNG/video encoding and CUPS
+operations use bounded workers.
 Each job publishes completion with release/acquire ordering, wakes the invocation,
 and is joined before releasing its resource owner.
 
@@ -68,9 +71,10 @@ Property readers consume recognized fields; the shared D-Bus reader skips extens
 sd-bus validates addresses and exported declarations at transport admission.
 
 Observers assemble candidates and publish changed immutable snapshots. Lua pins
-the publication while building tables. Window queries publish after a Wayland
-sync confirms their invalidation generation; workspace snapshots cross-check
-workspace and output identities.
+the publication while building tables. The window catalog confirms its compositor
+event subscription before querying. Events invalidate in-flight queries; publication
+follows event draining and Wayland synchronization. Each window record carries its
+workspace relationship. Workspace snapshots cross-check workspace and output identities.
 
 Surface updates stage properties and validate the combined content before mutation.
 Tree commits resolve IDs, slider links and preserved editor state before transferring
@@ -146,6 +150,13 @@ through completion, including cancellation after request retirement. Printer
 discovery retains display metadata; submission resolves the selected destination.
 Email callbacks run on a private GLib context that is drained after cancellation.
 
+Screenshot decisions transfer sealed PNG descriptors. Admission validates the
+header and extent and reserves file/byte capacity. The store owns copy workers,
+staging files and successful results under an exclusive directory lock. Failed
+delivery and cancellation retire the output; successful delivery transfers the
+path into expiring storage. Startup recovers retained results and cleans abandoned
+staging files. UI reloads preserve the store and its deadlines.
+
 Surfaces own imported parents, modal hints and one pending activation request.
 Token delivery detaches that request before calling Lua and checks surface
 lifetime after argument allocation. Surface closure cancels pending delivery.
@@ -161,10 +172,18 @@ A frame callback permits presentation; buffer release permits reuse. Busy buffer
 accumulate damage for later repair. Capture constraint batches establish dimensions
 and formats before allocation; completed frames publish independent images.
 
-Images charge input and pixel storage to a shared budget. The bounded decode queue
-drops abandoned work. The worker mutates each image until release-publishing
-`ready`; the invocation acquires that flag before consuming pixels or completion.
-Image accounting outlives Lua finalization.
+Images charge input, pixel and resize storage to a shared budget. Surface sources
+and explicit image loads use one decode queue and worker. Format readers establish
+dimensions before allocation; JPEG and WebP can decode at reduced dimensions.
+Images progress from pending through decoding to ready. Capture, crop and
+composition publish directly. Publication transfers immutable pixels to consumers
+with release/acquire synchronization. Media owns the shared Lua image type and
+exposes completed sources with independent ownership. Image accounting outlives
+Lua finalization.
+
+MIME jobs admit bounded path batches, inspect regular-file prefixes off-thread and
+publish ordered per-path results. Cancellation suppresses delivery; active slots
+remain owned through worker joining.
 
 Each clipboard transfer pins its selected bytes or file descriptor through
 completion. Incoming file transfers own a temporary sibling until EOF.
@@ -176,9 +195,10 @@ optional persistent ownership together.
 History and snapshots pin immutable payloads. A drop transfer owns its offer until
 EOF, then finishes and destroys it; rejected or abandoned offers are destroyed.
 
-Media slots admit fully constructed jobs and retain them through worker joining
-and Lua delivery. The binding owns capture, stop and cancellation; workers consume
-immutable pixels through independent Cairo wrappers or FFmpeg conversion.
+Media slots admit fully constructed jobs and retain them through worker joining.
+Completion releases the slot before Lua delivery. The binding owns capture, stop
+and cancellation; workers consume immutable pixels through independent Cairo
+wrappers or FFmpeg conversion.
 The invocation advances Wayland capture. Recording backpressure drops excess
 frames within a fixed queue; timestamps remain monotonic.
 PNG, print-to-file and video output use the same atomic file writer.

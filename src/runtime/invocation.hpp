@@ -45,6 +45,10 @@
 
 namespace hyprworks::lua {
 
+#ifdef HYPRWORKS_HAS_DBUS
+void push_descriptor(lua_State* lua, const dbus::FileDescriptor& fd);
+#endif
+
 namespace native = hyprworks::hyprland;
 struct Gui;
 struct WaitSet {
@@ -81,10 +85,10 @@ int release_userdata(lua_State* lua) {
 
 template<class T>
 int open_active(lua_State* lua, std::shared_ptr<T>& slot, const std::shared_ptr<T>& binding, const char* metatable,
-                int* initial_callback = nullptr) {
+                int* initial_callback = nullptr, int callback_index = 2) {
     if (!lua_checkstack(lua, 4)) throw std::runtime_error("cannot grow Lua stack");
     slot = binding;
-    if (initial_callback) lua_pushvalue(lua, 2);
+    if (initial_callback) lua_pushvalue(lua, callback_index);
     const auto result = protected_call(lua, [&](lua_State* lua) {
         auto* handle = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<T>), 0)) std::shared_ptr<T>();
         luaL_setmetatable(lua, metatable);
@@ -159,6 +163,14 @@ struct WatchBinding {
 };
 
 #ifdef HYPRWORKS_HAS_DESKTOP
+struct MimeBinding {
+    desktop::MimeJob job;
+    int handle = LUA_NOREF, callback = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false;
+    MimeBinding(std::span<const std::string_view> paths, int wake) : job(paths, wake) {}
+};
+
 struct DesktopBinding {
     desktop::DesktopEntries entries;
     desktop::WaitSet wait;
@@ -394,6 +406,7 @@ struct InvocationState {
     std::optional<host::Clock::time_point> reload_at;
 #ifdef HYPRWORKS_HAS_DESKTOP
     std::optional<DesktopBinding> desktop;
+    std::array<std::shared_ptr<MimeBinding>, 4> mime_jobs;
 #endif
 #ifdef HYPRWORKS_HAS_SHORTCUTS
     std::optional<ShortcutBinding> shortcuts;
@@ -572,6 +585,8 @@ int dispatch_menu(lua_State* lua, MenuBinding& binding);
 
 #ifdef HYPRWORKS_HAS_DESKTOP
 void register_desktop(lua_State* lua);
+int dispatch_mime(lua_State* lua, InvocationState& state);
+void close_mime(lua_State* lua, MimeBinding& binding);
 #endif
 
 #ifdef HYPRWORKS_HAS_SHORTCUTS

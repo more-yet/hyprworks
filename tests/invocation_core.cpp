@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <thread>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace hyprworks::lua;
@@ -271,6 +272,32 @@ int main() {
         assert(process.result()->outcome == hyprworks::host::ProcessOutcome::exited);
         assert(process.result()->stdout_text == "ready");
     }
+#ifdef HYPRWORKS_HAS_DESKTOP
+    const auto fifo = path + ".fifo";
+    assert(mkfifo(fifo.c_str(), 0600) == 0);
+    config(R"(
+        local hw = require("hyprworks")
+        local file = assert(os.getenv("HYPRWORKS_MIME_TEST"))
+        local paths = {}
+        for i = 1, 256 do paths[i] = file end
+        local cancelled = assert(hw.mime_types(paths, function() error("cancelled MIME callback") end))
+        cancelled:close()
+        assert(hw.mime_types({file .. ".fifo", file}, function(handle, results)
+            handle:close()
+            assert(results[1].error ~= "" and results[2].mime ~= "")
+            hw.quit(0)
+        end))
+        hw.timer(2000, function() error("MIME lookup blocked") end)
+    )");
+    setenv("HYPRWORKS_MIME_TEST", path.c_str(), 1);
+    {
+        Invocation invocation;
+        assert(invocation.load(path));
+        assert(invocation.run());
+    }
+    unsetenv("HYPRWORKS_MIME_TEST");
+    unlink(fifo.c_str());
+#endif
     close(pipe[0]); close(pipe[1]); close(script); unlink(path.c_str());
     std::cout << "Invocation core: finalizer reentrancy, result ownership, interruption, saturated wake pipe, termination precedence, cross-thread requests, callback failure and stale readiness passed\n";
 }

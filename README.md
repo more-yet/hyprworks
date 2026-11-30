@@ -23,6 +23,7 @@ HYPRWORKS_CONFIG_DIR=/path/to/shell build/local/hyprworks
 `HYPRWORKS_BUILD_GUI=OFF` builds a headless runtime;
 `HYPRWORKS_BUILD_LUA=OFF` builds the native library.
 Desktop integrations have individual `HYPRWORKS_BUILD_<FEATURE>` options.
+GUI image loading uses libpng, librsvg, libjpeg-turbo and libwebp.
 `SESSION` adds logind, brightness and power-profile integration. `PORTAL` uses
 CUPS for printing; `RECORDING` uses FFmpeg (`libavcodec`, `libavformat`,
 `libavutil`, `libswscale`) and its libx264 encoder.

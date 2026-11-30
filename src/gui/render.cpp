@@ -198,7 +198,7 @@ void paint(Surface& surface, cairo_t* cr, Box damaged) {
                 std::max(0.0, box.h - 2 * inset)}, element.radius);
             cairo_stroke(cr);
         }
-        if (element.image && element.image->ready.load(std::memory_order_acquire) && element.image->error.empty()) {
+        if (element.image && element.image->ready() && element.image->surface) {
             const auto& image = *element.image;
             const double factor = std::min(box.w / image.width, box.h / image.height);
             cairo_save(cr);
@@ -336,7 +336,7 @@ static void measure_tree(Surface& surface) {
         } else if (element.image) {
             if (element.image->icon_size) {
                 width = height = element.image->icon_size;
-            } else if (element.image->ready.load(std::memory_order_acquire) && element.image->error.empty()) {
+            } else if (element.image->ready() && element.image->surface) {
                 width = element.image->width / surface.scale; height = element.image->height / surface.scale;
             }
         }

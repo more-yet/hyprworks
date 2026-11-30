@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -7,6 +8,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 #include <poll.h>
 
@@ -41,6 +44,27 @@ private:
     std::uint64_t generation = 0;
 };
 struct Update { bool status_changed = false, snapshot_changed = false; };
+
+struct ContentType {
+    std::string path, mime, error;
+    bool uncertain = false;
+};
+
+class MimeJob {
+public:
+    // The caller's nonblocking eventfd must outlive the worker.
+    MimeJob(std::span<const std::string_view> paths, int wake);
+    ~MimeJob();
+    MimeJob(const MimeJob&) = delete;
+    MimeJob& operator=(const MimeJob&) = delete;
+    void cancel() noexcept { cancelled_ = true; }
+    bool done() const noexcept { return done_.load(std::memory_order_acquire); }
+    std::vector<ContentType> take_results();
+private:
+    std::vector<ContentType> results_;
+    std::atomic<bool> cancelled_{false}, done_{false};
+    std::thread worker_;
+};
 
 class DesktopEntries {
 public:

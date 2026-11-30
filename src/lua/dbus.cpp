@@ -13,11 +13,15 @@ dbus::FileDescriptor& descriptor(lua_State* lua, int index) {
     return *fd;
 }
 
+}
+
 void push_descriptor(lua_State* lua, const dbus::FileDescriptor& fd) {
     auto* storage = lua_newuserdatauv(lua, sizeof(dbus::FileDescriptor), 0);
     new (storage) dbus::FileDescriptor(fd);
     luaL_setmetatable(lua, fd_metatable);
 }
+
+namespace {
 
 int fd_close(lua_State* lua) { descriptor(lua, 1) = {}; return 0; }
 int fd_gc(lua_State* lua) {

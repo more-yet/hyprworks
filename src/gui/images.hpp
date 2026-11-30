@@ -17,14 +17,17 @@ struct Image {
     Images& images;
     std::string path, encoded, icon, theme, error;
     int width = 0, height = 0, channels = 0, pixels = 0;
-    int icon_size = 0;
+    int icon_size = 0, max_width = 8192, max_height = 8192;
     cairo_surface_t* surface = nullptr;
     std::size_t bytes = 0;
-    bool submitted = false;
-    std::atomic<bool> ready{false};
+    enum class State { pending, decoding, ready };
+    std::atomic<State> state{State::pending};
+    std::atomic<bool> cancelled{false};
     explicit Image(Images& owner) : images(owner) {}
     void allocate();
     void set_data(std::string_view data);
+    bool ready() const { return state.load(std::memory_order_acquire) == State::ready; }
+    void publish();
     ~Image();
 };
 
@@ -34,7 +37,7 @@ struct Images {
     std::deque<std::shared_ptr<Image>> queue;
     std::atomic<std::size_t> bytes{0};
     std::thread decode_thread;
-    bool stopping = false;
+    std::atomic<bool> stopping{false};
     void start(int wake);
     void stop();
     bool submit(const std::shared_ptr<Image>& image);

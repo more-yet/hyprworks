@@ -2,6 +2,7 @@
 
 #include "windows.hpp"
 #include "printing.hpp"
+#include "screenshots.hpp"
 #include <hyprworks/dbus.hpp>
 #include <hyprworks/hyprland/shortcuts.hpp>
 #include <hyprworks/session.hpp>
@@ -200,6 +201,7 @@ struct Portal {
     std::size_t context_offset = 0;
     std::vector<std::unique_ptr<PortalEmail>> emails;
     std::vector<std::unique_ptr<PrintJob>> print_jobs;
+    ScreenshotStore screenshots;
     struct PrintToken {
         std::uint32_t id;
         std::string app;
@@ -216,7 +218,7 @@ struct Portal {
     pw_context* context = nullptr;
     pw_core* core = nullptr;
     spa_hook core_listener{};
-    explicit Portal(Gui& gui, int fps);
+    Portal(Gui& gui, int fps, std::string screenshot_directory);
     ~Portal();
     void connect_pipewire();
     void close_session(std::size_t index, std::uint32_t response = 2, std::string_view error = {});

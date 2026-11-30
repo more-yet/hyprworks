@@ -511,7 +511,20 @@ int open_portal(lua_State* lua) {
     }
     auto& gui = gui_state(lua);
     if (gui.portal) throw std::runtime_error("portal is already running");
-    gui.portal = std::make_unique<Portal>(gui, fps);
+    std::string directory;
+    if (!lua_isnoneornil(lua, 1)) {
+        lua_pushvalue(lua, 1);
+        if (protected_call(lua, [&](lua_State* lua) {
+            text_field(lua, 2, "screenshot_directory", directory, 4000);
+            return 0;
+        }, 0, 0, 1) < 0) return -1;
+    }
+    if (directory.empty()) {
+        const auto* runtime = std::getenv("XDG_RUNTIME_DIR");
+        if (!runtime) throw std::runtime_error("portal requires XDG_RUNTIME_DIR");
+        directory = std::string(runtime) + "/hyprworks-screenshots";
+    }
+    gui.portal = std::make_unique<Portal>(gui, fps, std::move(directory));
     lua_pushboolean(lua, true); return 1;
 }
 
@@ -814,12 +827,6 @@ Value PortalDialog::snapshot() const {
 }
 
 Value PortalDialog::results(const Value& input) const {
-    if (kind == Kind::screenshot) {
-        const auto* uri = option(input, "uri", "s");
-        if (!uri) throw std::runtime_error("screenshot result requires a file URI");
-        std::size_t bytes = 0;
-        return dictionary({{"uri", text(file_uri(*uri, bytes))}});
-    }
     if (kind == Kind::color) {
         const auto* color = option(input, "color", "(ddd)");
         if (!color || !std::ranges::all_of(items(*color), [](const auto& channel) {
@@ -938,7 +945,7 @@ PortalStream::~PortalStream() {
     owner.stream_bytes -= reserved;
 }
 
-Portal::Portal(Gui& gui, int fps) : gui(gui), fps(fps) {
+Portal::Portal(Gui& gui, int fps, std::string directory) : gui(gui), fps(fps), screenshots(std::move(directory)) {
     sessions.reserve(8);
     dialogs.reserve(16);
     inhibitors.reserve(16);
@@ -1073,6 +1080,7 @@ void Portal::close_session(std::size_t index, std::uint32_t code, std::string_vi
 
 std::expected<void, std::string> Portal::close_dialog(std::size_t index, std::uint32_t code, Value results) {
     const auto& dialog = dialogs[index];
+    if (code) screenshots.cancel(dialog.token);
     for (auto& job : print_jobs) if (job->token == dialog.token) { job->cancelled = true; job->token = 0; }
     const auto replied = bus.reply(dialog.request, {number(code), std::move(results)});
     (void)bus.unexport(dialog.path, request_interface);
@@ -1334,6 +1342,16 @@ void Portal::respond(const dbus::Event& event) {
     if (code > 2) throw std::runtime_error("invalid portal response code");
     if (code == 0 && found->print) {
         print_decision(*found, args[3]); require(bus.reply(event.id, {})); return;
+    }
+    if (code == 0 && found->kind == PortalDialog::Kind::screenshot) {
+        const auto* image = option(args[3], "image", "h");
+        if (!image) throw std::runtime_error("screenshot decision requires an image descriptor");
+        screenshots.admit(found->token, std::get<dbus::FileDescriptor>(image->data), gui.owner.wake_fd);
+        ++found->revision;
+        add_field(std::get<Body>(found->details.data), "saving", {"b", true});
+        changed = true;
+        require(bus.reply(event.id, {}));
+        return;
     }
     auto results = code == 0 ? found->results(args[3]) : dictionary({});
     require(close_dialog(static_cast<std::size_t>(found - dialogs.begin()), static_cast<std::uint32_t>(code), std::move(results)));
@@ -1746,6 +1764,7 @@ void Portal::screencast_method(const dbus::Event& event) {
 }
 
 void prepare_portal(Portal& portal, WaitSet& wait) {
+    wait.due(portal.screenshots.deadline());
     g_main_context_prepare(portal.launch_context, &portal.context_priority);
     int timeout = -1;
     portal.context_count = g_main_context_query(portal.launch_context, portal.context_priority, &timeout,
@@ -1933,6 +1952,23 @@ void read_portal(Portal& portal, const WaitSet& wait) {
 
 void dispatch_portal(Portal& portal) {
     if (portal.pipewire_failed) throw std::runtime_error("PipeWire connection failed");
+    {
+        auto& store = portal.screenshots;
+        store.expire();
+        for (std::size_t i = store.jobs.size(); i-- > 0;) {
+            if (!store.complete(i)) continue;
+            const auto& job = *store.jobs[i];
+            const auto found = std::ranges::find(portal.dialogs, job.token, &PortalDialog::token);
+            bool published = false;
+            if (found != portal.dialogs.end()) {
+                if (job.error.empty()) {
+                    published = portal.close_dialog(static_cast<std::size_t>(found - portal.dialogs.begin()), 0,
+                        dictionary({{"uri", text(job.uri)}})).has_value();
+                } else (void)portal.close_dialog(static_cast<std::size_t>(found - portal.dialogs.begin()), 2);
+            }
+            store.finish(i, published);
+        }
+    }
     for (std::size_t i = portal.print_jobs.size(); i-- > 0;) {
         if (!portal.print_jobs[i]->done.load(std::memory_order_acquire)) continue;
         auto completed = std::move(portal.print_jobs[i]);

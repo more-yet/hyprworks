@@ -1,5 +1,6 @@
 #include "../runtime/invocation.hpp"
 #include "gui.hpp"
+#include "media.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -821,8 +822,8 @@ static int read_clipboard_formats(lua_State* lua, std::vector<ClipboardFormat>& 
             } else {
                 field(lua, -2, "image");
                 if (!lua_isnil(lua, -1)) {
-                    const auto& image = *static_cast<std::shared_ptr<Image>*>(luaL_checkudata(lua, -1, captured_image_type));
-                    if (format.mime != "image/png") return luaL_error(lua, "captured images provide image/png");
+                    const auto& image = *static_cast<std::shared_ptr<Image>*>(luaL_checkudata(lua, -1, image_type));
+                    if (format.mime != "image/png") return luaL_error(lua, "image sources provide image/png");
                     struct Sink { std::string& data; std::size_t limit; } sink{payload.data, 16 * 1024 * 1024 - memory};
                     const auto status = cairo_surface_write_to_png_stream(image->surface,
                         [](void* closure, const unsigned char* bytes, unsigned int n) noexcept {

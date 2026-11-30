@@ -339,6 +339,7 @@ struct Gui {
     std::array<Capture*, 8> captures{};
     std::array<std::shared_ptr<CaptureBinding>, 8> capture_bindings;
     std::array<std::shared_ptr<struct MediaFileBinding>, 4> media;
+    std::vector<std::shared_ptr<struct ImageLoadBinding>> image_loads;
     std::size_t capture_bytes = 0;
     bool capture_workspaces_ready = false;
     std::vector<std::unique_ptr<Buffer>> buffers;

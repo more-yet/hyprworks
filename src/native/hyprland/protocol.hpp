@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <string_view>
 
+struct json_object;
+
 namespace hyprworks::hyprland::protocol {
 
 inline constexpr std::string_view snapshot_request = "[[BATCH]]j/workspaces;j/monitors all";
@@ -21,6 +23,7 @@ std::expected<SocketPhase, Error> advance_request(int fd, short events, SocketPh
     std::string& reply, std::size_t limit, bool* may_have_executed = nullptr);
 
 std::expected<Snapshot, Error> parse_snapshot(std::string_view reply);
+std::expected<Workspace, Error> parse_workspace_identity(json_object* object);
 std::expected<std::string, Error> encode_switch(const Workspace& workspace);
 bool invalidates_workspaces(std::string_view line);
 

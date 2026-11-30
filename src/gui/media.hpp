@@ -7,11 +7,26 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#ifdef HYPRWORKS_HAS_DBUS
+#include <hyprworks/dbus.hpp>
+#endif
 
 namespace hyprworks::lua {
 
+inline constexpr char image_type[] = "hyprworks.image";
+struct ImageLoadBinding {
+    static constexpr std::size_t limit = 16;
+    Gui& gui;
+    std::shared_ptr<Image> image;
+    int handle = LUA_NOREF, callback = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false;
+    ImageLoadBinding(Gui& gui, std::shared_ptr<Image> image) : gui(gui), image(std::move(image)) {}
+    void close();
+};
+
 struct MediaJob {
-    enum class Kind { png, video };
+    enum class Kind { png, encoded_png, video };
     struct Frame {
         std::shared_ptr<Image> image;
         std::int64_t timestamp = 0;
@@ -20,6 +35,9 @@ struct MediaJob {
     };
     Kind kind;
     std::string path, error;
+#ifdef HYPRWORKS_HAS_DBUS
+    dbus::FileDescriptor encoded;
+#endif
     std::atomic<bool> cancelled{false}, done{false};
     std::atomic<std::uint64_t> bytes{0}, frames{0};
     std::mutex mutex;
@@ -53,7 +71,7 @@ struct MediaFileBinding {
 std::shared_ptr<Image> crop_image(const std::shared_ptr<Image>& source,
     std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height);
 void register_media(lua_State* lua);
-void register_image_methods(lua_State* lua);
+int push_image(lua_State* lua, const std::shared_ptr<Image>& image);
 void prepare_media(Gui& gui, WaitSet& wait);
 int dispatch_media(Gui& gui);
 void close_media(Gui& gui);

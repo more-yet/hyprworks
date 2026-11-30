@@ -10,6 +10,7 @@
 #include <cmath>
 #include <json-c/json.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace hyprworks::lua {
@@ -25,6 +26,43 @@ using Clock = std::chrono::steady_clock;
 void invalidate(WindowCatalog& catalog) {
     ++catalog.invalidation;
     if (!catalog.refresh_at) catalog.refresh_at = Clock::now() + std::chrono::milliseconds(16);
+}
+
+bool read_events(WindowCatalog& catalog, short events) {
+    if (catalog.event_connecting) {
+        if (!events) return false;
+        const auto result = native::protocol::finish_connect(catalog.events);
+        if (!result) throw std::runtime_error(result.error().message);
+        catalog.event_connecting = false;
+    }
+    std::array<char, 4096> buffer;
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        const auto count = recv(catalog.events, buffer.data(), buffer.size(), 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0 && errno == EAGAIN && !(events & (POLLHUP | POLLERR | POLLNVAL)))
+            return catalog.event_line.empty();
+        if (count <= 0) throw std::runtime_error("window event stream disconnected");
+        std::string_view remaining(buffer.data(), static_cast<std::size_t>(count));
+        while (!remaining.empty()) {
+            const auto newline = remaining.find('\n');
+            const auto part = remaining.substr(0, newline);
+            if (part.size() > 4096 - catalog.event_line.size()) throw std::runtime_error("window event exceeds 4096 bytes");
+            catalog.event_line.append(part);
+            if (newline == remaining.npos) break;
+            const std::string_view line = catalog.event_line;
+            const auto name = line.substr(0, line.find(">>"));
+            constexpr std::array names{"movewindowv2", "openwindow", "closewindow", "activewindowv2",
+                "windowtitlev2", "changefloatingmode", "pin", "fullscreen"};
+            if (native::protocol::invalidates_workspaces(line) || std::ranges::find(names, name) != names.end())
+                invalidate(catalog);
+            if (line.starts_with("custom>>") && line.substr(8) == catalog.marker) {
+                catalog.subscribed = true; catalog.subscription_deadline.reset();
+            }
+            catalog.event_line.clear();
+            remaining.remove_prefix(newline + 1);
+        }
+    }
+    return false;
 }
 
 void close_query(WindowCatalog& catalog) {
@@ -270,39 +308,8 @@ const ext_workspace_manager_v1_listener workspace_manager_listener{
     },
 };
 
-const zwlr_foreign_toplevel_handle_v1_listener window_listener{
-    .title = [](void*, auto*, const char*) {},
-    .app_id = [](void*, auto*, const char*) {},
-    .output_enter = [](void*, auto*, wl_output*) {},
-    .output_leave = [](void*, auto*, wl_output*) {},
-    .state = [](void*, auto*, wl_array*) {},
-    .done = [](void* data, auto*) { invalidate(*static_cast<WindowCatalog*>(data)); },
-    .closed = [](void* data, auto* native) {
-        auto& catalog = *static_cast<WindowCatalog*>(data);
-        zwlr_foreign_toplevel_handle_v1_destroy(native);
-        std::erase(catalog.signals, native);
-        invalidate(catalog);
-    },
-    .parent = [](void*, auto*, auto*) {},
-};
-
-const zwlr_foreign_toplevel_manager_v1_listener manager_listener{
-    .toplevel = [](void* data, auto*, auto* native) {
-        auto& catalog = *static_cast<WindowCatalog*>(data);
-        try {
-            if (catalog.signals.size() == max_windows) throw std::runtime_error("window limit exceeded");
-            catalog.signals.push_back(native);
-            zwlr_foreign_toplevel_handle_v1_add_listener(native, &window_listener, &catalog);
-        } catch (...) {
-            zwlr_foreign_toplevel_handle_v1_destroy(native);
-            catalog.protocol_error = "cannot retain window notification";
-        }
-    },
-    .finished = [](void* data, auto*) { static_cast<WindowCatalog*>(data)->protocol_error = "window subscription ended"; },
-};
-
 const wl_registry_listener registry_listener{
-    .global = [](void* data, wl_registry* registry, std::uint32_t name, const char* interface, std::uint32_t version) {
+    .global = [](void* data, wl_registry* registry, std::uint32_t name, const char* interface, std::uint32_t) {
         auto& catalog = *static_cast<WindowCatalog*>(data);
         if (!std::strcmp(interface, ext_foreign_toplevel_list_v1_interface.name) && !catalog.capture_list) {
             catalog.capture_list_name = name;
@@ -316,17 +323,10 @@ const wl_registry_listener registry_listener{
                 wl_registry_bind(registry, name, &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1));
             return;
         }
-        if (std::strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) || catalog.manager) return;
-        catalog.manager_name = name;
-        catalog.manager = static_cast<zwlr_foreign_toplevel_manager_v1*>(
-            wl_registry_bind(registry, name, &zwlr_foreign_toplevel_manager_v1_interface, std::min(version, 3u)));
-        if (!catalog.manager) catalog.protocol_error = "cannot bind window notifications";
-        else zwlr_foreign_toplevel_manager_v1_add_listener(catalog.manager, &manager_listener, &catalog);
     },
     .global_remove = [](void* data, wl_registry*, std::uint32_t name) {
         auto& catalog = *static_cast<WindowCatalog*>(data);
-        if (name == catalog.manager_name || name == catalog.capture_list_name ||
-            name == catalog.capture_sources_name)
+        if (name == catalog.capture_list_name || name == catalog.capture_sources_name)
             catalog.protocol_error = "window protocol removed";
     },
 };
@@ -337,7 +337,7 @@ const wl_callback_listener sync_listener{
         auto& catalog = *static_cast<WindowCatalog*>(data);
         wl_callback_destroy(callback); catalog.sync = nullptr;
         if (catalog.phase != WindowCatalog::Phase::connecting) return;
-        if (!catalog.manager || !catalog.capture_list) { catalog.protocol_error = "compositor lacks foreign-toplevel notifications"; return; }
+        if (!catalog.capture_list) { catalog.protocol_error = "compositor lacks the foreign-toplevel list"; return; }
         if (!catalog.registered) {
             catalog.registered = true;
             synchronize(catalog);
@@ -365,6 +365,12 @@ void start(WindowCatalog& catalog) {
     catalog.phase = WindowCatalog::Phase::connecting;
     catalog.status_pending = true;
     catalog.deadline = Clock::now() + std::chrono::seconds(2);
+    catalog.subscription_deadline = catalog.deadline;
+    static std::atomic<std::uint64_t> subscription_id{0};
+    catalog.marker = "hyprworks-windows:" + std::to_string(getpid()) + ":" + std::to_string(++subscription_id);
+    const auto connected = native::protocol::connect_socket(catalog.events, target->directory + "/.socket2.sock");
+    if (!connected) { fail(catalog, connected.error().message); return; }
+    catalog.event_connecting = !*connected;
     catalog.registry = wl_display_get_registry(catalog.gui->display);
     if (!catalog.registry) { fail(catalog, "cannot create window registry"); return; }
     wl_registry_add_listener(catalog.registry, &registry_listener, &catalog);
@@ -423,6 +429,14 @@ std::vector<WindowRecord> snapshot(WindowCatalog& catalog) {
         record.app_class = text(object, "class"); record.title = text(object, "title");
         record.mapped = json_object_get_boolean(member(object, "mapped", json_type_boolean));
         record.focused = record.mapped && record.address == address;
+        auto* workspace = member(object, "workspace", json_type_object);
+        if (!text(workspace, "address").empty()) {
+            auto value = native::protocol::parse_workspace_identity(workspace);
+            if (!value) throw std::runtime_error(value.error().message);
+            record.workspace = std::move(*value);
+        }
+        record.output = json_object_get_int64(member(object, "monitor", json_type_int));
+        if (record.output < -1 || record.output > INT32_MAX) throw std::runtime_error("invalid window output identity");
         auto* size = member(object, "size", json_type_array);
         if (json_object_array_length(size) != 2) throw std::runtime_error("invalid window dimensions");
         int* dimensions[] = {&record.width, &record.height};
@@ -467,7 +481,7 @@ int get_snapshot(lua_State* lua) {
         lua_createtable(lua, static_cast<int>(records->size()), 0);
         lua_Integer index = 1;
         for (const auto& record : *records) {
-            lua_createtable(lua, 0, 9);
+            lua_createtable(lua, 0, 11);
             string_field(lua, "id", record.id); string_field(lua, "address", record.address);
             string_field(lua, "capture_id", record.capture_id);
             string_field(lua, "class", record.app_class); string_field(lua, "title", record.title);
@@ -475,6 +489,17 @@ int get_snapshot(lua_State* lua) {
             lua_pushinteger(lua, record.height); lua_setfield(lua, -2, "height");
             lua_pushboolean(lua, record.mapped); lua_setfield(lua, -2, "mapped");
             lua_pushboolean(lua, record.focused); lua_setfield(lua, -2, "focused");
+            if (record.workspace) {
+                lua_createtable(lua, 0, 4);
+                string_field(lua, "address", record.workspace->key.address);
+                string_field(lua, "name", record.workspace->name);
+                string_field(lua, "type", record.workspace->key.type == native::WorkspaceType::normal ? "normal" : "special");
+                if (record.workspace->number) {
+                    lua_pushinteger(lua, *record.workspace->number); lua_setfield(lua, -2, "number");
+                }
+                lua_setfield(lua, -2, "workspace");
+            }
+            if (record.output >= 0) { lua_pushinteger(lua, record.output); lua_setfield(lua, -2, "output"); }
             lua_rawseti(lua, -2, index++);
         }
         lua_setfield(lua, -2, "windows"); return 1;
@@ -532,13 +557,6 @@ int capture_gc(lua_State* lua) {
     if (*binding) close_capture_binding(**binding);
     lua_pushnil(lua); lua_setmetatable(lua, 1);
     std::destroy_at(binding);
-    return 0;
-}
-
-int image_gc(lua_State* lua) {
-    auto* source = static_cast<std::shared_ptr<Image>*>(luaL_checkudata(lua, 1, captured_image_type));
-    lua_pushnil(lua); lua_setmetatable(lua, 1);
-    std::destroy_at(source);
     return 0;
 }
 
@@ -735,7 +753,7 @@ std::shared_ptr<Image> advance_capture(Capture& capture) {
             cairo_set_operator(paint.get(), CAIRO_OPERATOR_SOURCE);
             cairo_paint(paint.get());
             if (cairo_status(paint.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error("cannot scale captured frame");
-            image->submitted = true; image->ready.store(true, std::memory_order_release);
+            image->publish();
             capture.deadline.reset();
             capture.next_frame = now + capture.interval;
             return image;
@@ -849,12 +867,13 @@ void close_windows(WindowCatalog& catalog) noexcept {
     if (catalog.capture_list) ext_foreign_toplevel_list_v1_destroy(std::exchange(catalog.capture_list, nullptr));
     if (catalog.capture_sources) ext_foreign_toplevel_image_capture_source_manager_v1_destroy(std::exchange(catalog.capture_sources, nullptr));
     close_query(catalog);
+    if (catalog.events >= 0) close(std::exchange(catalog.events, -1));
+    catalog.event_line.clear(); catalog.marker.clear();
+    catalog.event_connecting = catalog.events_drained = catalog.subscribed = catalog.marking = false;
+    catalog.subscription_deadline.reset();
     if (catalog.sync) wl_callback_destroy(std::exchange(catalog.sync, nullptr));
-    for (auto* signal : catalog.signals) zwlr_foreign_toplevel_handle_v1_destroy(signal);
-    catalog.signals.clear();
-    if (catalog.manager) zwlr_foreign_toplevel_manager_v1_destroy(std::exchange(catalog.manager, nullptr));
     if (catalog.registry) wl_registry_destroy(std::exchange(catalog.registry, nullptr));
-    catalog.manager_name = catalog.capture_list_name = catalog.capture_sources_name = 0;
+    catalog.capture_list_name = catalog.capture_sources_name = 0;
     catalog.protocol_error = nullptr; catalog.error.clear();
     catalog.registered = false;
     catalog.change_pending = catalog.status_pending = false;
@@ -864,8 +883,11 @@ void close_windows(WindowCatalog& catalog) noexcept {
 
 void prepare_windows(WindowCatalog& catalog, WaitSet& wait) {
     catalog.wait_offset = wait.append({catalog.fd, static_cast<short>(catalog.query == WindowCatalog::Query::reading ? POLLIN : POLLOUT), 0});
+    catalog.event_offset = wait.append({catalog.events, static_cast<short>(catalog.event_connecting ? POLLOUT : POLLIN), 0});
+    wait.due(catalog.subscription_deadline);
     if (catalog.protocol_error || catalog.change_pending || catalog.status_pending ||
-        (catalog.query == WindowCatalog::Query::complete && !catalog.sync)) wait.due(Clock::time_point::min());
+        (catalog.query == WindowCatalog::Query::complete && !catalog.sync && catalog.events_drained))
+        wait.due(Clock::time_point::min());
     wait.due(catalog.deadline);
     if (catalog.query == WindowCatalog::Query::idle) wait.due(catalog.refresh_at);
 }
@@ -882,11 +904,20 @@ void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
     if (catalog.protocol_error) { fail(catalog, catalog.protocol_error); return; }
     const auto now = Clock::now();
     if (catalog.deadline && now >= *catalog.deadline) { fail(catalog, "window subscription timed out"); return; }
+    if (catalog.subscription_deadline && now >= *catalog.subscription_deadline) { fail(catalog, "window event subscription timed out"); return; }
+    if (catalog.events >= 0) {
+        assert(catalog.event_offset < wait.fds.size() && wait.fds[catalog.event_offset].fd == catalog.events);
+        try { catalog.events_drained = read_events(catalog, wait.fds[catalog.event_offset].revents); }
+        catch (const std::exception& error) { fail(catalog, error.what()); return; }
+    }
     if (catalog.phase != WindowCatalog::Phase::synchronizing && catalog.phase != WindowCatalog::Phase::ready) return;
-    if (catalog.sync) return;
+    if (catalog.sync || !catalog.events_drained) return;
     if (catalog.query == WindowCatalog::Query::complete) {
         try {
-            if (catalog.queried_invalidation == catalog.invalidation) {
+            if (catalog.marking) {
+                if (catalog.reply != "ok") throw std::runtime_error("window event subscription marker failed");
+                catalog.refresh_at = now + std::chrono::milliseconds(catalog.subscribed ? 0 : 20);
+            } else if (catalog.queried_invalidation == catalog.invalidation) {
                 auto records = snapshot(catalog);
                 if (!catalog.records || records != *catalog.records) {
                     catalog.records = std::make_shared<const std::vector<WindowRecord>>(std::move(records));
@@ -902,6 +933,7 @@ void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
     if (catalog.fd < 0) {
         if (!catalog.refresh_at || now < *catalog.refresh_at) return;
         catalog.refresh_at.reset();
+        catalog.marking = !catalog.subscribed;
         catalog.queried_invalidation = catalog.invalidation;
         const auto connected = native::protocol::connect_socket(catalog.fd, catalog.socket_path);
         if (!connected) { fail(catalog, connected.error().message); return; }
@@ -912,7 +944,8 @@ void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
     assert(catalog.wait_offset < wait.fds.size() && wait.fds[catalog.wait_offset].fd == catalog.fd);
     const auto events = wait.fds[catalog.wait_offset].revents;
     if (!events) return;
-    const auto next = native::protocol::advance_request(catalog.fd, events, catalog.query, request, catalog.reply, max_reply);
+    const auto command = catalog.marking ? "/dispatch hl.dsp.event(\"" + catalog.marker + "\")" : std::string(request);
+    const auto next = native::protocol::advance_request(catalog.fd, events, catalog.query, command, catalog.reply, max_reply);
     if (!next) { fail(catalog, next.error().message); return; }
     catalog.query = *next;
     if (catalog.query == WindowCatalog::Query::complete) {
@@ -939,9 +972,7 @@ int dispatch_captures(Gui& gui) {
             string_field(lua, "kind", error ? (capture.unavailable ? "unavailable" : "error") : "frame");
             if (error) string_field(lua, "error", error);
             else {
-                auto* source = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<Image>), 0)) std::shared_ptr<Image>();
-                luaL_setmetatable(lua, captured_image_type); *source = image;
-                lua_setfield(lua, -2, "source");
+                push_image(lua, image); lua_setfield(lua, -2, "source");
                 lua_pushinteger(lua, image->width); lua_setfield(lua, -2, "width");
                 lua_pushinteger(lua, image->height); lua_setfield(lua, -2, "height");
                 lua_pushinteger(lua, capture.buffer_width); lua_setfield(lua, -2, "source_width");
@@ -973,10 +1004,6 @@ void register_windows(lua_State* lua) {
     lua_pushcfunction(lua, guarded<capture_close>); lua_setfield(lua, -2, "__close");
     lua_pushcfunction(lua, guarded<capture_gc>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks capture"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
-    luaL_newmetatable(lua, captured_image_type);
-    register_image_methods(lua);
-    lua_pushcfunction(lua, guarded<image_gc>); lua_setfield(lua, -2, "__gc");
-    lua_pushliteral(lua, "hyprworks captured image"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
 }
 
 }

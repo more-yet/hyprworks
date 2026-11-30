@@ -1,5 +1,6 @@
 #include "../src/runtime/invocation.hpp"
 #include "../src/gui/gui.hpp"
+#include "../src/gui/media.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -8,6 +9,8 @@
 #include <iostream>
 #include <linux/input-event-codes.h>
 #include <png.h>
+#include <turbojpeg.h>
+#include <webp/encode.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -34,8 +37,8 @@ static void image_worker() {
     assert(images.submit(image));
     assert(images.bytes.load() == 4);
     images.start(wake);
-    const auto deadline = Clock::now() + std::chrono::seconds(3);
-    while (!image->ready.load(std::memory_order_acquire)) {
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    while (!image->ready()) {
         assert(Clock::now() < deadline);
         pollfd fd{wake, POLLIN, 0};
         assert(poll(&fd, 1, 100) >= 0);
@@ -46,44 +49,63 @@ static void image_worker() {
     cairo_surface_flush(image->surface);
     assert(*reinterpret_cast<std::uint32_t*>(cairo_image_surface_get_data(image->surface)) == 0x80800000);
     image.reset();
-    for (const int channels : {3, 4, 0}) {
-        const int stride = channels == 3 ? 3 : 4;
-        const std::string source(5 * static_cast<std::size_t>(stride), '\xff');
+    for (const int format : {-1, 0, 1, 2}) {
+        const std::string source(9 * 7 * 4, '\xff');
         auto decoded = std::make_shared<Image>(images);
-        decoded->width = 5; decoded->height = 1; decoded->channels = channels;
-        if (channels) decoded->set_data(source);
-        else {
+        decoded->max_width = 3; decoded->max_height = 3;
+        if (format == -1) {
+            decoded->width = 9; decoded->height = 7; decoded->channels = 3;
+            decoded->set_data(std::string_view(source).substr(0, 9 * 7 * 3));
+        } else if (format == 0) {
             png_image png{};
-            png.version = PNG_IMAGE_VERSION; png.width = 5; png.height = 1; png.format = PNG_FORMAT_RGBA;
+            png.version = PNG_IMAGE_VERSION; png.width = 9; png.height = 7; png.format = PNG_FORMAT_RGBA;
             png_alloc_size_t size = 0;
             assert(png_image_write_to_memory(&png, nullptr, &size, 0, source.data(), 0, nullptr));
             std::string encoded(size, '\0');
             assert(png_image_write_to_memory(&png, encoded.data(), &size, 0, source.data(), 0, nullptr));
             decoded->set_data(std::string_view(encoded).substr(0, size));
             png_image_free(&png);
+        } else if (format == 1) {
+            const auto jpeg = tj3Init(TJINIT_COMPRESS);
+            assert(jpeg);
+            assert(tj3Set(jpeg, TJPARAM_QUALITY, 90) == 0);
+            assert(tj3Set(jpeg, TJPARAM_SUBSAMP, TJSAMP_420) == 0);
+            unsigned char* data = nullptr;
+            std::size_t size = 0;
+            assert(tj3Compress8(jpeg, reinterpret_cast<const unsigned char*>(source.data()), 9, 0, 7, TJPF_RGBA, &data, &size) == 0);
+            decoded->set_data({reinterpret_cast<const char*>(data), size});
+            tj3Free(data); tj3Destroy(jpeg);
+        } else {
+            std::uint8_t* data = nullptr;
+            const auto size = WebPEncodeLosslessRGBA(reinterpret_cast<const std::uint8_t*>(source.data()), 9, 7, 9 * 4, &data);
+            assert(size);
+            decoded->set_data({reinterpret_cast<const char*>(data), size});
+            WebPFree(data);
         }
+        const auto input = decoded->encoded;
         assert(images.submit(decoded));
-        while (!decoded->ready.load(std::memory_order_acquire)) {
+        while (!decoded->ready()) {
             pollfd fd{wake, POLLIN, 0};
             assert(poll(&fd, 1, 3000) > 0);
             std::uint64_t value;
             assert(read(wake, &value, sizeof(value)) == sizeof(value));
         }
         assert(decoded->error.empty() && decoded->encoded.empty());
-        const auto* pixels = reinterpret_cast<const std::uint32_t*>(cairo_image_surface_get_data(decoded->surface));
-        assert(decoded->width == 5 && pixels[4] == 0xffffffff);
-    }
-    {
-        auto invalid = std::make_shared<Image>(images);
-        invalid->set_data("invalid image");
-        assert(images.submit(invalid));
-        while (!invalid->ready.load(std::memory_order_acquire)) {
+        assert(decoded->width <= 3 && decoded->height <= 3);
+        assert(decoded->bytes == static_cast<std::size_t>(decoded->width * decoded->height * 4));
+        const auto retained = decoded->bytes;
+        auto truncated = std::make_shared<Image>(images);
+        truncated->set_data(std::string_view(input).substr(0, 20));
+        assert(images.submit(truncated));
+        while (!truncated->ready()) {
+            assert(Clock::now() < deadline);
             pollfd fd{wake, POLLIN, 0};
-            assert(poll(&fd, 1, 3000) > 0);
+            assert(poll(&fd, 1, 100) >= 0);
             std::uint64_t value;
-            assert(read(wake, &value, sizeof(value)) == sizeof(value));
+            if (read(wake, &value, sizeof(value)) < 0) assert(errno == EAGAIN || errno == EINTR);
         }
-        assert(!invalid->error.empty() && invalid->encoded.empty() && !invalid->surface && invalid->bytes == 0);
+        assert(!truncated->error.empty() && !truncated->surface && truncated->bytes == 0);
+        assert(images.bytes == retained);
     }
     for (int i = 0; i < 200; ++i) {
         auto job = std::make_shared<Image>(images);
@@ -115,6 +137,49 @@ static void run_script(lua_State* lua, const char* source) {
     }
 }
 
+static void image_load_lifetimes() {
+    InvocationState state;
+    state.lua = luaL_newstate();
+    assert(state.lua);
+    *static_cast<InvocationState**>(lua_getextraspace(state.lua)) = &state;
+    luaL_openlibs(state.lua);
+    state.wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    assert(state.wake_fd >= 0);
+    state.gui = std::make_unique<Gui>(state);
+    auto& gui = *state.gui;
+    lua_newtable(state.lua); register_media(state.lua); lua_setglobal(state.lua, "hw");
+    run_script(state.lua, R"(
+        local options = {data = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"/>', max_width = 8, max_height = 8}
+        local cancelled = assert(hw.load_image(options, function() error("cancelled image delivered") end))
+        cancelled:close()
+        delivered = 0
+        local function loaded(handle, result)
+            handle:close()
+            assert(result.success, result.error)
+            retained = result.source
+            delivered = delivered + 1
+            if delivered == 1 then assert(hw.load_image(options, loaded)) end
+        end
+        assert(hw.load_image(options, loaded))
+    )");
+    gui.images.start(state.wake_fd);
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (std::ranges::any_of(gui.image_loads, [](const auto& slot) { return bool(slot); })) {
+        assert(Clock::now() < deadline);
+        pollfd event{state.wake_fd, POLLIN, 0};
+        assert(poll(&event, 1, 100) >= 0);
+        std::uint64_t value;
+        if (read(state.wake_fd, &value, sizeof(value)) < 0) assert(errno == EAGAIN || errno == EINTR);
+        assert(dispatch_media(gui) == 0);
+    }
+    run_script(state.lua, "assert(delivered == 2); assert(retained:crop(0, 0, 1, 1)); retained = nil; collectgarbage('collect')");
+    close_gui(gui);
+    lua_close(state.lua); state.lua = nullptr;
+    assert(gui.images.bytes == 0);
+    state.gui.reset();
+    close(state.wake_fd);
+}
+
 static void capture_lifetimes() {
     InvocationState state;
     state.lua = luaL_newstate();
@@ -123,7 +188,7 @@ static void capture_lifetimes() {
     luaL_openlibs(state.lua);
     state.gui = std::make_unique<Gui>(state);
     auto& gui = *state.gui;
-    lua_newtable(state.lua); register_windows(state.lua); lua_setglobal(state.lua, "hw");
+    lua_newtable(state.lua); register_windows(state.lua); register_media(state.lua); lua_setglobal(state.lua, "hw");
     const auto script = [&](const char* source) { run_script(state.lua, source); };
     WindowCatalog catalog;
     int wayland[2];
@@ -133,14 +198,18 @@ static void capture_lifetimes() {
     catalog.gui = &gui; catalog.phase = WindowCatalog::Phase::synchronizing;
     catalog.identity_prefix = "session:1:";
     catalog.invalidation = 1;
-    const std::string reply = R"([{"address":"0x123","stableId":"abc","class":"app","title":"title","mapped":true,"size":[640,480]}])"
+    catalog.subscribed = true;
+    int notifications[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, notifications) == 0);
+    catalog.events = notifications[0]; catalog.event_offset = 1;
+    const std::string reply = R"([{"address":"0x123","stableId":"abc","class":"app","title":"title","mapped":true,"size":[640,480],"workspace":{"address":"2","id":2,"type":"normal","name":"two"},"monitor":0}])"
         "\n\n\n" R"({"address":"0x123"})";
     int sockets[2];
     const auto begin_query = [&] {
         assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets) == 0);
         catalog.fd = sockets[0]; catalog.query = WindowCatalog::Query::reading;
         catalog.queried_invalidation = catalog.invalidation;
-        return WaitSet{{{sockets[0], POLLIN, POLLIN}}, {}};
+        return WaitSet{{{sockets[0], POLLIN, POLLIN}, {notifications[0], POLLIN, POLLIN}}, {}};
     };
     auto wait = begin_query();
     const auto finish_query = [&] {
@@ -153,7 +222,8 @@ static void capture_lifetimes() {
     assert(write(sockets[1], reply.data(), split) == static_cast<ssize_t>(split));
     read_windows(catalog, wait);
     assert(!catalog.records);
-    ++catalog.invalidation;
+    const std::string moved = "movewindowv2>>0x123,2,two\n";
+    assert(write(notifications[1], moved.data(), moved.size()) == static_cast<ssize_t>(moved.size()));
     assert(write(sockets[1], reply.data() + split, reply.size() - split) == static_cast<ssize_t>(reply.size() - split));
     close(sockets[1]);
     finish_query();
@@ -161,10 +231,31 @@ static void capture_lifetimes() {
     wait = begin_query();
     assert(write(sockets[1], reply.data(), reply.size()) == static_cast<ssize_t>(reply.size()));
     close(sockets[1]);
+    read_windows(catalog, wait);
+    assert(catalog.query == WindowCatalog::Query::complete && catalog.sync);
+    wl_callback_destroy(std::exchange(catalog.sync, nullptr));
+    assert(write(notifications[1], moved.data(), moved.size() - 1) == static_cast<ssize_t>(moved.size() - 1));
+    read_windows(catalog, wait);
+    assert(!catalog.records && catalog.query == WindowCatalog::Query::complete && !catalog.events_drained);
+    assert(write(notifications[1], "\n", 1) == 1);
+    read_windows(catalog, wait);
+    assert(!catalog.records && catalog.query == WindowCatalog::Query::idle);
+    wait = begin_query();
+    assert(write(sockets[1], reply.data(), reply.size()) == static_cast<ssize_t>(reply.size()));
+    close(sockets[1]);
     finish_query();
     assert(catalog.records && catalog.revision == 1 && catalog.records->size() == 1);
     const auto published = catalog.records;
-    assert(published->front().id == "session:1:abc" && published->front().focused && published->front().width == 640);
+    assert(published->front().id == "session:1:abc" && published->front().workspace->key.address == "2");
+    const auto renamed = [&] {
+        auto next = reply;
+        next.replace(next.find("\"two\""), 5, "\"renamed\"");
+        return next;
+    }();
+    wait = begin_query();
+    assert(write(sockets[1], renamed.data(), renamed.size()) == static_cast<ssize_t>(renamed.size()));
+    close(sockets[1]); finish_query();
+    assert(catalog.records->front().workspace->name == "renamed" && published->front().workspace->name == "two");
     auto* registry = wl_display_get_registry(gui.display);
     bind_captures(gui, registry, 91, "ext_image_copy_capture_manager_v1");
     bind_captures(gui, registry, 92, "hyprland_workspace_image_capture_source_manager_v1");
@@ -219,6 +310,7 @@ static void capture_lifetimes() {
     assert(catalog.phase == WindowCatalog::Phase::failed && !catalog.records);
     assert(published->front().id == "session:1:abc" && published->front().width == 640);
     close_windows(catalog);
+    close(notifications[1]);
     assert(capture->session && !capture->closed);
     const auto& session_events = *reinterpret_cast<const ext_image_copy_capture_session_v1_listener*>(
         wl_proxy_get_listener(reinterpret_cast<wl_proxy*>(capture->session)));
@@ -235,7 +327,7 @@ static void capture_lifetimes() {
     assert(dispatch_captures(gui) == 0 && !capture->deadline);
     const auto latest = [&] {
         lua_getglobal(state.lua, "latest_source");
-        auto image = *static_cast<std::shared_ptr<Image>*>(luaL_checkudata(state.lua, -1, captured_image_type));
+        auto image = *static_cast<std::shared_ptr<Image>*>(luaL_checkudata(state.lua, -1, image_type));
         lua_pop(state.lua, 1);
         return image;
     };
@@ -397,7 +489,7 @@ static void clipboard_transport() {
     luaL_openlibs(state.lua);
     state.gui = std::make_unique<Gui>(state);
     auto& gui = *state.gui;
-    lua_newtable(state.lua); register_input(state.lua); register_windows(state.lua); register_host(state.lua);
+    lua_newtable(state.lua); register_input(state.lua); register_media(state.lua); register_host(state.lua);
     register_surfaces(state.lua); lua_setglobal(state.lua, "hw");
     const auto script = [&](const char* text) { run_script(state.lua, text); };
     int descriptors[2];
@@ -456,10 +548,11 @@ static void clipboard_transport() {
     gui.data = static_cast<wl_data_device_manager*>(wl_registry_bind(registry, 11, &wl_data_device_manager_interface, 3));
     seat.native = static_cast<wl_seat*>(wl_registry_bind(registry, 12, &wl_seat_interface, 7));
     seat.serial = 73; attach_seat_services(seat);
-    auto* frame = new (lua_newuserdatauv(state.lua, sizeof(std::shared_ptr<Image>), 0))
-        std::shared_ptr<Image>(std::make_shared<Image>(gui.images));
-    (*frame)->surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 4);
-    luaL_setmetatable(state.lua, captured_image_type); lua_setglobal(state.lua, "frame");
+    {
+        auto frame = std::make_shared<Image>(gui.images);
+        frame->width = frame->height = 4; frame->allocate(); frame->publish();
+        push_image(state.lua, frame); lua_setglobal(state.lua, "frame");
+    }
     script(R"(
         assert(hw.clipboard_write(7, {{mime = "image/png", image = frame}}))
         frame = nil; collectgarbage("collect")
@@ -1048,5 +1141,5 @@ static void surface_safety() {
 
 int main(int argc, char**) {
     if (argc > 1) image_worker();
-    else { surface_safety(); capture_lifetimes(); dialog_lifetimes(); clipboard_transport(); }
+    else { surface_safety(); capture_lifetimes(); image_load_lifetimes(); dialog_lifetimes(); clipboard_transport(); }
 }

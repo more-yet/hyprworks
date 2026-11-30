@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.4.6 LANGUAGES CXX)
+project(hyprworks VERSION 0.4.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
@@ -82,11 +82,14 @@ endif()
 if(HYPRWORKS_BUILD_TRAY)
     target_sources(hyprworks PRIVATE src/native/dbusmenu.cpp)
 endif()
+if(HYPRWORKS_BUILD_DESKTOP)
+    target_sources(hyprworks PRIVATE src/native/mime.cpp)
+endif()
 
 if(HYPRWORKS_BUILD_LUA)
     set(HYPRWORKS_LUA_DEPS lua>=5.5.1)
     if(HYPRWORKS_BUILD_GUI)
-        list(APPEND HYPRWORKS_LUA_DEPS wayland-client>=1.26.0 xkbcommon>=1.13.2 cairo pangocairo libpng librsvg-2.0)
+        list(APPEND HYPRWORKS_LUA_DEPS wayland-client>=1.26.0 xkbcommon>=1.13.2 cairo pangocairo libpng librsvg-2.0 libturbojpeg>=3.0 libwebp)
     endif()
     if(HYPRWORKS_BUILD_PORTAL)
         list(APPEND HYPRWORKS_LUA_DEPS libpipewire-0.3>=1.4 gio-unix-2.0>=2.90.1)
@@ -113,7 +116,7 @@ if(HYPRWORKS_BUILD_LUA)
     if(HYPRWORKS_BUILD_PORTAL)
         find_package(Cups 2.4 REQUIRED)
         target_link_libraries(hyprworks-lua PRIVATE Cups::Cups)
-        target_sources(hyprworks-lua PRIVATE src/gui/portal.cpp src/gui/printing.cpp)
+        target_sources(hyprworks-lua PRIVATE src/gui/portal.cpp src/gui/printing.cpp src/gui/screenshots.cpp)
         target_compile_definitions(hyprworks-lua PUBLIC HYPRWORKS_HAS_PORTAL)
         if(HYPRWORKS_BUILD_TESTS)
             add_executable(hyprworks-printing-core tests/printing_core.cpp src/gui/printing.cpp)
@@ -205,7 +208,6 @@ if(HYPRWORKS_BUILD_LUA)
             "${WAYLAND_PROTOCOLS_DIR}/staging/ext-workspace/ext-workspace-v1.xml"
             "${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-workspace-image-capture-source-v1.xml"
             "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml"
-            "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-foreign-toplevel-management-unstable-v1.xml"
             "${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-focus-grab-v1.xml")
         if(HYPRWORKS_BUILD_PORTAL)
             list(APPEND GUI_PROTOCOLS "${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-input-capture-v1.xml")
