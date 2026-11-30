@@ -55,6 +55,7 @@ struct Capture {
 struct CaptureBinding {
     Capture capture;
     int callback = LUA_NOREF, handle = LUA_NOREF;
+    bool once = false;
     explicit CaptureBinding(Gui& gui) : capture(gui) {}
 };
 struct WorkspaceCaptureTarget {

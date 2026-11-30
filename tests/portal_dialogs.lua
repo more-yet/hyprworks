@@ -115,9 +115,134 @@ task = coroutine.create(function()
     barrier(frontend)
     assert(#dialogs(ui) == 0 and respond(ui, abandoned, {}, 1).error)
 
+    local notifications = "org.freedesktop.impl.portal.Notification"
+    local function notify(title)
+        success(call(frontend, notifications, "AddNotification", "ssa{sv}", {"org.hyprworks.Test", "lifetime",
+            {title = variant("s", title), ["default-action"] = variant("s", "inspect")}}))
+        return assert(dialogs(ui)[1])
+    end
+    local previous = notify("Before")
+    local replacement = notify("After")
+    assert(previous.id.value ~= replacement.id.value)
+    assert(call(ui, control, "NotificationAction", "tus", {previous.id.value, 0, ""}).error)
+    success(call(ui, control, "Close", "t", {replacement.id.value}))
+    assert(call(ui, control, "NotificationAction", "tus", {replacement.id.value, 0, ""}).error)
+    assert(#dialogs(ui) == 0)
+
+    -- Invalid file decisions preserve the pending transaction; cancellation retires it.
+    local files = "org.freedesktop.impl.portal.FileChooser"
+    local function open_files(member, options)
+        result = nil
+        send(frontend, files, member, "osssa{sv}", {request, "org.hyprworks.Test", "", "Files", options},
+            function(event) result = success(event) end)
+        barrier(frontend)
+        return assert(dialogs(ui)[1])
+    end
+    local selection = open_files("OpenFile", {multiple = variant("b", true),
+        current_folder = variant("ay", "/tmp/opencode\0"), ignored = variant("u", 7)})
+    assert(respond(ui, selection, {uris = variant("as", {"file:///tmp/a", "file://localhost/tmp/a"})}).error)
+    assert(not result and #dialogs(ui) == 1)
+    success(respond(ui, selection, {uris = variant("as", {"file://localhost/tmp/a%20b"})}))
+    barrier(frontend)
+    assert(result[1] == 0)
+    local saving = open_files("SaveFiles", {files = variant("aay", {"one\0", "two\0"})})
+    assert(respond(ui, saving, {uris = variant("as", {"file:///tmp/one"})}).error)
+    success(call(frontend, "org.freedesktop.impl.portal.Request", "Close", "", {}, request))
+    barrier(frontend)
+    assert(result[1] == 1 and respond(ui, saving, {}, 1).error)
+
+    local printing = "org.freedesktop.impl.portal.Print"
+    local directory = assert(hw.temp_dir(os.getenv("TMPDIR") or "/tmp"))
+    local printed = directory .. "/printed.pdf"
+    result = nil
+    send(frontend, printing, "PreparePrint", "osssa{sv}a{sv}a{sv}",
+        {request, "org.hyprworks.Test", "", "Descriptor lifetime", {}, {}, {}},
+        function(event) result = success(event) end)
+    local preparation
+    repeat
+        hw.timer(20, function() resume() end); coroutine.yield()
+        preparation = dialogs(ui)[1]
+    until preparation and preparation.options.value.phase.value == "choosing"
+    local print_settings = {["output-uri"] = variant("s", "file://" .. printed)}
+    success(respond(ui, preparation, {settings = variant("a{sv}", print_settings), ["page-setup"] = variant("a{sv}", {})}))
+    barrier(frontend)
+    local token = assert(result[2].token)
+    local document = assert(hw.dbus_fd(0))
+    result = nil
+    send(frontend, printing, "Print", "osssha{sv}",
+        {request, "org.hyprworks.Test", "", "Descriptor lifetime", document, {token = token}},
+        function(event) result = success(event) end)
+    document:close()
+    repeat hw.timer(20, function() resume() end); coroutine.yield() until result
+    assert(result[1] == 0 and assert(hw.read_file(printed, 1024)):find("portal descriptor fixture", 1, true))
+    -- The prepared authorization is consumed, even when a caller repeats its token.
+    document = assert(hw.dbus_fd(0))
+    result = nil
+    send(frontend, printing, "Print", "osssha{sv}",
+        {request, "org.hyprworks.Test", "", "Consumed token", document, {token = token}},
+        function(event) result = success(event) end)
+    document:close()
+    barrier(frontend)
+    local repeated = assert(dialogs(ui)[1])
+    success(call(frontend, "org.freedesktop.impl.portal.Request", "Close", "", {}, request))
+    barrier(frontend)
+    assert(result[1] == 1 and respond(ui, repeated, {}, 1).error)
+    assert(os.remove(printed)); assert(os.remove(directory))
+
+    local email = "org.freedesktop.impl.portal.Email"
+    for attempt = 1, 2 do
+        result = nil
+        send(frontend, email, "ComposeEmail", "ossa{sv}", {request, "org.hyprworks.Test", "",
+            {addresses = variant("as", {"fixture@example.invalid"}), subject = variant("s", "Lifetime & cancellation")}},
+            function(event) result = success(event) end)
+        if attempt ~= 1 then call(frontend, "org.freedesktop.impl.portal.Request", "Close", "", {}, request) end
+        while not result do hw.timer(10, function() resume() end); coroutine.yield() end
+        assert(result[1] == 0 or (attempt ~= 1 and result[1] == 1))
+    end
+
+    -- Session and request closure release shortcut proxies and consent state.
+    local shortcuts = "org.freedesktop.impl.portal.GlobalShortcuts"
+    local session_path = path .. "/session/dialogs/test"
+    success(call(frontend, shortcuts, "CreateSession", "oosa{sv}", {request, session_path, "org.hyprworks.Test", {}}))
+    local bound = success(call(frontend, shortcuts, "BindShortcuts", "ooa(sa{sv})sa{sv}",
+        {request, session_path, {{"lifetime", {description = variant("s", "Lifetime fixture")}}}, "", {}}))
+    assert(bound[1] == 0)
+    success(call(frontend, "org.freedesktop.impl.portal.Session", "Close", "", {}, session_path))
+    assert(call(frontend, shortcuts, "ListShortcuts", "oo", {request, session_path}).error)
+
+    local capture = "org.freedesktop.impl.portal.InputCapture"
+    local capabilities = success(call(frontend, "org.freedesktop.DBus.Properties", "Get", "ss",
+        {capture, "SupportedCapabilities"}))[1].value
+    if capabilities > 0 then
+        success(call(frontend, capture, "CreateSession2", "osa{sv}", {session_path, "org.hyprworks.Test", {}}))
+        result = nil
+        send(frontend, capture, "Start", "oossa{sv}", {request, session_path, "org.hyprworks.Test", "",
+            {capabilities = variant("u", 3)}}, function(event) result = success(event) end)
+        barrier(frontend)
+        local session = success(call(ui, control, "Snapshot", "", {}))[2][1]
+        assert(session.kind.value == "input")
+        success(respond(ui, session, {}))
+        barrier(frontend)
+        assert(result[1] == 0)
+        local fd = success(call(frontend, capture, "ConnectToEIS", "osa{sv}", {session_path, "org.hyprworks.Test", {}}))[1]
+        assert(fd:fileno() >= 0)
+        assert(call(frontend, capture, "ConnectToEIS", "osa{sv}", {session_path, "org.hyprworks.Test", {}}).error)
+        local zones = success(call(frontend, capture, "GetZones", "oosa{sv}", {request, session_path, "org.hyprworks.Test", {}}))
+        local barriers = success(call(frontend, capture, "SetPointerBarriers", "oosa{sv}aa{sv}u",
+            {request, session_path, "org.hyprworks.Test", {},
+                {{barrier_id = variant("u", 1), position = variant("(iiii)", {0, 0, 20, 20})}}, zones[2].zone_set.value}))
+        assert(#barriers[2].failed_barriers.value == 1)
+        success(call(frontend, "org.freedesktop.impl.portal.Session", "Close", "", {}, session_path))
+        fd:close()
+        assert(respond(ui, session, {}).error)
+        print("Input capture: native session destruction, single-use EIS handoff, invalid barrier rejection passed")
+    else
+        print("Input capture: compositor protocol v2 unavailable; live EIS check skipped")
+    end
+
     local options, choices = {}, {}
     for i = 1, 32 do options[i] = {tostring(i), "Option"} end
-    for i = 1, 32 do choices[i] = {tostring(i), "Choice", options, "1"} end
+    for i = 1, 16 do choices[i] = {tostring(i), "Choice", options, "1"} end
     local cancelled = 0
     for i = 1, 16 do
         send(frontend, access, "AccessDialog", "osssssa{sv}",
@@ -135,7 +260,7 @@ task = coroutine.create(function()
     for _, dialog in ipairs(full) do success(call(ui, control, "Close", "t", {dialog.id.value})) end
     barrier(frontend)
     assert(cancelled == 16 and #dialogs(ui) == 0)
-    print("Portal dialogs: UI ownership/reconnect, stale revisions, atomic decisions, cancellation, caller departure and capacity recovery passed")
+    print("Portal dialogs: owner generations, atomic decisions, cancellation, shortcut lifetime and bounded capacity passed")
     hw.quit(0)
 end)
 hw.timer(20000, function() error("portal dialog lifetime check timed out") end)

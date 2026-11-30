@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.4.5 LANGUAGES CXX)
+project(hyprworks VERSION 0.4.6 LANGUAGES CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
@@ -15,14 +15,18 @@ option(HYPRWORKS_BUILD_UPOWER "Enable native UPower observation through sd-bus" 
 option(HYPRWORKS_BUILD_DBUS "Enable native D-Bus calls and services through sd-bus" ${PROJECT_IS_TOP_LEVEL})
 cmake_dependent_option(HYPRWORKS_BUILD_CONNECTIVITY "Enable NetworkManager and BlueZ contracts"
     ${PROJECT_IS_TOP_LEVEL} "HYPRWORKS_BUILD_DBUS" OFF)
+cmake_dependent_option(HYPRWORKS_BUILD_SESSION "Enable session, power and brightness contracts"
+    ${PROJECT_IS_TOP_LEVEL} "HYPRWORKS_BUILD_DBUS" OFF)
 option(HYPRWORKS_BUILD_MPRIS "Enable native MPRIS media control through sd-bus" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_NOTIFICATIONS "Enable native desktop notification serving through sd-bus" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_TRAY "Enable native StatusNotifier and D-Bus menus through sd-bus" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_DESKTOP "Enable XDG desktop entries through GIO" ${PROJECT_IS_TOP_LEVEL})
 option(HYPRWORKS_BUILD_AUDIO "Enable native audio through libpulse" ${PROJECT_IS_TOP_LEVEL})
+cmake_dependent_option(HYPRWORKS_BUILD_RECORDING "Enable native FFmpeg recording"
+    ${PROJECT_IS_TOP_LEVEL} "HYPRWORKS_BUILD_GUI;HYPRWORKS_BUILD_LUA" OFF)
 option(HYPRWORKS_BUILD_POLKIT "Enable native Polkit authentication through libpolkit-agent" ${PROJECT_IS_TOP_LEVEL})
 cmake_dependent_option(HYPRWORKS_BUILD_PORTAL "Enable desktop portal backends with PipeWire streaming"
-    ${PROJECT_IS_TOP_LEVEL} "HYPRWORKS_BUILD_GUI;HYPRWORKS_BUILD_LUA;HYPRWORKS_BUILD_DBUS" OFF)
+    ${PROJECT_IS_TOP_LEVEL} "HYPRWORKS_BUILD_GUI;HYPRWORKS_BUILD_LUA;HYPRWORKS_BUILD_DBUS;HYPRWORKS_BUILD_SESSION;HYPRWORKS_BUILD_SHORTCUTS" OFF)
 option(HYPRWORKS_BUILD_TESTS "Build core lifecycle and concurrency checks" OFF)
 
 find_package(PkgConfig REQUIRED)
@@ -85,7 +89,10 @@ if(HYPRWORKS_BUILD_LUA)
         list(APPEND HYPRWORKS_LUA_DEPS wayland-client>=1.26.0 xkbcommon>=1.13.2 cairo pangocairo libpng librsvg-2.0)
     endif()
     if(HYPRWORKS_BUILD_PORTAL)
-        list(APPEND HYPRWORKS_LUA_DEPS libpipewire-0.3>=1.4)
+        list(APPEND HYPRWORKS_LUA_DEPS libpipewire-0.3>=1.4 gio-unix-2.0>=2.90.1)
+    endif()
+    if(HYPRWORKS_BUILD_RECORDING)
+        list(APPEND HYPRWORKS_LUA_DEPS libavcodec libavformat libavutil libswscale)
     endif()
     add_library(hyprworks-lua
         src/runtime/invocation.cpp src/lua/host.cpp src/lua/hyprland/workspaces.cpp)
@@ -97,13 +104,21 @@ if(HYPRWORKS_BUILD_LUA)
         list(APPEND HYPRWORKS_LUA_LIBRARIES PkgConfig::HYPRWORKS_${module})
     endforeach()
     target_link_libraries(hyprworks-lua PRIVATE ${HYPRWORKS_LUA_LIBRARIES})
+    if(HYPRWORKS_BUILD_RECORDING)
+        target_compile_definitions(hyprworks-lua PRIVATE HYPRWORKS_HAS_RECORDING)
+    endif()
     set_target_properties(hyprworks-lua PROPERTIES
         CXX_EXTENSIONS OFF EXPORT_NAME lua VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
     target_compile_options(hyprworks-lua PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
     if(HYPRWORKS_BUILD_PORTAL)
-        target_sources(hyprworks-lua PRIVATE src/gui/portal.cpp)
+        find_package(Cups 2.4 REQUIRED)
+        target_link_libraries(hyprworks-lua PRIVATE Cups::Cups)
+        target_sources(hyprworks-lua PRIVATE src/gui/portal.cpp src/gui/printing.cpp)
         target_compile_definitions(hyprworks-lua PUBLIC HYPRWORKS_HAS_PORTAL)
         if(HYPRWORKS_BUILD_TESTS)
+            add_executable(hyprworks-printing-core tests/printing_core.cpp src/gui/printing.cpp)
+            target_link_libraries(hyprworks-printing-core PRIVATE hyprworks Cups::Cups Threads::Threads)
+            target_compile_options(hyprworks-printing-core PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
             add_executable(hyprworks-pipewire-capture tests/pipewire_capture.cpp)
             target_link_libraries(hyprworks-pipewire-capture PRIVATE hyprworks PkgConfig::HYPRWORKS_libpipewire-0.3)
             target_compile_options(hyprworks-pipewire-capture PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
@@ -111,6 +126,10 @@ if(HYPRWORKS_BUILD_LUA)
     endif()
     if(HYPRWORKS_BUILD_TESTS)
         enable_testing()
+        if(HYPRWORKS_BUILD_PORTAL)
+            add_test(NAME printing-core COMMAND hyprworks-printing-core)
+            set_tests_properties(printing-core PROPERTIES TIMEOUT 15)
+        endif()
         add_executable(hyprworks-invocation-core tests/invocation_core.cpp)
         target_link_libraries(hyprworks-invocation-core PRIVATE hyprworks-lua PkgConfig::HYPRWORKS_lua Threads::Threads)
         target_compile_definitions(hyprworks-invocation-core PRIVATE $<$<BOOL:${HYPRWORKS_BUILD_GUI}>:HYPRWORKS_HAS_GUI>)
@@ -139,6 +158,13 @@ if(HYPRWORKS_BUILD_LUA)
                 target_compile_options(hyprworks-connectivity-core PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
                 add_test(NAME connectivity-core COMMAND "${DBUS_RUN_SESSION_EXECUTABLE}" -- $<TARGET_FILE:hyprworks-connectivity-core>)
                 set_tests_properties(connectivity-core PROPERTIES TIMEOUT 20)
+            endif()
+            if(HYPRWORKS_BUILD_SESSION)
+                add_executable(hyprworks-session-core tests/session_core.cpp)
+                target_link_libraries(hyprworks-session-core PRIVATE hyprworks PkgConfig::HYPRWORKS_libsystemd)
+                target_compile_options(hyprworks-session-core PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+                add_test(NAME session-core COMMAND "${DBUS_RUN_SESSION_EXECUTABLE}" -- $<TARGET_FILE:hyprworks-session-core>)
+                set_tests_properties(session-core PROPERTIES TIMEOUT 15)
             endif()
         endif()
         if(HYPRWORKS_BUILD_POLKIT)
@@ -172,6 +198,7 @@ if(HYPRWORKS_BUILD_LUA)
             "${WAYLAND_PROTOCOLS_DIR}/staging/cursor-shape/cursor-shape-v1.xml"
             "${WAYLAND_PROTOCOLS_DIR}/unstable/tablet/tablet-unstable-v2.xml"
             "${WAYLAND_PROTOCOLS_DIR}/unstable/text-input/text-input-unstable-v3.xml"
+            "${WAYLAND_PROTOCOLS_DIR}/staging/ext-data-control/ext-data-control-v1.xml"
             "${WAYLAND_PROTOCOLS_DIR}/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml"
             "${WAYLAND_PROTOCOLS_DIR}/staging/ext-image-capture-source/ext-image-capture-source-v1.xml"
             "${WAYLAND_PROTOCOLS_DIR}/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml"
@@ -180,6 +207,9 @@ if(HYPRWORKS_BUILD_LUA)
             "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml"
             "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-foreign-toplevel-management-unstable-v1.xml"
             "${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-focus-grab-v1.xml")
+        if(HYPRWORKS_BUILD_PORTAL)
+            list(APPEND GUI_PROTOCOLS "${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-input-capture-v1.xml")
+        endif()
         foreach(protocol IN LISTS GUI_PROTOCOLS)
             get_filename_component(name "${protocol}" NAME_WE)
             add_custom_command(OUTPUT "${name}-client.h" "${name}-protocol.c"
@@ -192,13 +222,21 @@ if(HYPRWORKS_BUILD_LUA)
         target_include_directories(hyprworks-lua PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_sources(hyprworks-lua PRIVATE ${GUI_PROTOCOL_SOURCES}
             src/gui/gui.cpp src/gui/surface.cpp src/gui/input.cpp src/gui/render.cpp
-            src/gui/images.cpp src/gui/icons.cpp src/gui/windows.cpp)
+            src/gui/images.cpp src/gui/icons.cpp src/gui/windows.cpp src/gui/media.cpp)
         target_compile_definitions(hyprworks-lua PRIVATE HYPRWORKS_HAS_GUI)
         if(HYPRWORKS_BUILD_TESTS)
+            add_executable(hyprworks-media-core tests/media_core.cpp)
+            target_link_libraries(hyprworks-media-core PRIVATE hyprworks-lua ${HYPRWORKS_LUA_LIBRARIES})
+            target_include_directories(hyprworks-media-core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+            target_compile_definitions(hyprworks-media-core PRIVATE $<$<BOOL:${HYPRWORKS_BUILD_RECORDING}>:HYPRWORKS_HAS_RECORDING>)
+            target_compile_options(hyprworks-media-core PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+            add_test(NAME media-core COMMAND hyprworks-media-core)
+            set_tests_properties(media-core PROPERTIES TIMEOUT 15)
             add_executable(hyprworks-gui-core tests/gui_core.cpp
                 "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-protocol.c"
                 "${CMAKE_CURRENT_BINARY_DIR}/xdg-foreign-unstable-v2-protocol.c"
                 "${CMAKE_CURRENT_BINARY_DIR}/xdg-activation-v1-protocol.c"
+                "${CMAKE_CURRENT_BINARY_DIR}/ext-data-control-v1-protocol.c"
                 "${CMAKE_CURRENT_BINARY_DIR}/xdg-dialog-v1-protocol.c")
             target_link_libraries(hyprworks-gui-core PRIVATE hyprworks-lua ${HYPRWORKS_LUA_LIBRARIES})
             target_include_directories(hyprworks-gui-core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -249,7 +287,7 @@ if(HYPRWORKS_BUILD_LUA)
     endif()
 endif()
 
-foreach(feature IN ITEMS AUDIO CONNECTIVITY DBUS DESKTOP MPRIS NOTIFICATIONS POLKIT TRAY UPOWER)
+foreach(feature IN ITEMS AUDIO CONNECTIVITY DBUS DESKTOP MPRIS NOTIFICATIONS POLKIT SESSION TRAY UPOWER)
     if(HYPRWORKS_BUILD_${feature})
         string(TOLOWER "${feature}" source)
         target_sources(hyprworks PRIVATE "src/native/${source}.cpp")

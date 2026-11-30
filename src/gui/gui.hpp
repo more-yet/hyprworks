@@ -1,4 +1,5 @@
 #pragma once
+#include "ext-data-control-v1-client.h"
 
 #include "images.hpp"
 #include <hyprworks/host.hpp>
@@ -27,6 +28,9 @@
 #include "cursor-shape-v1-client.h"
 #include "text-input-unstable-v3-client.h"
 #include "hyprland-focus-grab-v1-client.h"
+#ifdef HYPRWORKS_HAS_PORTAL
+#include "hyprland-input-capture-v1-client.h"
+#endif
 
 namespace hyprworks::lua {
 
@@ -180,8 +184,11 @@ struct Output {
 
 struct Offer {
     wl_data_offer* native = nullptr;
+    ext_data_control_offer_v1* control = nullptr;
     std::vector<std::string> types;
     Gui* gui = nullptr;
+    std::uint32_t actions = 0, action = 0;
+    ~Offer();
 };
 
 struct ClipboardPayload {
@@ -193,6 +200,25 @@ struct ClipboardPayload {
 struct ClipboardFormat {
     std::string mime;
     std::shared_ptr<ClipboardPayload> payload;
+};
+
+struct ControlledSelection {
+    struct Collection {
+        std::vector<ClipboardFormat> formats;
+        std::size_t bytes = 0;
+    };
+    ext_data_control_source_v1* source = nullptr;
+    Offer* offer = nullptr;
+    std::vector<ClipboardFormat> formats;
+    std::optional<Collection> collection;
+    std::uint64_t revision = 0;
+};
+struct ClipboardEntry {
+    std::uint64_t id;
+    std::uint32_t seat;
+    bool primary;
+    std::vector<ClipboardFormat> formats;
+    std::size_t bytes;
 };
 
 struct Seat {
@@ -209,6 +235,16 @@ struct Seat {
     std::vector<ClipboardFormat> clipboard;
     std::vector<std::unique_ptr<Offer>> offers;
     Offer* selection = nullptr;
+    ext_data_control_device_v1* control = nullptr;
+    std::vector<std::unique_ptr<Offer>> control_offers;
+    std::array<ControlledSelection, 2> selections;
+    bool primary_available = false;
+    wl_data_source* drag_source = nullptr;
+    std::vector<ClipboardFormat> drag_formats;
+    Offer* drag_offer = nullptr;
+    std::uint64_t drag_surface = 0, drag_revision = 0;
+    std::uint32_t drag_serial = 0;
+    bool drag_dropped = false, drag_accepted = false;
     xkb_keymap* keymap = nullptr;
     xkb_state* keys = nullptr;
     xkb_compose_state* compose = nullptr;
@@ -230,7 +266,8 @@ struct Seat {
 };
 
 struct Input {
-    enum class Type { motion, leave, button, axis, key, focus, blur, ime, ime_leave } type = Type::motion;
+    enum class Type { motion, leave, button, axis, key, focus, blur, ime, ime_leave,
+        drag_enter, drag_motion, drag_leave, drop } type = Type::motion;
     std::uint64_t surface = 0, revision = 0, generation = 0, keyboard_generation = 0;
     std::uint32_t seat = 0, serial = 0, key = 0, code = 0;
     double x = 0, y = 0, delta = 0;
@@ -239,6 +276,7 @@ struct Input {
     int element = -1, preedit_cursor = 0, preedit_end = 0;
     bool commit_set = false, preedit_set = false;
     std::uint32_t before = 0, after = 0;
+    std::uint64_t offer = 0;
 };
 
 struct Transfer {
@@ -250,6 +288,10 @@ struct Transfer {
     std::uint64_t surface = 0, revision = 0, edit_revision = 0;
     int element = -1;
     std::chrono::steady_clock::time_point deadline;
+    std::uint32_t history_seat = 0;
+    std::uint64_t history_revision = 0;
+    bool primary = false;
+    std::unique_ptr<Offer> drop;
 };
 
 struct Gui {
@@ -269,6 +311,12 @@ struct Gui {
     wp_cursor_shape_manager_v1* cursors = nullptr;
     zwp_text_input_manager_v3* text_input = nullptr;
     wl_data_device_manager* data = nullptr;
+    ext_data_control_manager_v1* data_control = nullptr;
+    bool clipboard_active = false, clipboard_pending = false, clipboard_history = false, clipboard_persist = false;
+    int on_clipboard = -2;
+    std::vector<ClipboardEntry> clipboard_entries;
+    std::uint64_t next_clipboard = 0;
+    std::size_t clipboard_bytes = 0;
     hyprland_focus_grab_manager_v1* focus_grabs = nullptr;
     xkb_context* xkb = nullptr;
     xkb_compose_table* compose = nullptr;
@@ -278,6 +326,8 @@ struct Gui {
     std::unique_ptr<WindowCatalog> windows;
 #ifdef HYPRWORKS_HAS_PORTAL
     std::unique_ptr<struct Portal> portal;
+    hyprland_input_capture_manager_v1* input_capture_manager = nullptr;
+    std::uint32_t input_capture_manager_name = 0;
 #endif
     ext_image_copy_capture_manager_v1* capture_manager = nullptr;
     ext_output_image_capture_source_manager_v1* output_capture_manager = nullptr;
@@ -288,6 +338,7 @@ struct Gui {
     std::vector<std::unique_ptr<WorkspaceCaptureGroup>> capture_groups;
     std::array<Capture*, 8> captures{};
     std::array<std::shared_ptr<CaptureBinding>, 8> capture_bindings;
+    std::array<std::shared_ptr<struct MediaFileBinding>, 4> media;
     std::size_t capture_bytes = 0;
     bool capture_workspaces_ready = false;
     std::vector<std::unique_ptr<Buffer>> buffers;
@@ -304,6 +355,7 @@ struct Gui {
     Seat* event_seat = nullptr;
     std::uint32_t event_serial = 0;
     std::uint64_t event_surface = 0;
+    bool event_press = false;
     Images images;
     explicit Gui(InvocationState& state);
     ~Gui();

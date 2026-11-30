@@ -1,0 +1,506 @@
+#include "../runtime/invocation.hpp"
+#include "gui.hpp"
+#include "media.hpp"
+#include <hyprworks/host.hpp>
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstring>
+#include <cerrno>
+#include <unistd.h>
+#ifdef HYPRWORKS_HAS_RECORDING
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
+}
+#endif
+
+namespace hyprworks::lua {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr char media_type[] = "hyprworks.media";
+constexpr std::uint64_t png_limit = 128 * 1024 * 1024, video_limit = UINT64_C(8) * 1024 * 1024 * 1024;
+
+struct Output {
+    MediaJob& job;
+    host::FileWriter writer;
+    explicit Output(MediaJob& job) : job(job), writer(job.path) {}
+    void write(std::string_view data) {
+        if (job.cancelled) throw std::runtime_error("media operation cancelled");
+        const auto limit = job.kind == MediaJob::Kind::png ? png_limit : video_limit;
+        if (data.size() > limit - job.bytes.load(std::memory_order_relaxed))
+            throw std::runtime_error("media file size limit reached");
+        writer.append(data); job.bytes.fetch_add(data.size(), std::memory_order_relaxed);
+    }
+};
+
+void save_png(MediaJob& job, const MediaJob::Frame& frame) {
+    Output output(job);
+    std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> image(
+        cairo_image_surface_create_for_data(frame.pixels, CAIRO_FORMAT_ARGB32, frame.image->width, frame.image->height, frame.stride),
+        cairo_surface_destroy);
+    const auto result = cairo_surface_write_to_png_stream(image.get(), [](void* data, const unsigned char* bytes, unsigned int size) {
+        auto& output = *static_cast<Output*>(data);
+        try { output.write({reinterpret_cast<const char*>(bytes), size}); return CAIRO_STATUS_SUCCESS; }
+        catch (const std::exception& error) {
+            try { output.job.error = error.what(); } catch (...) {}
+            return CAIRO_STATUS_WRITE_ERROR;
+        }
+    }, &output);
+    if (result != CAIRO_STATUS_SUCCESS) throw std::runtime_error(job.error.empty() ? cairo_status_to_string(result) : job.error);
+    if (job.cancelled) throw std::runtime_error("image save cancelled");
+    output.writer.commit(false); job.frames = 1;
+}
+
+#ifdef HYPRWORKS_HAS_RECORDING
+void video_check(int result) {
+    if (result >= 0) return;
+    std::array<char, AV_ERROR_MAX_STRING_SIZE> text{};
+    av_strerror(result, text.data(), text.size());
+    throw std::runtime_error(text.data());
+}
+
+struct Video {
+    Output output;
+    AVFormatContext* format = nullptr;
+    AVCodecContext* codec = nullptr;
+    AVIOContext* io = nullptr;
+    AVFrame* frame = nullptr;
+    AVPacket* packet = nullptr;
+    SwsContext* scaler = nullptr;
+    AVStream* stream = nullptr;
+    std::int64_t last_timestamp = -1;
+    explicit Video(MediaJob& job) : output(job) {}
+    ~Video() {
+        sws_freeContext(scaler);
+        av_packet_free(&packet); av_frame_free(&frame);
+        avcodec_free_context(&codec);
+        avformat_free_context(format);
+        if (io) { av_freep(&io->buffer); avio_context_free(&io); }
+    }
+    void open(const Image& image, int fps) {
+        video_check(avformat_alloc_output_context2(&format, nullptr, "matroska", nullptr));
+        const auto* encoder = avcodec_find_encoder_by_name("libx264");
+        if (!encoder) throw std::runtime_error("FFmpeg H.264 encoder is unavailable");
+        codec = avcodec_alloc_context3(encoder);
+        if (!codec) throw std::bad_alloc();
+        codec->log_level_offset = AV_LOG_INFO - AV_LOG_WARNING;
+        codec->width = (image.width + 1) & ~1; codec->height = (image.height + 1) & ~1;
+        codec->pix_fmt = AV_PIX_FMT_YUV420P; codec->time_base = {1, 1000000}; codec->framerate = {fps, 1};
+        codec->gop_size = fps * 2; codec->max_b_frames = 0; codec->thread_count = 2;
+        if (format->oformat->flags & AVFMT_GLOBALHEADER) codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "preset", "veryfast", 0); av_dict_set(&options, "crf", "23", 0);
+        const auto opened = avcodec_open2(codec, encoder, &options);
+        av_dict_free(&options); video_check(opened);
+        stream = avformat_new_stream(format, nullptr);
+        if (!stream) throw std::bad_alloc();
+        stream->time_base = codec->time_base;
+        video_check(avcodec_parameters_from_context(stream->codecpar, codec));
+        auto* buffer = static_cast<unsigned char*>(av_malloc(65536));
+        if (!buffer) throw std::bad_alloc();
+        io = avio_alloc_context(buffer, 65536, 1, &output, nullptr, [](void* data, const std::uint8_t* bytes, int size) -> int {
+            auto& output = *static_cast<Output*>(data);
+            try { output.write({reinterpret_cast<const char*>(bytes), static_cast<std::size_t>(size)}); return size; }
+            catch (const std::exception& error) {
+                try { output.job.error = error.what(); } catch (...) {}
+                return AVERROR(EIO);
+            }
+        }, nullptr);
+        if (!io) { av_free(buffer); throw std::bad_alloc(); }
+        format->pb = io; format->flags |= AVFMT_FLAG_CUSTOM_IO;
+        video_check(avformat_write_header(format, nullptr));
+        frame = av_frame_alloc(); packet = av_packet_alloc();
+        if (!frame || !packet) throw std::bad_alloc();
+        frame->width = codec->width; frame->height = codec->height; frame->format = codec->pix_fmt;
+        video_check(av_frame_get_buffer(frame, 32));
+    }
+    void drain() {
+        for (;;) {
+            const auto result = avcodec_receive_packet(codec, packet);
+            if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) break;
+            video_check(result);
+            av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
+            packet->stream_index = stream->index;
+            const auto written = av_interleaved_write_frame(format, packet);
+            av_packet_unref(packet); video_check(written);
+        }
+    }
+    void append(const MediaJob::Frame& input) {
+        if (output.job.cancelled) throw std::runtime_error("recording cancelled");
+        video_check(av_frame_make_writable(frame));
+        const auto& image = *input.image;
+        scaler = sws_getCachedContext(scaler, image.width, image.height, AV_PIX_FMT_BGRA,
+            codec->width, codec->height, codec->pix_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!scaler) throw std::runtime_error("cannot convert recording pixels");
+        const std::uint8_t* pixels[]{input.pixels};
+        const int stride[]{input.stride};
+        if (sws_scale(scaler, pixels, stride, 0, image.height, frame->data, frame->linesize) != codec->height)
+            throw std::runtime_error("incomplete recording frame");
+        frame->pts = std::max(last_timestamp + 1, input.timestamp); last_timestamp = frame->pts;
+        video_check(avcodec_send_frame(codec, frame)); drain();
+        output.job.frames.fetch_add(1, std::memory_order_relaxed);
+    }
+    void finish() {
+        video_check(avcodec_send_frame(codec, nullptr)); drain();
+        video_check(av_write_trailer(format)); avio_flush(io); video_check(io->error);
+        if (output.job.cancelled) throw std::runtime_error("recording cancelled");
+        output.writer.commit(false);
+    }
+};
+
+void record_video(MediaJob& job, int fps) {
+    Video video(job);
+    MediaJob::Frame latest;
+    std::int64_t finish_timestamp = 0;
+    for (;;) {
+        MediaJob::Frame frame;
+        {
+            std::unique_lock lock(job.mutex);
+            job.changed.wait(lock, [&] { return job.cancelled || job.finishing || !job.queue.empty(); });
+            if (job.cancelled) throw std::runtime_error("recording cancelled");
+            if (job.queue.empty()) { finish_timestamp = job.finish_timestamp; break; }
+            frame = std::move(job.queue.front()); job.queue.pop_front();
+        }
+        if (!video.codec) video.open(*frame.image, fps);
+        video.append(frame);
+        latest = std::move(frame);
+    }
+    if (!video.codec) throw std::runtime_error("recording ended before a frame arrived");
+    if (finish_timestamp > latest.timestamp) {
+        latest.timestamp = finish_timestamp; video.append(latest);
+    }
+    video.finish();
+}
+#endif
+
+const std::shared_ptr<Image>& checked_image(lua_State* lua, int index) {
+    return *static_cast<std::shared_ptr<Image>*>(luaL_checkudata(lua, index, captured_image_type));
+}
+
+int push_image(lua_State* lua, const std::shared_ptr<Image>& image) {
+    auto* storage = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<Image>), 0)) std::shared_ptr<Image>();
+    luaL_setmetatable(lua, captured_image_type); *storage = image;
+    return 1;
+}
+
+const std::shared_ptr<MediaFileBinding>& media_handle(lua_State* lua) {
+    return *static_cast<std::shared_ptr<MediaFileBinding>*>(luaL_checkudata(lua, 1, media_type));
+}
+
+int media_close(lua_State* lua) { media_handle(lua)->close(); return 0; }
+int media_gc(lua_State* lua) {
+    auto* handle = static_cast<std::shared_ptr<MediaFileBinding>*>(luaL_checkudata(lua, 1, media_type));
+    if (*handle) (*handle)->close();
+    std::destroy_at(handle);
+    lua_pushnil(lua); lua_setmetatable(lua, 1);
+    return 0;
+}
+int media_stop(lua_State* lua) { media_handle(lua)->stop(); return 0; }
+int media_status(lua_State* lua) {
+    const auto& binding = media_handle(lua);
+    const auto& job = binding->job;
+    const auto done = job.done.load(std::memory_order_acquire);
+    lua_createtable(lua, 0, 6);
+    string_field(lua, "phase", binding->closed ? "closed" : done ? (job.error.empty() && binding->error.empty() ? "completed" : "failed") :
+        binding->finishing ? "finishing" : "running");
+    string_field(lua, "path", job.path);
+    identifier(lua, job.bytes.load()); lua_setfield(lua, -2, "bytes");
+    identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");
+    identifier(lua, binding->dropped); lua_setfield(lua, -2, "dropped");
+    if (done) string_field(lua, "error", binding->error.empty() ? job.error : binding->error);
+    return 1;
+}
+
+std::shared_ptr<MediaFileBinding>& media_slot(Gui& gui) {
+    const auto slot = std::ranges::find(gui.media, nullptr);
+    if (slot == gui.media.end()) throw std::runtime_error("media operation limit reached (4)");
+    return *slot;
+}
+
+int retain_media(lua_State* lua, std::shared_ptr<MediaFileBinding>& slot,
+    const std::shared_ptr<MediaFileBinding>& binding, int callback) {
+    slot = binding;
+    lua_pushvalue(lua, callback);
+    const auto result = protected_call(lua, [&](lua_State* lua) {
+        auto* handle = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<MediaFileBinding>), 0)) std::shared_ptr<MediaFileBinding>();
+        luaL_setmetatable(lua, media_type); *handle = binding;
+        lua_pushvalue(lua, -1); binding->handle = luaL_ref(lua, LUA_REGISTRYINDEX);
+        lua_pushvalue(lua, 2); binding->callback = luaL_ref(lua, LUA_REGISTRYINDEX);
+        return 1;
+    }, 1, 0, 1);
+    if (result < 0) binding->close();
+    return result;
+}
+
+int image_save(lua_State* lua) {
+    const auto& source = checked_image(lua, 1);
+    std::size_t length;
+    const auto* filename = check_string(lua, 2, &length);
+    luaL_argcheck(lua, length && length <= 4096 && !std::string_view(filename, length).contains('\0'), 2, "invalid image destination");
+    luaL_checktype(lua, 3, LUA_TFUNCTION);
+    auto& gui = gui_state(lua);
+    auto& slot = media_slot(gui);
+    auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::png, std::string(filename, length), 0, source);
+    return retain_media(lua, slot, binding, 3);
+}
+
+int image_crop(lua_State* lua) {
+    const auto& source = checked_image(lua, 1);
+    const auto x = check_integer(lua, 2), y = check_integer(lua, 3);
+    const auto width = check_integer(lua, 4), height = check_integer(lua, 5);
+    auto image = crop_image(source, x, y, width, height);
+    return protected_call(lua, [&](lua_State* lua) { return push_image(lua, image); }, 1);
+}
+
+int image_pixel(lua_State* lua) {
+    const auto& source = checked_image(lua, 1);
+    const auto x = check_integer(lua, 2), y = check_integer(lua, 3);
+    luaL_argcheck(lua, x >= 0 && y >= 0 && x < source->width && y < source->height, 2, "pixel is outside the image");
+    const auto* row = cairo_image_surface_get_data(source->surface) + y * cairo_image_surface_get_stride(source->surface);
+    std::uint32_t pixel;
+    std::memcpy(&pixel, row + x * 4, sizeof(pixel));
+    for (const auto shift : {16, 8, 0}) lua_pushnumber(lua, ((pixel >> shift) & 255) / 255.0);
+    return 3;
+}
+
+int compose_images(lua_State* lua) {
+    luaL_checktype(lua, 1, LUA_TTABLE);
+    const auto width = static_cast<int>(integer_field(lua, 1, "width", std::nullopt, 1, 8192));
+    const auto height = static_cast<int>(integer_field(lua, 1, "height", std::nullopt, 1, 8192));
+    luaL_argcheck(lua, std::uint64_t(width) * std::uint64_t(height) <= 16 * 1024 * 1024, 1, "composed image exceeds 64 MiB");
+    struct Layer { std::shared_ptr<Image> image; int x, y, width, height; };
+    std::vector<Layer> layers;
+    lua_pushvalue(lua, 1);
+    if (protected_call(lua, [&](lua_State* lua) {
+        field(lua, 2, "layers"); luaL_checktype(lua, -1, LUA_TTABLE);
+        const auto count = lua_rawlen(lua, -1);
+        luaL_argcheck(lua, count > 0 && count <= 8, 1, "composition requires 1..8 layers");
+        for (std::size_t i = 0; i < count; ++i) {
+            lua_rawgeti(lua, -1, static_cast<lua_Integer>(i + 1)); luaL_checktype(lua, -1, LUA_TTABLE);
+            field(lua, -1, "source");
+            const auto& image = checked_image(lua, -1);
+            const auto x = static_cast<int>(integer_field(lua, -2, "x", 0, -8192, 8192));
+            const auto y = static_cast<int>(integer_field(lua, -2, "y", 0, -8192, 8192));
+            const auto width = static_cast<int>(integer_field(lua, -2, "width", image->width, 1, 8192));
+            const auto height = static_cast<int>(integer_field(lua, -2, "height", image->height, 1, 8192));
+            layers.push_back({image, x, y, width, height});
+            lua_pop(lua, 2);
+        }
+        return 0;
+    }, 0, 0, 1) < 0) return -1;
+    auto image = std::make_shared<Image>(gui_state(lua).images);
+    image->width = width; image->height = height; image->allocate();
+    std::unique_ptr<cairo_t, decltype(&cairo_destroy)> painter(cairo_create(image->surface), cairo_destroy);
+    cairo_set_source_rgb(painter.get(), 0, 0, 0); cairo_paint(painter.get());
+    for (const auto& layer : layers) {
+        cairo_save(painter.get());
+        cairo_rectangle(painter.get(), layer.x, layer.y, layer.width, layer.height); cairo_clip(painter.get());
+        cairo_translate(painter.get(), layer.x, layer.y);
+        cairo_scale(painter.get(), double(layer.width) / layer.image->width, double(layer.height) / layer.image->height);
+        cairo_set_source_surface(painter.get(), layer.image->surface, 0, 0); cairo_paint(painter.get());
+        cairo_restore(painter.get());
+    }
+    if (cairo_status(painter.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(painter.get())));
+    cairo_surface_flush(image->surface); image->ready.store(true, std::memory_order_release);
+    return protected_call(lua, [&](lua_State* lua) { return push_image(lua, image); }, 1);
+}
+
+#ifdef HYPRWORKS_HAS_RECORDING
+int recording_open(lua_State* lua) {
+    luaL_checktype(lua, 1, LUA_TTABLE); luaL_checktype(lua, 2, LUA_TFUNCTION);
+    auto& gui = gui_state(lua);
+    const auto fps = static_cast<int>(integer_field(lua, 1, "max_fps", 30, 1, 60));
+    std::string path, window, output;
+    std::array<int, 4> crop{};
+    lua_pushvalue(lua, 1);
+    if (protected_call(lua, [&](lua_State* lua) {
+        text_field(lua, 2, "path", path, 4096);
+        text_field(lua, 2, "window", window, 256); text_field(lua, 2, "output", output, 256);
+        field(lua, 2, "crop");
+        if (!lua_isnil(lua, -1)) {
+            luaL_checktype(lua, -1, LUA_TTABLE);
+            crop = {static_cast<int>(integer_field(lua, -1, "x", 0, 0, 8192)),
+                static_cast<int>(integer_field(lua, -1, "y", 0, 0, 8192)),
+                static_cast<int>(integer_field(lua, -1, "width", std::nullopt, 1, 8192)),
+                static_cast<int>(integer_field(lua, -1, "height", std::nullopt, 1, 8192))};
+        }
+        return 0;
+    }, 0, 0, 1) < 0) return -1;
+    if (path.empty() || (output.empty() == window.empty())) throw std::runtime_error("recording requires a path and one output or window");
+    std::uint32_t output_id = 0;
+    if (!output.empty()) {
+        const auto found = std::ranges::find_if(gui.outputs, [&](const auto& value) { return value->state.name == output; });
+        if (found == gui.outputs.end()) throw std::runtime_error("recording output is unavailable");
+        output_id = (*found)->id;
+    } else start_windows(gui);
+    auto& slot = media_slot(gui);
+    auto capture = std::make_unique<Capture>(gui);
+    start_capture(*capture, window, output_id, true, fps);
+    auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::video, std::move(path), fps);
+    binding->crop = crop;
+    binding->capture = std::move(capture);
+    return retain_media(lua, slot, binding, 2);
+}
+#endif
+
+}
+
+MediaJob::MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_ptr<Image> image)
+    : kind(kind), path(std::move(path)), started(Clock::now()) {
+    assert(kind != Kind::png || image);
+    Frame initial;
+    if (image) {
+        initial.pixels = cairo_image_surface_get_data(image->surface);
+        initial.stride = cairo_image_surface_get_stride(image->surface);
+        initial.image = std::move(image);
+    }
+    worker = std::thread([this, wake, fps, initial = std::move(initial)] {
+        try {
+            if (this->kind == Kind::png) save_png(*this, initial);
+#ifdef HYPRWORKS_HAS_RECORDING
+            else record_video(*this, fps);
+#else
+            (void)fps;
+            if (this->kind == Kind::video) throw std::runtime_error("recording support is disabled");
+#endif
+        } catch (const std::exception& failure) { if (error.empty()) error = failure.what(); }
+        {
+            std::lock_guard lock(mutex);
+            queue.clear();
+            done.store(true, std::memory_order_release);
+        }
+        const std::uint64_t one = 1;
+        ssize_t written;
+        do { written = write(wake, &one, sizeof(one)); } while (written < 0 && errno == EINTR);
+    });
+}
+MediaJob::~MediaJob() { cancel(); if (worker.joinable()) worker.join(); }
+bool MediaJob::submit(std::shared_ptr<Image> image) {
+    std::lock_guard lock(mutex);
+    if (finishing || cancelled || done || queue.size() == 2) return false;
+    const auto timestamp = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
+    auto* pixels = cairo_image_surface_get_data(image->surface);
+    const auto stride = cairo_image_surface_get_stride(image->surface);
+    queue.push_back({std::move(image), timestamp, pixels, stride}); changed.notify_one();
+    return true;
+}
+void MediaJob::finish() {
+    std::lock_guard lock(mutex);
+    if (finishing) return;
+    finish_timestamp = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
+    finishing = true; changed.notify_one();
+}
+void MediaJob::cancel() { std::lock_guard lock(mutex); cancelled = true; changed.notify_one(); }
+
+MediaFileBinding::MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image)
+    : gui(gui), job(kind, std::move(path), gui.owner.wake_fd, fps, std::move(image)) {}
+
+void MediaFileBinding::stop() {
+    if (closed || finishing) return;
+    finishing = true;
+    capture.reset();
+    job.finish();
+}
+
+void MediaFileBinding::close() {
+    if (closed) return;
+    closed = true; ++generation;
+    capture.reset();
+    job.cancel();
+    unref(gui.owner.lua, callback); unref(gui.owner.lua, handle);
+}
+
+std::shared_ptr<Image> crop_image(const std::shared_ptr<Image>& source,
+    std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height) {
+    if (x < 0 || y < 0 || width < 1 || height < 1 || x > source->width || y > source->height ||
+        width > source->width - x || height > source->height - y) throw std::runtime_error("crop is outside the captured image");
+    auto image = std::make_shared<Image>(source->images);
+    image->width = static_cast<int>(width); image->height = static_cast<int>(height); image->allocate();
+    const auto stride = cairo_image_surface_get_stride(source->surface);
+    const auto target_stride = cairo_image_surface_get_stride(image->surface);
+    const auto* data = cairo_image_surface_get_data(source->surface);
+    auto* target = cairo_image_surface_get_data(image->surface);
+    for (int row = 0; row < height; ++row)
+        std::memcpy(target + row * target_stride, data + (row + y) * stride + x * 4, static_cast<std::size_t>(width) * 4);
+    cairo_surface_mark_dirty(image->surface); image->ready.store(true, std::memory_order_release);
+    return image;
+}
+
+void prepare_media(Gui& gui, WaitSet& wait) {
+    for (const auto& binding : gui.media) if (binding) {
+        if (binding->job.done.load(std::memory_order_acquire)) wait.due(Clock::time_point::min());
+        else wait.due(binding->job.started + std::chrono::hours(4));
+    }
+}
+
+int dispatch_media(Gui& gui) {
+    for (auto& slot : gui.media) {
+        auto binding = slot;
+        if (!binding) continue;
+        auto& job = binding->job;
+        if (binding->capture) {
+            try {
+                if (auto image = advance_capture(*binding->capture)) {
+                    const auto [x, y, width, height] = binding->crop;
+                    if (width) image = crop_image(image, x, y, width, height);
+                    if (!job.submit(std::move(image))) ++binding->dropped;
+                }
+                if (binding->capture->error) throw std::runtime_error(binding->capture->error);
+                if (Clock::now() >= job.started + std::chrono::hours(4)) binding->stop();
+            } catch (const std::exception& error) {
+                binding->error = error.what(); binding->capture.reset();
+                binding->finishing = true; job.cancel();
+            }
+        }
+        if (!job.done.load(std::memory_order_acquire)) continue;
+        if (job.worker.joinable()) job.worker.join();
+        binding->capture.reset();
+        if (!binding->closed && binding->callback >= 0) {
+            const auto generation = binding->generation;
+            bool admitted = false;
+            if (dispatch_callback(gui.owner.lua, *binding, binding->callback, generation, [&](lua_State* lua) {
+                lua_createtable(lua, 0, 5);
+                string_field(lua, "path", job.path);
+                string_field(lua, "error", binding->error.empty() ? job.error : binding->error);
+                lua_pushboolean(lua, job.error.empty() && binding->error.empty()); lua_setfield(lua, -2, "success");
+                identifier(lua, job.bytes.load()); lua_setfield(lua, -2, "bytes");
+                identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");
+                return 1;
+            }, [&] { admitted = true; return true; }) < 0) return -1;
+            if (!admitted) continue;
+        }
+        unref(gui.owner.lua, binding->callback); unref(gui.owner.lua, binding->handle);
+        if (slot == binding) slot.reset();
+    }
+    return 0;
+}
+
+void close_media(Gui& gui) {
+    for (auto& binding : gui.media) if (binding) binding->close();
+    for (auto& binding : gui.media) if (binding) {
+        if (binding->job.worker.joinable()) binding->job.worker.join();
+        binding.reset();
+    }
+}
+
+void register_media(lua_State* lua) {
+    luaL_newmetatable(lua, media_type);
+    const luaL_Reg methods[] = {{"status", guarded<media_status>}, {"stop", guarded<media_stop>}, {"close", guarded<media_close>}, {nullptr, nullptr}};
+    luaL_setfuncs(lua, methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    lua_pushcfunction(lua, guarded<media_close>); lua_setfield(lua, -2, "__close");
+    lua_pushcfunction(lua, guarded<media_gc>); lua_setfield(lua, -2, "__gc");
+    lua_pushliteral(lua, "hyprworks media operation"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
+    lua_pushcfunction(lua, guarded<compose_images>); lua_setfield(lua, -2, "compose_images");
+#ifdef HYPRWORKS_HAS_RECORDING
+    lua_pushcfunction(lua, guarded<recording_open>); lua_setfield(lua, -2, "record");
+#endif
+}
+void register_image_methods(lua_State* lua) {
+    const luaL_Reg methods[] = {{"crop", guarded<image_crop>}, {"pixel", guarded<image_pixel>}, {"save", guarded<image_save>}, {nullptr, nullptr}};
+    luaL_setfuncs(lua, methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+}
+
+}

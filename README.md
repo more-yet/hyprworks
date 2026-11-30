@@ -23,6 +23,9 @@ HYPRWORKS_CONFIG_DIR=/path/to/shell build/local/hyprworks
 `HYPRWORKS_BUILD_GUI=OFF` builds a headless runtime;
 `HYPRWORKS_BUILD_LUA=OFF` builds the native library.
 Desktop integrations have individual `HYPRWORKS_BUILD_<FEATURE>` options.
+`SESSION` adds logind, brightness and power-profile integration. `PORTAL` uses
+CUPS for printing; `RECORDING` uses FFmpeg (`libavcodec`, `libavformat`,
+`libavutil`, `libswscale`) and its libx264 encoder.
 
 ## Author a shell
 
@@ -79,9 +82,11 @@ systemctl --user enable --now hyprworks.service hyprworks-polkit.service hyprwor
 
 ### Portals
 
-Hyprworks provides Settings, ScreenCast, AppChooser and Access portals. The shell
-supplies appearance, dialogs and user decisions through the backend control API.
-The persistent backend retains appearance, requests and streams across shell reloads.
+Hyprworks provides capture, file and application selection, printing, shortcuts,
+input capture and desktop-service portals. The shell supplies appearance, dialogs
+and decisions through the backend control API. The backend retains requests and
+resources across shell reloads. [hyprworks.portal](share/hyprworks.portal) lists
+the implemented interfaces.
 
 Start it from `portal-service.lua`:
 
@@ -93,10 +98,7 @@ Select it in your desktop's `xdg-desktop-portal` configuration:
 
 ```ini
 [preferred]
-org.freedesktop.impl.portal.Settings=hyprworks;
-org.freedesktop.impl.portal.ScreenCast=hyprworks;
-org.freedesktop.impl.portal.AppChooser=hyprworks;
-org.freedesktop.impl.portal.Access=hyprworks;
+default=hyprworks;
 ```
 
 Restart `xdg-desktop-portal.service` after changing routes.

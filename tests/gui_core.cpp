@@ -397,7 +397,8 @@ static void clipboard_transport() {
     luaL_openlibs(state.lua);
     state.gui = std::make_unique<Gui>(state);
     auto& gui = *state.gui;
-    lua_newtable(state.lua); register_input(state.lua); register_windows(state.lua); register_host(state.lua); lua_setglobal(state.lua, "hw");
+    lua_newtable(state.lua); register_input(state.lua); register_windows(state.lua); register_host(state.lua);
+    register_surfaces(state.lua); lua_setglobal(state.lua, "hw");
     const auto script = [&](const char* text) { run_script(state.lua, text); };
     int descriptors[2];
     assert(pipe2(descriptors, O_NONBLOCK | O_CLOEXEC) == 0);
@@ -410,7 +411,9 @@ static void clipboard_transport() {
     assert(display);
     auto* offer_proxy = wl_proxy_create(reinterpret_cast<wl_proxy*>(display), &wl_data_offer_interface);
     assert(offer_proxy);
-    Offer offer{reinterpret_cast<wl_data_offer*>(offer_proxy), {"image/png", "text/plain"}};
+    Offer offer;
+    offer.native = reinterpret_cast<wl_data_offer*>(offer_proxy);
+    offer.types = {"image/png", "text/plain"}; offer.gui = &gui;
     auto& seat = *gui.seats.emplace_back(std::make_unique<Seat>());
     seat.gui = &gui; seat.id = 7; seat.selection = &offer;
     script(R"(
@@ -485,7 +488,111 @@ static void clipboard_transport() {
     }
     recipient.join();
     assert(send.error.empty() && pasted == clipboard);
-    wl_proxy_destroy(offer_proxy); wl_registry_destroy(registry);
+    assert(dispatch_input(gui) == 0);
+    gui.data_control = static_cast<ext_data_control_manager_v1*>(
+        wl_registry_bind(registry, 13, &ext_data_control_manager_v1_interface, 1));
+    script(R"(
+        hw.on_clipboard(function(snapshot) observed = snapshot end, {history = true, persist = true})
+    )");
+    const auto& control_listener = *reinterpret_cast<const ext_data_control_device_v1_listener*>(
+        wl_proxy_get_listener(reinterpret_cast<wl_proxy*>(seat.control)));
+    const auto offer_control = [&](bool primary) {
+        auto* native = reinterpret_cast<ext_data_control_offer_v1*>(
+            wl_proxy_create(reinterpret_cast<wl_proxy*>(display), &ext_data_control_offer_v1_interface));
+        assert(native);
+        control_listener.data_offer(&seat, seat.control, native);
+        auto* retained = seat.control_offers.back().get();
+        const auto& listener = *reinterpret_cast<const ext_data_control_offer_v1_listener*>(
+            wl_proxy_get_listener(reinterpret_cast<wl_proxy*>(native)));
+        listener.offer(retained, native, "text/plain");
+        if (!primary) listener.offer(retained, native, "text/html");
+        if (primary) control_listener.primary_selection(&seat, seat.control, native);
+        else control_listener.selection(&seat, seat.control, native);
+    };
+    offer_control(false);
+    assert(gui.transfers.size() == 1);
+    const auto stale_revision = gui.transfers.front().history_revision;
+    offer_control(false);
+    assert(gui.transfers.size() == 2 && gui.transfers.front().fd == -1);
+    assert(seat.selections[0].revision != stale_revision);
+    assert(dispatch_input(gui) == 0);
+    assert(gui.clipboard_entries.empty() && gui.transfers.size() == 1);
+    const auto complete = [&](std::string data) {
+        auto& transfer = gui.transfers.back();
+        close(std::exchange(transfer.fd, -1));
+        transfer.data = std::move(data);
+        assert(dispatch_input(gui) == 0);
+    };
+    complete("retained");
+    assert(gui.clipboard_entries.empty() && !seat.selections[0].source && gui.transfers.size() == 1);
+    complete("<p>retained</p>");
+    assert(gui.clipboard_entries.size() == 1 && seat.selections[0].source);
+    offer_control(true);
+    complete("primary");
+    assert(gui.clipboard_entries.size() == 2 && seat.selections[1].source);
+    script(R"(
+        assert(#observed.history == 2 and observed.seats[1].primary_available)
+        local first = observed.history[1].id
+        assert(hw.clipboard_history_read(first, "text/plain") == "retained")
+        hw.clipboard_restore(first)
+        hw.clipboard_forget(first)
+        assert(hw.clipboard_history_read(first, "text/plain") == nil)
+    )");
+    auto* owned = seat.selections[0].source;
+    const auto& owned_listener = *reinterpret_cast<const ext_data_control_source_v1_listener*>(
+        wl_proxy_get_listener(reinterpret_cast<wl_proxy*>(owned)));
+    assert(pipe2(copy, O_CLOEXEC) == 0);
+    owned_listener.send(&seat, owned, "text/plain", copy[1]);
+    owned_listener.cancelled(&seat, owned);
+    script("hw.clipboard_forget()");
+    transfer_io(gui.transfers.back(), POLLOUT);
+    char retained[8]{};
+    assert(read(copy[0], retained, sizeof(retained)) == 8 && std::string_view(retained, 8) == "retained");
+    close(copy[0]);
+    assert(dispatch_input(gui) == 0);
+    assert(gui.clipboard_entries.empty() && gui.clipboard_bytes == 0);
+    control_listener.finished(&seat, seat.control);
+    assert(!seat.control && seat.control_offers.empty() && !seat.selections[1].source);
+    gui.surfaces[0] = std::make_unique<Surface>(gui);
+    auto& target = *gui.surfaces[0];
+    target.native = reinterpret_cast<wl_surface*>(wl_proxy_create(reinterpret_cast<wl_proxy*>(display), &wl_surface_interface));
+    wl_surface_set_user_data(target.native, &target);
+    script(R"(
+        function drop_handler(_, event)
+            if event.kind == "drag_enter" then
+                assert(event.types[1] == "text/plain")
+                hw.drag_accept(event.seat, "text/plain")
+            elseif event.kind == "drop" then
+                hw.drag_read(event.seat, "text/plain", {limit = 1024}, function(data, err)
+                    assert(data == "drop survives surface closure", err)
+                    dropped = true
+                end)
+            end
+            return true
+        end
+    )");
+    lua_getglobal(state.lua, "drop_handler"); target.on_input = luaL_ref(state.lua, LUA_REGISTRYINDEX);
+    const auto& device_listener = *reinterpret_cast<const wl_data_device_listener*>(
+        wl_proxy_get_listener(reinterpret_cast<wl_proxy*>(seat.data_device)));
+    auto* dropped_offer = reinterpret_cast<wl_data_offer*>(
+        wl_proxy_create(reinterpret_cast<wl_proxy*>(display), &wl_data_offer_interface));
+    device_listener.data_offer(&seat, seat.data_device, dropped_offer);
+    auto* retained_offer = seat.offers.back().get();
+    const auto& drop_listener = *reinterpret_cast<const wl_data_offer_listener*>(
+        wl_proxy_get_listener(reinterpret_cast<wl_proxy*>(dropped_offer)));
+    drop_listener.offer(retained_offer, dropped_offer, "text/plain");
+    drop_listener.source_actions(retained_offer, dropped_offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    device_listener.enter(&seat, seat.data_device, 74, target.native, 0, 0, dropped_offer);
+    assert(dispatch_input(gui) == 0 && seat.drag_accepted);
+    drop_listener.action(retained_offer, dropped_offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+    device_listener.drop(&seat, seat.data_device);
+    device_listener.leave(&seat, seat.data_device);
+    assert(dispatch_input(gui) == 0 && gui.transfers.size() == 1 && gui.transfers[0].drop);
+    close_surface(target);
+    complete("drop survives surface closure");
+    script("assert(dropped)");
+    assert(seat.offers.empty() && !seat.drag_offer);
+    wl_data_offer_destroy(std::exchange(offer.native, nullptr)); wl_registry_destroy(registry);
     close_gui(gui); close(descriptors[1]); lua_close(state.lua);
 
 }

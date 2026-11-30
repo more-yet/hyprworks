@@ -1,6 +1,7 @@
 #include "../runtime/invocation.hpp"
 #include "gui.hpp"
 #include "windows.hpp"
+#include "media.hpp"
 #include "../native/hyprland/protocol.hpp"
 
 #include <algorithm>
@@ -570,10 +571,13 @@ ext_image_capture_source_v1* window_source(Capture& capture, WindowCatalog& cata
 template<class ResolveSource>
 int open_capture(lua_State* lua, Gui& gui, int options, int callback, ResolveSource resolve_source) {
     luaL_checktype(lua, options, LUA_TTABLE); luaL_checktype(lua, callback, LUA_TFUNCTION);
-    const auto max_width = static_cast<int>(integer_field(lua, options, "max_width", std::nullopt, 1, 1024));
-    const auto max_height = static_cast<int>(integer_field(lua, options, "max_height", std::nullopt, 1, 1024));
-    const auto max_fps = integer_field(lua, options, "max_fps", std::nullopt, 1, 30);
+    const auto max_width = static_cast<int>(integer_field(lua, options, "max_width", 4096, 1, 8192));
+    const auto max_height = static_cast<int>(integer_field(lua, options, "max_height", 4096, 1, 8192));
+    const auto max_fps = integer_field(lua, options, "max_fps", 30, 1, 60);
+    const bool cursor = boolean_field(lua, options, "cursor", false);
+    const bool once = boolean_field(lua, options, "once", false);
     auto binding = std::make_shared<CaptureBinding>(gui);
+    binding->once = once;
     auto& capture = binding->capture;
     capture.max_width = max_width; capture.max_height = max_height;
     capture.interval = std::chrono::milliseconds((1000 + max_fps - 1) / max_fps);
@@ -588,7 +592,7 @@ int open_capture(lua_State* lua, Gui& gui, int options, int callback, ResolveSou
     }, 1, 0, 1);
     if (result < 0) { close_capture_binding(*binding); return result; }
     try {
-        admit_capture(capture, resolve_source(capture), false);
+        admit_capture(capture, resolve_source(capture), cursor);
         capture.deadline = Clock::now() + std::chrono::seconds(2);
         const auto slot = std::ranges::find(gui.capture_bindings, nullptr);
         assert(slot != gui.capture_bindings.end());
@@ -603,6 +607,25 @@ int capture_window(lua_State* lua) {
     const char* id = check_string(lua, 2, &length);
     return open_capture(lua, *value.gui, 3, 4, [&](Capture& capture) {
         return window_source(capture, value, {id, length});
+    });
+}
+
+int capture_output(lua_State* lua) {
+    luaL_checktype(lua, 1, LUA_TTABLE);
+    auto& gui = gui_state(lua);
+    field(lua, 1, "output");
+    std::size_t length;
+    const auto* name = check_string(lua, -1, &length);
+    luaL_argcheck(lua, length && length <= 256, 1, "capture requires an output name");
+    const auto found = std::ranges::find_if(gui.outputs, [&](const auto& output) {
+        return output->state.name == std::string_view(name, length);
+    });
+    if (found == gui.outputs.end()) throw std::runtime_error("capture output is unavailable");
+    const auto output = (*found)->id;
+    return open_capture(lua, gui, 1, 2, [&](Capture& capture) {
+        if (!gui.output_capture_manager) throw std::runtime_error("output capture is unavailable");
+        capture.output = output;
+        return ext_output_image_capture_source_manager_v1_create_source(gui.output_capture_manager, (*found)->native);
     });
 }
 
@@ -925,6 +948,7 @@ int dispatch_captures(Gui& gui) {
                 lua_pushinteger(lua, capture.buffer_height); lua_setfield(lua, -2, "source_height");
             }
             if (capture.closed || binding->callback != reference) return 0;
+            if (binding->once || error) close_capture_binding(*binding);
             lua_call(lua, 2, 0); return 0;
         }, 0, 1) < 0) return -1;
         lua_settop(lua, 0);
@@ -942,6 +966,7 @@ void register_windows(lua_State* lua) {
     lua_pushliteral(lua, "hyprworks window catalog"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<open>); lua_setfield(lua, -2, "windows");
     lua_pushcfunction(lua, operation_call<capture_workspace>); lua_setfield(lua, -2, "capture_workspace");
+    lua_pushcfunction(lua, operation_call<capture_output>); lua_setfield(lua, -2, "capture_output");
     luaL_newmetatable(lua, capture_type);
     const luaL_Reg capture_methods[] = {{"close", guarded<capture_close>}, {nullptr, nullptr}};
     userdata_methods(lua, capture_methods);
@@ -949,6 +974,7 @@ void register_windows(lua_State* lua) {
     lua_pushcfunction(lua, guarded<capture_gc>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks capture"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     luaL_newmetatable(lua, captured_image_type);
+    register_image_methods(lua);
     lua_pushcfunction(lua, guarded<image_gc>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks captured image"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
 }

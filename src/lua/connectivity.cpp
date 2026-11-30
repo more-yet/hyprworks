@@ -327,20 +327,7 @@ int respond(lua_State* lua) {
 }
 
 int dispatch_connectivity(lua_State* lua, ConnectivityBinding& binding) {
-    const auto generation = binding.generation;
-    if (deliver_observer(lua, binding) < 0) return -1;
-    for (std::size_t count = 0; count < 16 && binding.on_result >= 0 && !binding.results.empty() && !binding.closed &&
-        binding.generation == generation && !invocation(lua).requests.load(); ++count) {
-        const auto result = binding.results.front();
-        bool admitted = false;
-        if (dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
-            push_result(lua, result); return 1;
-        }, [&] {
-            binding.results.erase(binding.results.begin()); admitted = true; return true;
-        }) < 0) return -1;
-        if (!admitted) break;
-    }
-    return 0;
+    return deliver_results(lua, binding, push_result);
 }
 
 void register_connectivity(lua_State* lua) {

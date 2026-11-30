@@ -17,12 +17,15 @@ CLI: signals and reload loop
    ├─ Bindings: native connections, callbacks and pending delivery
    └─ Gui: Wayland display, protocol globals and memory budgets
       ├─ Surfaces: element trees, layout, interaction state and activation requests
-      ├─ Seats: input, IME and clipboard offers
+      ├─ Seats: input, IME, selections, clipboard control and drag offers
       ├─ Window catalog: subscription, IPC query and published identities
       ├─ Capture bindings: Lua references and an owned native capture
       ├─ Portal: bus ownership, appearance, requests, sessions and PipeWire connection
-      │  ├─ Dialogs: admitted metadata and offered choices
-      │  └─ Streams: an owned native capture, latest image and PipeWire node
+      │  ├─ Dialogs: admitted metadata, document extents and offered choices
+      │  ├─ Streams: an owned native capture, latest image and PipeWire node
+      │  ├─ Print tokens: admitted native settings and application identity
+      │  └─ Print/mail jobs: retained resources, cancellation and completion
+      ├─ Media operations: capture, bounded frame queue, worker and Lua delivery
       └─ Images: bounded decode queue, worker and icon-theme cache
 ```
 
@@ -37,7 +40,9 @@ Each native connection can also be driven by a C++ host.
 ## Execution and shutdown
 
 Lua, protocol dispatch and PipeWire callbacks run on the invocation thread.
-The image decoder is the sole worker thread.
+Image decoding, PNG/video encoding and CUPS operations use bounded workers.
+Each job publishes completion with release/acquire ordering, wakes the invocation,
+and is joined before releasing its resource owner.
 
 Each event-loop turn prepares active resources into one reusable poll vector,
 waits, reads native events, then delivers Lua callbacks and presents dirty surfaces.
@@ -49,7 +54,7 @@ Quit and reload producers publish request bits before waking the invocation.
 A Lua instruction hook observes requests during scripts; quit takes precedence.
 Reload creates a fresh invocation.
 
-Shutdown stops native connections and children, joins the decoder, closes portal
+Shutdown stops native connections and children, cancels and joins workers, closes portal
 streams and captures, retires surfaces child-first, and releases the display.
 Lua finalizers run while binding storage and image accounting are alive.
 The wake descriptor closes after producers have finished.
@@ -113,6 +118,13 @@ before releasing the target. Object retirement and daemon replacement invalidate
 their dependent work. Discovery owns its start/release lifetime separately.
 Lua supplies presentation and policy.
 
+Session/power owns logind and power-profile synchronization, backlight observation,
+actions and inhibitor descriptors. Its current records own session/device
+identities; removal retires dependent actions before publishing the next snapshot.
+Switching locks the current session and waits for its locked hint before activating
+the target. Cancellation, session replacement and owner loss retire pending
+activation and release leases. Lua chooses session/power presentation and policy.
+
 Portal routing authenticates bus ownership and dispatches protocol operations.
 Dialog admission converts recognized fields into native records before exporting
 the request. Snapshots serialize those records; decisions check the request
@@ -123,6 +135,16 @@ Appearance publication commits with attachment. Capture selection admits all
 captures and streams before committing. The portal polls PipeWire alongside
 D-Bus and Wayland; streams retain the latest image and publish on bounded deadlines.
 Cancellation, source loss and shutdown converge on session cleanup.
+
+Global shortcut sessions own their compositor proxies. Input capture sessions own
+barriers and a single-use EIS handoff; compositor version 2 supplies destruction.
+Inhibit reservations own logind leases where applicable. Notifications retain
+validated action targets under generation-bound IDs. Print preparation admits
+native settings once and retains them in an application-bound, single-use token.
+Document admission pins a descriptor and byte extent. Workers own these inputs
+through completion, including cancellation after request retirement. Printer
+discovery retains display metadata; submission resolves the selected destination.
+Email callbacks run on a private GLib context that is drained after cancellation.
 
 Surfaces own imported parents, modal hints and one pending activation request.
 Token delivery detaches that request before calling Lua and checks surface
@@ -147,6 +169,19 @@ Image accounting outlives Lua finalization.
 Each clipboard transfer pins its selected bytes or file descriptor through
 completion. Incoming file transfers own a temporary sibling until EOF.
 Concurrent transfers retain the selection they started with.
+Background collection owns partial representations and their aggregate byte count
+under a seat/selection revision. Eligibility is checked at admission; each completed
+transfer advances collection. Receiving every representation commits history and
+optional persistent ownership together.
+History and snapshots pin immutable payloads. A drop transfer owns its offer until
+EOF, then finishes and destroys it; rejected or abandoned offers are destroyed.
+
+Media slots admit fully constructed jobs and retain them through worker joining
+and Lua delivery. The binding owns capture, stop and cancellation; workers consume
+immutable pixels through independent Cairo wrappers or FFmpeg conversion.
+The invocation advances Wayland capture. Recording backpressure drops excess
+frames within a fixed queue; timestamps remain monotonic.
+PNG, print-to-file and video output use the same atomic file writer.
 
 ## Processes and files
 
@@ -174,6 +209,7 @@ Hyprland session:
 HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry gui.lua
 HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry windows.lua
 HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry workspace_capture.lua
+HYPRWORKS_CONFIG_DIR="$PWD/tests" build/local/hyprworks --entry media.lua
 HYPRWORKS_CONFIG_DIR="$PWD/tests" dbus-run-session -- sh tests/portal.sh \
   build/local/hyprworks build/local/hyprworks-pipewire-capture
 dbus-run-session -- sh tests/portal_public.sh \
@@ -181,6 +217,10 @@ dbus-run-session -- sh tests/portal_public.sh \
 ```
 
 Portal fixtures use private D-Bus sessions and the running Wayland/PipeWire servers.
+The media fixture creates temporary PNG/video files. Run the clipboard fixture
+on an isolated compositor: start `tests/clipboard.lua`, then start a second
+invocation with `HYPRWORKS_CLIPBOARD_SOURCE=1`. It checks both selections after
+the publishing client exits.
 The public fixture also requires `/usr/lib/xdg-desktop-portal`.
 `tests/polkit.lua` exercises real authentication with `pkcheck`; stop the existing
 session agent before running it and restore that agent afterward.

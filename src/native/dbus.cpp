@@ -247,6 +247,7 @@ struct Connection::State {
         std::vector<Method> methods;
         std::vector<Signal> signals;
         std::vector<Property> properties;
+        bool manual_properties = false;
         BodyBudget budget;
         std::vector<sd_bus_vtable> table;
         std::chrono::milliseconds timeout;
@@ -268,6 +269,7 @@ struct Connection::State {
     };
     sd_bus* bus = nullptr;
     sd_bus_slot* owner_slot = nullptr;
+    sd_bus_slot* properties_slot = nullptr;
     Status status;
     std::vector<std::unique_ptr<Pending>> pending;
     std::vector<std::unique_ptr<Subscription>> subscriptions;
@@ -335,6 +337,7 @@ struct Connection::State {
     void disconnect() noexcept {
         incoming.clear(); pending.clear(); subscriptions.clear(); exports.clear(); names.clear();
         owner_slot = sd_bus_slot_unref(owner_slot);
+        properties_slot = sd_bus_slot_unref(properties_slot);
         bus = sd_bus_close_unref(bus); connect_deadline.reset(); more = false;
     }
     static int name_reply(sd_bus_message* message, void* userdata, sd_bus_error*) noexcept {
@@ -414,6 +417,106 @@ struct Connection::State {
             return sd_bus_error_setf(error, SD_BUS_ERROR_FAILED, "%s", exception.what());
         }
     }
+    static int properties(sd_bus_message* message, void* userdata, sd_bus_error* error) noexcept {
+        auto& state = *static_cast<State*>(userdata);
+        const auto* path = sd_bus_message_get_path(message);
+        if (!path || !sd_bus_message_is_method_call(message, nullptr, nullptr)) return 0;
+        const bool manual = std::ranges::any_of(state.exports, [&](const auto& object) {
+            return object->path == path && object->manual_properties;
+        });
+        if (!manual) return 0;
+        try {
+            if (sd_bus_message_is_method_call(message, "org.freedesktop.DBus.Introspectable", "Introspect")) {
+                if (!sd_bus_message_has_signature(message, "")) return 0;
+                std::string xml = "<node>";
+                const auto arguments = [&](std::string_view signature, const char* direction) {
+                    while (!signature.empty()) {
+                        const auto type = take_type(signature);
+                        xml += "<arg type=\"" + std::string(type) + "\"";
+                        if (direction) xml += " direction=\"" + std::string(direction) + "\"";
+                        xml += "/>";
+                    }
+                };
+                for (const auto& object : state.exports) {
+                    if (object->path != path) continue;
+                    xml += "<interface name=\"" + object->interface + "\">";
+                    for (const auto& method : object->methods) {
+                        xml += "<method name=\"" + method.name + "\">";
+                        arguments(method.input, "in"); arguments(method.output, "out"); xml += "</method>";
+                    }
+                    for (const auto& signal : object->signals) {
+                        xml += "<signal name=\"" + signal.name + "\">";
+                        arguments(signal.signature, nullptr); xml += "</signal>";
+                    }
+                    for (const auto& property : object->properties) {
+                        xml += "<property name=\"" + property.name + "\" type=\"" + property.signature +
+                            "\" access=\"read\"><annotation name=\"org.freedesktop.DBus.Property.EmitsChangedSignal\" value=\"" +
+                            (property.constant ? "const" : "true") + "\"/></property>";
+                    }
+                    xml += "</interface>";
+                }
+                xml += "<interface name=\"org.freedesktop.DBus.Introspectable\"><method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method></interface>"
+                    "<interface name=\"org.freedesktop.DBus.Properties\">"
+                    "<method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>"
+                    "<method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>"
+                    "<method name=\"Set\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/></method>"
+                    "<signal name=\"PropertiesChanged\"><arg type=\"s\"/><arg type=\"a{sv}\"/><arg type=\"as\"/></signal></interface>";
+                std::vector<std::string_view> children;
+                std::string prefix = path;
+                if (!prefix.ends_with('/')) prefix += '/';
+                for (const auto& object : state.exports) {
+                    if (!object->path.starts_with(prefix)) continue;
+                    std::string_view child(object->path.data() + prefix.size(), object->path.size() - prefix.size());
+                    child = child.substr(0, child.find('/'));
+                    if (!child.empty() && !std::ranges::contains(children, child)) {
+                        children.push_back(child); xml += "<node name=\"" + std::string(child) + "\"/>";
+                    }
+                }
+                xml += "</node>";
+                return sd_bus_reply_method_return(message, "s", xml.c_str());
+            }
+            if (!sd_bus_message_is_method_call(message, "org.freedesktop.DBus.Properties", nullptr)) return 0;
+            const std::string_view member = sd_bus_message_get_member(message);
+            const bool all = member == "GetAll";
+            if (!sd_bus_message_has_signature(message, all ? "s" : member == "Set" ? "ssv" : "ss")) return 0;
+            const char* interface = nullptr;
+            require(sd_bus_message_read(message, "s", &interface));
+            const auto found = std::ranges::find_if(state.exports, [&](const auto& object) {
+                return object->path == path && object->interface == interface && object->manual_properties;
+            });
+            if (found == state.exports.end()) { check(sd_bus_message_rewind(message, true)); return 0; }
+            if (member != "Get" && member != "Set" && !all) { check(sd_bus_message_rewind(message, true)); return 0; }
+            auto& object = **found;
+            const char* name = nullptr;
+            if (!all) {
+                require(sd_bus_message_read(message, "s", &name));
+                if (std::ranges::find(object.properties, name, &Export::Property::name) == object.properties.end())
+                    return sd_bus_error_setf(error, SD_BUS_ERROR_UNKNOWN_PROPERTY, "Unknown property %s", name);
+                if (member == "Set") return sd_bus_error_setf(error, SD_BUS_ERROR_PROPERTY_READ_ONLY, "Read-only property %s", name);
+            }
+            sd_bus_message* raw = nullptr;
+            check(sd_bus_message_new_method_return(message, &raw));
+            Message reply(raw, sd_bus_message_unref);
+            if (all) check(sd_bus_message_open_container(raw, 'a', "{sv}"));
+            for (const auto& property : object.properties) {
+                if (!all && property.name != name) continue;
+                if (all) {
+                    check(sd_bus_message_open_container(raw, 'e', "sv"));
+                    check(sd_bus_message_append(raw, "s", property.name.c_str()));
+                }
+                check(sd_bus_message_open_container(raw, 'v', property.signature.c_str()));
+                check(sd_bus_message_rewind(property.message.get(), true));
+                check(sd_bus_message_copy(raw, property.message.get(), true));
+                check(sd_bus_message_close_container(raw));
+                if (all) check(sd_bus_message_close_container(raw));
+            }
+            if (all) check(sd_bus_message_close_container(raw));
+            check(sd_bus_send(state.bus, raw, nullptr));
+            return 1;
+        } catch (const std::exception& exception) {
+            return sd_bus_error_setf(error, SD_BUS_ERROR_FAILED, "%s", exception.what());
+        }
+    }
     static int call_reply(sd_bus_message* message, void* userdata, sd_bus_error*) noexcept {
         auto& request = *static_cast<Pending*>(userdata);
         request.done = true;
@@ -473,6 +576,7 @@ std::expected<void, std::string> Connection::start(bool system, const std::strin
         state.pending.reserve(64); state.subscriptions.reserve(64); state.exports.reserve(128);
         state.names.reserve(32); state.incoming.reserve(32); state.events.reserve(256);
         dbus::open(state.bus, address, system);
+        check(sd_bus_add_filter(state.bus, &state.properties_slot, State::properties, &state));
         check(sd_bus_add_match_async(state.bus, &state.owner_slot,
             "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
             State::owner_changed, State::owner_match_reply, &state));
@@ -593,7 +697,13 @@ std::expected<void, std::string> Connection::export_interface(const std::string&
         object->signals = signals;
         object->properties.reserve(properties.size());
         for (const auto& property : properties) {
-            if (property.name.contains('\0')) throw std::runtime_error("D-Bus property name contains NUL");
+            if (property.name.empty() || property.name.size() > 255 ||
+                !std::ranges::all_of(property.name, [](char c) {
+                    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+                })) throw std::runtime_error("invalid D-Bus property name");
+            if (std::ranges::find(object->properties, property.name, &State::Export::Property::name) != object->properties.end())
+                throw std::runtime_error("duplicate D-Bus property name");
+            object->manual_properties |= !sd_bus_member_name_is_valid(property.name.c_str());
             State::Export::Property retained{property.name, property.value.signature, property.constant, {}};
             retained.message = encode_property(state.bus, property.value, retained.budget);
             object->budget.bytes += retained.budget.bytes;
@@ -614,6 +724,7 @@ std::expected<void, std::string> Connection::export_interface(const std::string&
             object->table.push_back(SD_BUS_SIGNAL(signal.name.c_str(), signal.signature.c_str(), 0));
         }
         for (const auto& property : object->properties) {
+            if (object->manual_properties) continue;
             object->table.push_back(SD_BUS_PROPERTY(property.name.c_str(), property.signature.c_str(), State::property, 0,
                 property.constant ? SD_BUS_VTABLE_PROPERTY_CONST : SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE));
         }
@@ -621,7 +732,7 @@ std::expected<void, std::string> Connection::export_interface(const std::string&
         check(sd_bus_add_object_vtable(state.bus, &object->slot, path.c_str(), interface.c_str(), object->table.data(), object.get()));
         state.exports.push_back(std::move(object)); ++state.generation;
         return {};
-    } catch (const std::exception& error) { return std::unexpected(error.what()); }
+    } catch (const std::exception& error) { return std::unexpected(interface + ": " + error.what()); }
 }
 
 std::expected<void, std::string> Connection::unexport(const std::string& path, const std::string& interface) {

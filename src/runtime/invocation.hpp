@@ -9,6 +9,9 @@
 #ifdef HYPRWORKS_HAS_CONNECTIVITY
 #include <hyprworks/connectivity.hpp>
 #endif
+#ifdef HYPRWORKS_HAS_SESSION
+#include <hyprworks/session.hpp>
+#endif
 #ifdef HYPRWORKS_HAS_DESKTOP
 #include <hyprworks/desktop.hpp>
 #endif
@@ -331,6 +334,23 @@ struct PolkitBinding {
 };
 #endif
 
+#ifdef HYPRWORKS_HAS_SESSION
+struct SessionBinding {
+    session::Connection connection;
+    session::WaitSet wait;
+    std::size_t offset = 0;
+    bool pending() const { return status_pending || change_pending || (on_result >= 0 && !results.empty()); }
+    void retain(session::Update update) {
+        status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
+        for (auto& result : update.results) results.push_back(std::move(result));
+    }
+    std::vector<ActionResult> results;
+    int handle = LUA_NOREF, on_change = LUA_NOREF, on_status = LUA_NOREF, on_result = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false, change_pending = false, status_pending = false;
+};
+#endif
+
 #ifdef HYPRWORKS_HAS_DBUS
 struct BusBinding {
     static constexpr std::size_t limit = 8;
@@ -396,6 +416,9 @@ struct InvocationState {
 #endif
 #ifdef HYPRWORKS_HAS_CONNECTIVITY
     std::optional<ConnectivityBinding> connectivity;
+#endif
+#ifdef HYPRWORKS_HAS_SESSION
+    std::optional<SessionBinding> session;
 #endif
 #ifdef HYPRWORKS_HAS_GUI
     std::unique_ptr<Gui> gui;
@@ -471,6 +494,24 @@ int deliver_observer(lua_State* lua, Binding& binding, Push push_result = nullpt
 }
 
 template<class Binding, class Push>
+int deliver_results(lua_State* lua, Binding& binding, Push push) {
+    const auto generation = binding.generation;
+    if (deliver_observer(lua, binding) < 0) return -1;
+    for (std::size_t count = 0; count < 16 && binding.on_result >= 0 && !binding.results.empty() && !binding.closed &&
+        binding.generation == generation && !invocation(lua).requests.load(); ++count) {
+        const auto result = binding.results.front();
+        bool admitted = false;
+        if (dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
+            push(lua, result); return 1;
+        }, [&] {
+            binding.results.erase(binding.results.begin()); admitted = true; return true;
+        }) < 0) return -1;
+        if (!admitted) break;
+    }
+    return 0;
+}
+
+template<class Binding, class Push>
 int close_action_observer(lua_State* lua, Binding& binding, Push push_result) {
     auto result = binding.connection.stop();
     if (binding.result) result = std::exchange(binding.result, {});
@@ -506,6 +547,9 @@ void register_upower(lua_State* lua);
 #ifdef HYPRWORKS_HAS_CONNECTIVITY
 void register_connectivity(lua_State* lua);
 int dispatch_connectivity(lua_State* lua, ConnectivityBinding& binding);
+#endif
+#ifdef HYPRWORKS_HAS_SESSION
+void register_session(lua_State* lua);
 #endif
 
 #ifdef HYPRWORKS_HAS_AUDIO

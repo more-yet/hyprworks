@@ -1,5 +1,6 @@
 #include "../runtime/invocation.hpp"
 #include "gui.hpp"
+#include "media.hpp"
 #ifdef HYPRWORKS_HAS_PORTAL
 #include "portal.hpp"
 #endif
@@ -96,8 +97,13 @@ const wl_registry_listener registry_listener{
             bind(gui.cursors, wp_cursor_shape_manager_v1_interface, 1);
             bind(gui.text_input, zwp_text_input_manager_v3_interface, 1);
             bind(gui.data, wl_data_device_manager_interface, 3, 3);
+            bind(gui.data_control, ext_data_control_manager_v1_interface, 1);
             bind(gui.focus_grabs, hyprland_focus_grab_manager_v1_interface, 1);
             bind(gui.output_manager, zxdg_output_manager_v1_interface, 3, 3);
+#ifdef HYPRWORKS_HAS_PORTAL
+            if (bind(gui.input_capture_manager, hyprland_input_capture_manager_v1_interface, 2, 2))
+                gui.input_capture_manager_name = name;
+#endif
             bind_captures(gui, registry, name, interface);
             if (!std::strcmp(interface, wl_output_interface.name) && version >= 4) {
                 if (gui.outputs.size() >= 128) throw std::runtime_error("output limit reached");
@@ -126,6 +132,14 @@ const wl_registry_listener registry_listener{
     },
     .global_remove = [](void* data, wl_registry*, std::uint32_t name) {
         auto& gui = *static_cast<Gui*>(data);
+#ifdef HYPRWORKS_HAS_PORTAL
+        if (name == gui.input_capture_manager_name) {
+            if (gui.portal) for (std::size_t i = gui.portal->sessions.size(); i-- > 0;)
+                if (gui.portal->sessions[i].kind == PortalSession::Kind::input) gui.portal->close_session(i);
+            hyprland_input_capture_manager_v1_destroy(gui.input_capture_manager);
+            gui.input_capture_manager = nullptr; gui.input_capture_manager_name = 0;
+        }
+#endif
         remove_capture_global(gui, name);
         const auto removed_outputs = std::erase_if(gui.outputs, [&](auto& output) {
             if (output->id != name) return false;
@@ -253,6 +267,7 @@ int capabilities(lua_State* lua) {
     lua_pushboolean(lua, fraction); lua_setfield(lua, -2, "fractional_scale");
     lua_pushboolean(lua, ime); lua_setfield(lua, -2, "text_input");
     lua_pushboolean(lua, clipboard); lua_setfield(lua, -2, "clipboard");
+    lua_pushboolean(lua, gui.data_control != nullptr); lua_setfield(lua, -2, "background_clipboard");
     lua_pushboolean(lua, grab); lua_setfield(lua, -2, "focus_grab");
     lua_pushboolean(lua, logical); lua_setfield(lua, -2, "logical_outputs");
     return 1;
@@ -290,9 +305,11 @@ void close_gui(Gui& gui) noexcept {
     gui.stopping = true;
     auto& state = gui.owner;
     if (gui.read_prepared) { wl_display_cancel_read(gui.display); gui.read_prepared = false; }
+    close_media(gui);
     gui.images.stop();
 #ifdef HYPRWORKS_HAS_PORTAL
     gui.portal.reset();
+    if (gui.input_capture_manager) hyprland_input_capture_manager_v1_destroy(gui.input_capture_manager);
 #endif
     if (gui.windows) {
         close_windows(*gui.windows);
@@ -313,6 +330,8 @@ void close_gui(Gui& gui) noexcept {
     }
     gui.outputs.clear();
     unref(state.lua, gui.on_outputs);
+    unref(state.lua, gui.on_clipboard);
+    if (gui.data_control) ext_data_control_manager_v1_destroy(gui.data_control);
     if (gui.focus_grabs) hyprland_focus_grab_manager_v1_destroy(gui.focus_grabs);
     if (gui.output_manager) zxdg_output_manager_v1_destroy(gui.output_manager);
     if (gui.data) wl_data_device_manager_destroy(gui.data);
@@ -349,7 +368,7 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
         wait.fds.push_back({transfer.fd, static_cast<short>(transfer.source ? POLLOUT : POLLIN), 0});
         wait.due(transfer.fd < 0 ? Clock::time_point::min() : transfer.deadline);
     }
-    if (gui.event_count || gui.outputs_pending || gui.focus_pending) wait.due(Clock::time_point::min());
+    if (gui.event_count || gui.outputs_pending || gui.focus_pending || gui.clipboard_pending) wait.due(Clock::time_point::min());
     for (const auto& seat : gui.seats) wait.due(seat->repeat_at);
     for (const auto& surface : gui.surfaces) if (surface) {
         if (surface->activation)
@@ -366,6 +385,7 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
     }
     if (gui.windows) prepare_windows(*gui.windows, wait);
     prepare_captures(gui, wait);
+    prepare_media(gui, wait);
 #ifdef HYPRWORKS_HAS_PORTAL
     if (gui.portal) prepare_portal(*gui.portal, wait);
 #endif
@@ -425,6 +445,7 @@ int dispatch_gui(Gui& gui) {
         if (surface && surface->close_pending && dispatch_close(*surface) < 0) return -1;
     if (gui.windows && deliver_observer(state.lua, *gui.windows) < 0) return -1;
     if (dispatch_captures(gui) < 0) return -1;
+    if (dispatch_media(gui) < 0) return -1;
     if (std::exchange(gui.outputs_pending, false) && gui.on_outputs >= 0 && !state.requests.load(std::memory_order_relaxed) &&
         call_no_args(state.lua, gui.on_outputs) < 0) return -1;
     if (dispatch_input(gui) < 0) return -1;
@@ -485,6 +506,7 @@ void open_gui(lua_State* lua) {
 #endif
     register_surfaces(lua);
     register_input(lua);
+    register_media(lua);
     const luaL_Reg functions[] = {
         {"outputs", operation_call<outputs>}, {"on_outputs", operation_call<on_outputs>}, {"capabilities", operation_call<capabilities>},
         {nullptr, nullptr}

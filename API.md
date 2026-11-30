@@ -225,6 +225,48 @@ expiry and object or daemon departure retire requests. Interactions last up to t
 minutes; prompts share that deadline. Each connection bounds retained operations
 and results to 16 and agent requests to eight.
 
+### Session, power and brightness
+
+`hw.session()` shares the invocation's native system-bus connection. Build with
+`HYPRWORKS_BUILD_SESSION`. Its `snapshot()`, `status()`, `on_change`, `on_status`,
+`on_result`, `refresh`, `restart` and `close` follow the connectivity observer contract.
+
+The snapshot contains:
+
+- `login`: service `phase`, `owner`, `error`, current session ID, `sessions`,
+  `capabilities`, `preparing_sleep`, `preparing_shutdown`, `lid_closed`,
+  `external_power`, `inhibit_delay_us`, `last_sleep` and `last_resume`. The last
+  two fields are monotonic event identities, including transitions between snapshots.
+- Each session: generation-bound `id`, logind `name` and `path`, `uid`, `user`,
+  `seat`, `type`, `class`, `state`, `active`, `locked`, `idle` and `remote`.
+- `power`: service state, active `profile`, available `profiles` and
+  `performance_degraded`, from UPower PowerProfiles.
+- `brightness`: backlight and keyboard-backlight devices with `id`, `name`,
+  `path`, `subsystem`, `value` and `maximum`.
+- `inhibitors`: acquired leases with `id`, `what`, `who`, `why` and `mode`.
+
+Methods returning action IDs:
+
+| Method | Operation |
+|---|---|
+| `perform(operation)` | `suspend`, `hibernate`, `hybrid_sleep`, `suspend_then_hibernate`, `reboot`, `power_off` |
+| `lock(session)` | Request the session's locker |
+| `terminate(session)` | End the selected session |
+| `switch_to(session)` | Lock the current session, observe its locked hint, then activate another user's graphical session on the same seat |
+| `set_brightness(device, value)` | Set an integer device level through logind |
+| `set_profile(profile)` | Select an advertised power profile |
+| `inhibit(what, who, why, mode)` | Acquire a logind `block` or `delay` inhibitor |
+
+`cancel(action)` retires an outstanding action; `release(inhibitor)` closes an
+acquired lease. An inhibitor's ID is its acquisition action ID. Release delay
+inhibitors after handling the preparation signal. Owner loss and shutdown release
+all leases. Cancellation retires local tracking and pending continuations;
+the service owns operations it has already received.
+
+Actions and retained results share a 16-entry budget; acquired inhibitors have a
+separate 16-entry budget. Session/device removal retires identities immediately.
+Switch cancellation prevents activation while waiting for the lock observation.
+
 ### D-Bus services
 
 `hw.dbus {bus = "session"}` (or `"system"`) opens an asynchronous connection.
@@ -310,7 +352,8 @@ at `/org/freedesktop/portal/desktop`:
 | `Snapshot` | `""` → the same snapshot, after attaching |
 | `Choose` | `ttas`: session ID, source revision, source IDs |
 | `Close` | `t`: session or dialog ID; cancels a pending request or stops streaming |
-| `Respond` | `ttua{sv}`: dialog ID, dialog revision, response code, results |
+| `Respond` | `ttua{sv}`: dialog or input-session ID, decision revision, response code, results |
+| `NotificationAction` | `tus`: notification ID, action index, activation token |
 
 `Changed` schedules a fresh `Snapshot`; `Failed(ts)` identifies a session and its
 failure message. Signals and decisions belong to the attached UI owner.
@@ -368,6 +411,72 @@ A decision validates before replying once and retiring the request. Failed
 admission leaves it pending. UI reconnection preserves requests; `Request.Close`,
 UI `Close`, frontend departure and the three-minute deadline retire them.
 Each invocation holds up to 16 dialogs.
+
+#### FileChooser
+
+FileChooser version 4 implements `OpenFile`, `SaveFile` and `SaveFiles`.
+Dialogs have `kind = "files"` and a title. Options contain `mode`
+(`open`, `save`, `save_multiple`), `multiple`, `directory`, `accept_label`,
+`current_name`, `current_folder`, `current_file`, `filters`, `current_filter`,
+`files` and choices. Filesystem byte arrays retain their terminating NUL.
+
+Accepted results contain `uris` (`as`), choice answers and an optional offered
+`current_filter`; opening may also return `writable`. Native admission normalizes
+local file URIs and rejects duplicate selections. SaveFile returns one URI;
+SaveFiles returns one URI per suggested name, in the same order. The UI owns
+browsing, naming and overwrite decisions.
+
+#### GlobalShortcuts and InputCapture
+
+Sessions include `kind`, `revision` and `capabilities`. GlobalShortcuts version 1
+binds up to 128 Hyprland shortcuts per session. The trigger description is
+`app_id:shortcut_id`, usable in Hyprland `global` bindings. Registration completes
+asynchronously; closing destroys the session's shortcut proxies.
+
+InputCapture version 2 uses compositor protocol version 2. Start requests appear
+as `kind = "input"`, `phase = "choosing"` sessions. `Respond(id, revision, 0, {})`
+grants the requested keyboard/pointer capabilities; other response codes close
+the request. The backend owns zones, up to 64 validated pointer barriers, enable/
+disable/release transitions and the EIS connection. `ConnectToEIS` transfers the
+client endpoint once. Output changes invalidate barriers and advance `zone_set`.
+Session closure destroys the compositor session and releases pending descriptors.
+
+#### Inhibit and Notification
+
+Inhibit reservations appear in the fourth snapshot array with `kind = "inhibitor"`,
+`id`, `app_id`, `reason`, `flags` and `acquired`. Flags 1/2 reserve logout/user
+switching for the shell's policy; flags 4/8 also hold native logind sleep/idle
+inhibitors. Request closure, frontend departure and service loss release leases.
+Monitor sessions report the current locked hint and shutdown state.
+
+Notification version 1 publishes `kind = "notification"`, native `id`,
+`notification_id`, `app_id`, title, body, priority, optional serialized icon and
+actions in the fourth snapshot array. Action indexes are zero-based. Replacement
+retires the previous native ID. `NotificationAction` forwards application actions
+or emits the portal action signal; `Close` dismisses the notification.
+The backend retains up to 32 notifications with three buttons each.
+
+#### Account, launchers, email, printing and screenshots
+
+- Account dialogs (`account`) supply current `id`, `name` and `image` defaults in
+  options. Accepted results return those three strings after user review.
+- DynamicLauncher dialogs (`launcher`) expose name, icon, launcher type, target
+  and name-editability. Accepted results supply the selected `name`. Native code
+  retains the validated icon; installation is performed by the portal frontend.
+- Email launches the registered mail application asynchronously with escaped
+  recipients, subject, body and attachment URIs. Four launches may be outstanding;
+  cancellation drains native callbacks before releasing their owners.
+- Print dialogs (`print`) expose `settings`, `page-setup`, `printers`, `prepare`
+  and `phase` (`loading`, `choosing`, `printing`) in options. Accepted results
+  provide settings and page setup. Native CUPS work runs off the invocation
+  thread, with four bounded jobs and 256 MiB documents. Admission retains the
+  document descriptor and its byte extent. Print-to-file publishes a new file
+  atomically. PreparePrint tokens retain the selected native operation, are
+  application-bound and single-use, and expire after five minutes.
+- Screenshot dialogs (`screenshot`) expose interactive/target hints. Accepted
+  results provide a local file `uri`; color dialogs (`color`) return `color`
+  (`(ddd)`) with RGB channels in `[0,1]`.
+- Lockdown publishes the desktop's unrestricted default policy.
 
 ### Interactive children
 
@@ -435,6 +544,44 @@ preview closes, for the lifetime of the Wayland invocation.
 Omit `file` on a read to receive a byte string (up to 16 MiB); file reads
 stream to a new destination (up to 256 MiB), published only at complete EOF.
 Errors are delivered as `callback(nil, reason)`.
+
+#### Background clipboard and primary selection
+
+`hw.capabilities().background_clipboard` reports `ext-data-control-v1` support.
+`hw.on_clipboard(callback, {history = true, persist = true})` attaches background
+devices and delivers selection snapshots across the desktop.
+Both options default to false. Passing `nil` removes the callback; omit the
+options to stop history collection and persistence.
+
+`hw.clipboard_snapshot()` returns `seats` and `history`. Seats contain `id`,
+`background`, `primary_available`, and `clipboard`/`primary` records with a
+generation `revision` and offered `types`. History records contain decimal-string
+`id`, `seat`, `primary`, `bytes` and `types`.
+
+- `hw.clipboard_history_read(id, mime)` returns retained bytes.
+- `hw.clipboard_restore(id)` republishes an entry to its original seat/selection.
+- `hw.clipboard_forget(id)` removes an entry; omit `id` to clear history.
+- `hw.clipboard_types(seat, true)` queries primary selection.
+- `hw.clipboard_read(seat, mime, {primary = true, limit = ...}, callback)` reads it.
+- `hw.clipboard_write(seat, formats, true)` publishes it.
+
+History retains 32 entries within 32 MiB. Collection admits up to 16
+representations, 8 MiB per representation and 16 MiB per selection. Persistence
+reclaims ownership only after every representation is received successfully.
+Replacement cancels stale collection. Password-manager hints exclude collection.
+History is invocation-local; Lua can use file primitives for longer-term storage.
+All clipboard reads and writes share 16 transfers with five-second deadlines.
+
+#### Drag-and-drop
+
+Surface `on_input` receives `drag_enter`, `drag_motion`, `drag_leave` and `drop`,
+including seat, coordinates and offered `types`. During enter/motion,
+`hw.drag_accept(seat, mime)` accepts copy delivery; pass `nil` to reject.
+During drop, `hw.drag_read(seat, mime, {limit = bytes}, callback)` receives up to
+16 MiB and finishes the protocol transaction after successful EOF.
+`hw.drag_start(seat, formats)` starts a copy drag during a pointer/touch press
+callback. Formats use the clipboard representation contract. In-flight sends
+retain their payload after the drag source is retired.
 
 `hw.temp_file(parent)` and `hw.temp_dir(parent)` securely create a private file
 or directory and return its path; the caller removes it. `hw.mkdir(path)`
@@ -525,13 +672,45 @@ delivery and releases the session; already delivered image sources remain valid.
 Workspace removal ends capture with `"unavailable"`. Workspace captures remain
 active across window-catalog restarts and closure.
 
-Each invocation allows eight active window, workspace or portal captures and 128 MiB of capture
-buffers per invocation, with a 64 MiB per-buffer limit. Required integer
-`max_width` and `max_height` are bounded to 1–1024; required `max_fps` accepts 1–30.
+Each invocation allows eight active window, workspace, output, recording or portal captures and 128 MiB of capture
+buffers per invocation, with a 64 MiB per-buffer limit. Integer
+`max_width` and `max_height` default to 4096 and accept 1–8192;
+`max_fps` defaults to 30 and accepts 1–60. `once = true` closes after the first
+frame; `cursor = true` includes the pointer.
 Frames preserve aspect ratio and are downscaled after capture: these dimensions
 bound delivered images, while compositor buffers retain their native size.
 Retained frame sources share the image subsystem's separate 128 MiB budget.
 Release captures when their previews leave the viewport.
+
+### Screenshots and recording
+
+`hw.hyprland.capture_output({output = name, once = true}, callback)` captures
+an output using the same options, handle and events as window/workspace capture.
+Delivered sources are immutable and provide:
+
+- `source:crop(x, y, width, height)` → cropped source in image pixel coordinates.
+- `source:pixel(x, y)` → RGB numbers in `[0,1]`.
+- `source:save(path, callback)` → asynchronous PNG operation.
+
+`hw.compose_images{width = ..., height = ..., layers = {
+{source = image, x = ..., y = ..., width = ..., height = ...}, ...}}`
+composes 1–8 images over black, with scaling and clipping. Dimensions are at most
+8192 per axis and 16 million pixels in total; all sources share the image budget.
+
+With `HYPRWORKS_BUILD_RECORDING`, `hw.record({path = ..., output = name,
+max_fps = 30, crop = {x = ..., y = ..., width = ..., height = ...}}, callback)`
+records H.264 video in Matroska. Select an output with `output = name` or a window
+with `window = catalog_id`. Crop is optional and uses captured pixel coordinates.
+Capture dimensions are limited to 4096 per axis, preserving aspect ratio.
+
+PNG and recording operations expose `status()`, `stop()` and `close()`.
+`stop()` finalizes a recording; `close()` cancels and suppresses delivery.
+Completion calls `callback(operation, result)` with `success`, `path`, `error`,
+`bytes` and `frames`. Status also includes `phase` and `dropped` frames.
+An invocation admits four media operations. Recording queues two frames, drops
+excess frames, and stops after four hours or fails at 8 GiB.
+Successful operations atomically publish a new file;
+cancellation and failure remove the temporary sibling.
 
 Workspace capture uses `ext-workspace-v1`,
 `hyprland-workspace-image-capture-source-v1` and `ext-image-copy-capture-v1`.

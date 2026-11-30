@@ -144,7 +144,8 @@ void Image::set_data(std::string_view data) {
 }
 
 void Image::allocate() {
-    assert(width > 0 && width <= 4096 && height > 0 && height <= 4096 && !surface);
+    assert(width > 0 && width <= 8192 && height > 0 && height <= 8192 &&
+        static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) <= 16 * 1024 * 1024 && !surface);
     reserve(*this, static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
     surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS)
