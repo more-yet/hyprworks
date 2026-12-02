@@ -226,7 +226,7 @@ install(TARGETS hyprworks EXPORT hyprworks-targets
 install(DIRECTORY include/hyprworks DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/hyprworks")
 install(DIRECTORY protocols/ DESTINATION "${CMAKE_INSTALL_DATADIR}/hyprworks/protocols")
-install(FILES README.md API.md ARCHITECTURE.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(FILES README.md API.md architecture.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(EXPORT hyprworks-targets NAMESPACE hyprworks:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")
 configure_package_config_file(cmake/hyprworksConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")

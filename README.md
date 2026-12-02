@@ -5,7 +5,7 @@ A C++ runtime for building Hyprland desktop shells in Lua.
 Lua defines the desktop, theme and interaction policy. Hyprworks provides native
 services, windows, input, rendering and asynchronous work in a shared event loop.
 
-[API guide](API.md) · [Architecture](ARCHITECTURE.md)
+[API guide](API.md) · [Target architecture](architecture.md)
 
 ## Build and run
 
@@ -108,8 +108,8 @@ See the [portal API](API.md#desktop-portals) for shell integration.
 
 CTest covers resource lifetimes, transaction integrity, reentrant callbacks and
 bounded work. [tests/](tests/) owns the test targets and live Wayland/portal fixtures.
-Run live fixtures in a Hyprland session; [Verification](ARCHITECTURE.md#verification)
-lists the commands.
+Run live fixtures in a Hyprland session; [Verification](architecture.md#verification)
+describes the lifecycle contracts and fixture entry points.
 
 For C++ embedding, link `hyprworks::hyprworks` or `hyprworks::lua` through CMake.
 Package version requests and shared-library SONAMEs identify an exact release.

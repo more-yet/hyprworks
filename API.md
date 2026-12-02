@@ -1,7 +1,7 @@
 # Hyprworks API guide
 
-See [README.md](README.md) for setup and [ARCHITECTURE.md](ARCHITECTURE.md)
-for ownership and execution.
+See [README.md](README.md) for setup and the [target architecture](architecture.md)
+for the ownership and execution contracts.
 
 ## Surfaces and elements
 
