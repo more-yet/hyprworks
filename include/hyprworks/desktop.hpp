@@ -77,17 +77,17 @@ public:
     DesktopEntries& operator=(const DesktopEntries&) = delete;
     std::expected<void, std::string> start();
     std::optional<ActionResult> stop() noexcept;
-    bool draining() const noexcept;
     void refresh();
     WaitSet prepare_wait();
     Update dispatch(const WaitSet& ready);
     const Status& status() const noexcept;
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
-    std::expected<std::uint64_t, std::string> launch(std::string_view id, std::span<const std::string_view> uris = {}, std::string_view action = {});
+    std::expected<std::uint64_t, std::string> launch(std::string_view id, std::span<const std::string_view> uris = {},
+        std::string_view action = {}, std::string_view activation_token = {});
     std::expected<void, std::string> cancel(std::uint64_t action);
 private:
     struct State;
-    std::shared_ptr<State> state_;
+    std::unique_ptr<State> state_;
 };
 
 }

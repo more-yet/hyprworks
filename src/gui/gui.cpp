@@ -19,14 +19,10 @@ using Clock = std::chrono::steady_clock;
 constexpr std::pair<const char*, std::uint32_t> required_protocols[]{
     {"wl_compositor", 6}, {"xdg_wm_base", 6}, {"wl_seat", 8}, {"wl_output", 4},
     {"zwlr_layer_shell_v1", 4}, {"zxdg_output_manager_v1", 3}, {"wl_data_device_manager", 3},
-    {"zwp_text_input_manager_v3", 1}, {"hyprland_input_capture_manager_v1", 2},
+    {"zwp_text_input_manager_v3", 1},
     {"wl_shm", 1}, {"wp_viewporter", 1}, {"wp_fractional_scale_manager_v1", 1},
-    {"wp_cursor_shape_manager_v1", 1}, {"zwp_tablet_manager_v2", 1}, {"zxdg_importer_v2", 1},
-    {"xdg_activation_v1", 1}, {"xdg_wm_dialog_v1", 1}, {"ext_data_control_manager_v1", 1},
-    {"ext_foreign_toplevel_list_v1", 1}, {"ext_output_image_capture_source_manager_v1", 1},
-    {"ext_foreign_toplevel_image_capture_source_manager_v1", 1}, {"ext_image_copy_capture_manager_v1", 1},
-    {"ext_workspace_manager_v1", 1}, {"hyprland_focus_grab_manager_v1", 1},
-    {"hyprland_global_shortcuts_manager_v1", 1}, {"hyprland_workspace_image_capture_source_manager_v1", 1},
+    {"wp_cursor_shape_manager_v1", 1}, {"zxdg_importer_v2", 1},
+    {"xdg_activation_v1", 1}, {"xdg_wm_dialog_v1", 1},
 };
 static_assert(std::size(required_protocols) < 32);
 
@@ -114,8 +110,14 @@ const wl_registry_listener registry_listener{
             bind(gui.data_control, ext_data_control_manager_v1_interface, 1);
             bind(gui.focus_grabs, hyprland_focus_grab_manager_v1_interface, 1);
             bind(gui.output_manager, zxdg_output_manager_v1_interface, 3);
-            if (bind(gui.input_capture_manager, hyprland_input_capture_manager_v1_interface, 2))
+            if (bind(gui.input_capture_manager, hyprland_input_capture_manager_v1_interface, 2)) {
                 gui.input_capture_manager_name = name;
+                if (gui.portal && !gui.portal->handle->closed) {
+                    const auto updated = gui.portal->bus.set_property("/org/freedesktop/portal/desktop",
+                        "org.freedesktop.impl.portal.InputCapture", "SupportedCapabilities", {"u", std::uint64_t{3}});
+                    if (!updated) gui.error = "cannot publish input capture capabilities";
+                }
+            }
             bind_captures(gui, registry, name, interface);
             if (!std::strcmp(interface, wl_output_interface.name) && version >= 4) {
                 if (gui.outputs.size() >= 128) throw std::runtime_error("output limit reached");
@@ -149,6 +151,11 @@ const wl_registry_listener registry_listener{
                 if (gui.portal->sessions[i].kind == PortalSession::Kind::input) gui.portal->close_session(i);
             hyprland_input_capture_manager_v1_destroy(gui.input_capture_manager);
             gui.input_capture_manager = nullptr; gui.input_capture_manager_name = 0;
+            if (gui.portal && !gui.portal->handle->closed) {
+                const auto updated = gui.portal->bus.set_property("/org/freedesktop/portal/desktop",
+                    "org.freedesktop.impl.portal.InputCapture", "SupportedCapabilities", {"u", std::uint64_t{0}});
+                if (!updated) gui.error = "cannot publish input capture capabilities";
+            }
         }
         remove_capture_global(gui, name);
         std::erase_if(gui.outputs, [&](auto& output) {
@@ -355,10 +362,6 @@ bool advance_gui_shutdown(Gui& gui) {
     for (auto& binding : gui.media) if (binding) ready &= binding->job.done.load(std::memory_order_acquire);
     if (gui.portal) {
         auto& portal = *gui.portal;
-        if (portal.launch_context)
-            for (unsigned turn = 0; turn < 16 && g_main_context_pending(portal.launch_context); ++turn)
-                g_main_context_iteration(portal.launch_context, false);
-        for (auto& email : portal.emails) ready &= email->done;
         for (auto& job : portal.print_jobs) ready &= job->done.load(std::memory_order_acquire);
         for (auto& job : portal.screenshots.jobs) ready &= job->done.load(std::memory_order_acquire);
     }

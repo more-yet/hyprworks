@@ -64,7 +64,6 @@ form checks, automatic Polkit-retry checks and private portal-UI fixtures retain
 contracts deliberately removed by this rewrite. No compatibility code was added
 to satisfy them. The full test suite and live desktop interactions were not run.
 
-GIO desktop actions have no cancellable asynchronous action API. They run outside
-the invocation thread, but an already-running action must return before final
-resource release. Snapshot limits bound the projected desktop metadata, not GIO's
-internal discovery allocations.
+The subsequent work in `completion-plan.md` replaces in-process GIO launches with
+a private helper. Snapshot limits still bound projected desktop metadata, not
+GIO's internal discovery allocations.

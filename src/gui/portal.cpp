@@ -1,6 +1,7 @@
 #include "../runtime/invocation.hpp"
 #include "gui.hpp"
 #include "portal.hpp"
+#include <glib.h>
 #include <spa/param/video/format-utils.h>
 #include <algorithm>
 #include <cassert>
@@ -400,30 +401,6 @@ const hyprland_input_capture_v1_listener input_capture_listener{
     },
 };
 
-void email_launched(GObject* object, GAsyncResult* result, void* data) noexcept {
-    auto& email = *static_cast<PortalEmail*>(data);
-    GError* error = nullptr;
-    const auto launched = g_app_info_launch_uris_finish(G_APP_INFO(object), result, &error);
-    try { if (!launched) email.error = error ? error->message : "Cannot launch mail application"; }
-    catch (...) {}
-    if (error) g_error_free(error);
-    email.done = true;
-}
-
-void email_application(GObject*, GAsyncResult* result, void* data) noexcept {
-    auto& email = *static_cast<PortalEmail*>(data);
-    GError* error = nullptr;
-    email.app = g_app_info_get_default_for_uri_scheme_finish(result, &error);
-    if (!email.app || g_cancellable_is_cancelled(email.cancel)) {
-        try { email.error = error ? error->message : "Mail application is unavailable"; }
-        catch (...) {}
-        if (error) g_error_free(error);
-        email.done = true; return;
-    }
-    email.uri_list.data = email.uri.data();
-    g_app_info_launch_uris_async(email.app, &email.uri_list, email.launch, email.cancel, email_launched, &email);
-}
-
 const pw_core_events core_events = [] {
     pw_core_events events{};
     events.version = PW_VERSION_CORE_EVENTS;
@@ -610,13 +587,6 @@ PortalInput::~PortalInput() {
     if (connect_request) (void)owner.bus.error(connect_request, "org.freedesktop.portal.Error.Failed", "Input capture session closed");
     if (fd >= 0) close(fd);
     hyprland_input_capture_v1_destroy(native);
-}
-
-PortalEmail::~PortalEmail() {
-    assert(done);
-    if (app) g_object_unref(app);
-    g_object_unref(launch);
-    g_object_unref(cancel);
 }
 
 PortalNotification::PortalNotification(const dbus::Event& event) {
@@ -1077,26 +1047,12 @@ Portal::Portal(Gui& gui, int fps, std::string directory, PortalAppearance appear
     start_windows(gui);
     emails.reserve(4);
     print_jobs.reserve(4); print_tokens.reserve(16);
-    launch_context = g_main_context_new();
-    if (!g_main_context_acquire(launch_context)) {
-        g_main_context_unref(launch_context); launch_context = nullptr;
-        throw std::runtime_error("cannot acquire portal launch context");
-    }
     handle->portal = this;
 }
 
 Portal::~Portal() {
     stop();
     print_jobs.clear();
-    for (auto& email : emails) g_cancellable_cancel(email->cancel);
-    if (launch_context) {
-        g_main_context_push_thread_default(launch_context);
-        while (std::ranges::any_of(emails, [](const auto& email) { return !email->done; }))
-            g_main_context_iteration(launch_context, true);
-        emails.clear();
-        g_main_context_pop_thread_default(launch_context);
-        g_main_context_release(launch_context); g_main_context_unref(launch_context);
-    }
     if (core) { spa_hook_remove(&core_listener); pw_core_disconnect(core); }
     if (context) pw_context_destroy(context);
     if (loop) { pw_loop_leave(loop); pw_loop_destroy(loop); }
@@ -1112,6 +1068,7 @@ void Portal::stop() {
     while (!dialogs.empty()) (void)close_dialog(0, 1);
     while (!inhibitors.empty()) close_inhibitor(0);
     for (auto& item : emails) close_email(*item);
+    emails.clear();
     for (auto& job : print_jobs) job->cancelled = true;
     for (auto& job : screenshots.jobs) job->cancelled = true;
     notifications.clear(); activations.clear(); results.clear(); print_tokens.clear();
@@ -1120,13 +1077,12 @@ void Portal::stop() {
 }
 
 bool Portal::stopped() const {
-    return std::ranges::all_of(emails, [](const auto& email) { return email->done; }) &&
-        std::ranges::all_of(print_jobs, [](const auto& job) { return job->done.load(std::memory_order_acquire); }) &&
+    return std::ranges::all_of(print_jobs, [](const auto& job) { return job->done.load(std::memory_order_acquire); }) &&
         std::ranges::all_of(screenshots.jobs, [](const auto& job) { return job->done.load(std::memory_order_acquire); });
 }
 
 void Portal::close_email(PortalEmail& email) {
-    g_cancellable_cancel(email.cancel);
+    email.launch.cancel();
     if (!email.request) return;
     (void)bus.reply(email.request, response(1)); email.request = 0;
     (void)bus.unexport(email.path, request_interface);
@@ -1577,39 +1533,40 @@ void Portal::email_method(const dbus::Event& event) {
         require(bus.error(event.id, "org.freedesktop.portal.Error.NotSupported", "Email attachments are not supported"));
         return;
     }
-    pending->uri = "mailto:";
+    std::string uri = "mailto:";
     const auto escape = [](const std::string& value) {
         std::unique_ptr<char, decltype(&g_free)> encoded(g_uri_escape_string(value.c_str(), nullptr, false), g_free);
         if (!encoded) throw std::runtime_error("cannot encode mail parameter");
         return std::string(encoded.get());
     };
     const auto address = dialog_option(options, "address", bytes);
-    if (!address.empty()) pending->uri += escape(address);
+    if (!address.empty()) uri += escape(address);
     if (const auto* values = option(options, "addresses", "as")) {
         if (items(*values).size() > 64) throw std::runtime_error("mail recipient limit reached");
         for (const auto& value : items(*values)) {
-            if (pending->uri.size() > 7) pending->uri += ',';
-            pending->uri += escape(dialog_text(value, bytes));
+            if (uri.size() > 7) uri += ',';
+            uri += escape(dialog_text(value, bytes));
         }
     }
-    pending->uri += "?subject=" + escape(dialog_option(options, "subject", bytes));
-    pending->uri += "&body=" + escape(dialog_option(options, "body", bytes));
+    uri += "?subject=" + escape(dialog_option(options, "subject", bytes));
+    uri += "&body=" + escape(dialog_option(options, "body", bytes));
     for (const auto* name : {"cc", "bcc"}) {
         const auto* values = option(options, name, "as");
         if (!values) continue;
         if (items(*values).size() > 64) throw std::runtime_error("mail parameter list limit reached");
         for (const auto& value : items(*values)) {
-            pending->uri += "&" + std::string(name) + "=" + escape(dialog_text(value, bytes));
+            uri += "&" + std::string(name) + "=" + escape(dialog_text(value, bytes));
         }
     }
     const auto token = dialog_option(options, "activation_token", bytes);
-    if (!token.empty()) g_app_launch_context_setenv(pending->launch, "XDG_ACTIVATION_TOKEN", token.c_str());
     require(bus.export_interface(pending->path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
-    pending->request = event.id; pending->done = false;
-    auto& job = *emails.emplace_back(std::move(pending));
-    g_main_context_push_thread_default(launch_context);
-    g_app_info_get_default_for_uri_scheme_async("mailto", job.cancel, email_application, &job);
-    g_main_context_pop_thread_default(launch_context);
+    const auto launched = pending->launch.start({hyprworks::native::LaunchKind::uri, uri, {}, {}, token});
+    if (!launched) {
+        (void)bus.unexport(pending->path, request_interface);
+        require(launched);
+    }
+    pending->request = event.id;
+    emails.push_back(std::move(pending));
 }
 
 void Portal::print_method(const dbus::Event& event) {
@@ -1840,20 +1797,16 @@ void Portal::screencast_method(const dbus::Event& event) {
 }
 
 void prepare_portal(Portal& portal, WaitSet& wait) {
-    g_main_context_prepare(portal.launch_context, &portal.context_priority);
-    int timeout = -1;
-    portal.context_count = g_main_context_query(portal.launch_context, portal.context_priority, &timeout,
-        portal.context_fds.data(), static_cast<int>(portal.context_fds.size()));
-    if (portal.context_count > static_cast<int>(portal.context_fds.size())) throw std::runtime_error("portal launch poll limit exceeded");
-    portal.context_offset = wait.fds.size();
-    for (int i = 0; i < portal.context_count; ++i) {
-        const auto& fd = portal.context_fds[static_cast<std::size_t>(i)];
-        wait.append({fd.fd, static_cast<short>(fd.events), 0});
-    }
-    if (timeout >= 0) wait.include_deadline(Clock::now() + std::chrono::milliseconds(timeout));
     if (portal.handle->closed) {
         if (portal.stopped()) wait.include_deadline(Clock::time_point::min());
         return;
+    }
+    for (auto& email : portal.emails) {
+        if (!email->request) { wait.include_deadline(Clock::time_point::min()); continue; }
+        email->wait = email->launch.prepare_wait();
+        email->offset = wait.fds.size();
+        for (const auto& fd : email->wait.fds) wait.append(fd);
+        wait.include_deadline(email->wait.deadline);
     }
     wait.include_deadline(portal.screenshots.deadline());
     portal.bus_wait = portal.bus.prepare_wait();
@@ -1875,21 +1828,15 @@ void prepare_portal(Portal& portal, WaitSet& wait) {
 }
 
 void read_portal(Portal& portal, const WaitSet& wait) {
-    for (int i = 0; i < portal.context_count; ++i) {
-        const auto index = static_cast<std::size_t>(i);
-        portal.context_fds[index].revents = static_cast<gushort>(wait.fds[portal.context_offset + index].revents);
-    }
-    g_main_context_push_thread_default(portal.launch_context);
-    if (g_main_context_check(portal.launch_context, portal.context_priority, portal.context_fds.data(), portal.context_count))
-        g_main_context_dispatch(portal.launch_context);
-    g_main_context_pop_thread_default(portal.launch_context);
     if (portal.handle->closed) return;
     std::erase_if(portal.emails, [&](const auto& email) {
-        if (!email->done) return false;
-        if (email->request) {
-            (void)portal.bus.reply(email->request, response(email->error.empty() ? 0U : 2U));
-            (void)portal.bus.unexport(email->path, request_interface);
-        }
+        if (!email->request) return true;
+        for (std::size_t i = 0; i < email->wait.fds.size(); ++i)
+            email->wait.fds[i].revents = wait.fds[email->offset + i].revents;
+        const auto result = email->launch.dispatch(email->wait);
+        if (!result) return false;
+        (void)portal.bus.reply(email->request, response(result->outcome == ActionOutcome::acknowledged ? 0U : 2U));
+        (void)portal.bus.unexport(email->path, request_interface);
         return true;
     });
     portal.login_wait.fd.revents = wait.fds[portal.login_offset].revents;

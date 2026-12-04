@@ -15,7 +15,7 @@ connections to the operating system.
 - **System controls:** audio, networking, Bluetooth, power, brightness and
   login-session actions.
 - **Desktop services:** notifications, tray menus, media controls, application
-  discovery, clipboard transfers and Polkit authentication.
+  discovery, clipboard transfers, keyring access and Polkit authentication.
 - **Capture and sharing:** screenshots, recordings, PipeWire streams and an
   `xdg-desktop-portal` backend with Lua-driven dialogs.
 - **Application infrastructure:** timers, asynchronous processes, file watching,
@@ -29,7 +29,7 @@ the required Wayland protocols.
 Building requires a C++23 compiler, CMake 4.5+, pkg-config and these development
 libraries:
 
-- Lua, json-c, libsystemd, GIO, libpulse and polkit-agent
+- Lua, json-c, libsystemd, GIO, libsecret, libpulse and polkit-agent
 - Wayland client, scanner and protocols; xkbcommon
 - Cairo, Pango, Fontconfig, libpng, librsvg, libturbojpeg and libwebp
 - AT-SPI2, PipeWire, FFmpeg with libx264 encoding, and CUPS
@@ -37,7 +37,10 @@ libraries:
 [CMakeLists.txt](CMakeLists.txt) specifies minimum versions. All integrations are
 built together. Runtime integrations use NetworkManager, BlueZ, UPower,
 power-profiles-daemon, logind, Polkit, PulseAudio-compatible audio, PipeWire, CUPS
-and the AT-SPI2 bus. Portal integration uses `xdg-desktop-portal`.
+and the AT-SPI2 bus. Keyring integration requires oo7's Secret Service.
+Portal integration uses `xdg-desktop-portal`, the Hyprworks backend and oo7's
+Secret backend. See the [supported stack](support.md) for service activation and
+portal selection.
 
 ## Build and install
 
@@ -49,7 +52,7 @@ sudo cmake --install build
 
 Set `CMAKE_INSTALL_PREFIX` when configuring to choose an installation directory.
 The installation includes the `hyprworks` executable, C++ libraries and headers,
-and portal metadata.
+the private launch helper, and portal metadata.
 
 ## Create your desktop
 
@@ -94,5 +97,6 @@ process; D-Bus connects it to your UI.
 
 - [API guide](API.md): UI elements, native services, portals and asynchronous work.
 - [Runtime architecture](architecture.md): ownership, execution and shutdown.
+- [Supported stack](support.md): providers, deployment requirements and remaining gaps.
 - [C++ embedding](API.md#embedding): use `hyprworks::hyprworks` or
   `hyprworks::lua` from CMake.

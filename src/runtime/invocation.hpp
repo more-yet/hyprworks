@@ -5,6 +5,7 @@
 #include <hyprworks/host.hpp>
 #include <hyprworks/dbus.hpp>
 #include <hyprworks/connectivity.hpp>
+#include <hyprworks/keyring.hpp>
 #include <hyprworks/logind.hpp>
 #include <hyprworks/power_profiles.hpp>
 #include <hyprworks/brightness.hpp>
@@ -312,6 +313,21 @@ struct PolkitBinding {
     bool closed = false, status_pending = false;
 };
 
+struct KeyringBinding {
+    keyring::Connection connection;
+    keyring::WaitSet wait;
+    std::size_t offset = 0;
+    bool pending() const { return status_pending || (on_result >= 0 && bool(result)); }
+    void retain(keyring::Update update) {
+        status_pending |= update.status_changed;
+        if (update.result) result = std::make_shared<const keyring::Result>(std::move(*update.result));
+    }
+    std::shared_ptr<const keyring::Result> result;
+    int handle = LUA_NOREF, on_status = LUA_NOREF, on_result = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false, status_pending = false;
+};
+
 struct LogindBinding {
     logind::Connection connection;
     logind::WaitSet wait;
@@ -404,6 +420,7 @@ struct InvocationState {
     std::optional<AudioBinding> audio;
     std::optional<PowerBinding> power;
     std::optional<ConnectivityBinding> connectivity;
+    std::optional<KeyringBinding> keyring;
     std::optional<LogindBinding> logind;
     std::optional<PowerProfilesBinding> power_profiles;
     std::optional<BrightnessBinding> brightness;
@@ -522,6 +539,8 @@ void push_bus_event(lua_State* lua, const dbus::Event& event);
 void register_upower(lua_State* lua);
 void register_connectivity(lua_State* lua);
 int dispatch_connectivity(lua_State* lua, ConnectivityBinding& binding);
+void register_keyring(lua_State* lua);
+int dispatch_keyring(lua_State* lua, KeyringBinding& binding);
 void register_logind(lua_State* lua);
 void register_power_profiles(lua_State* lua);
 void register_brightness(lua_State* lua);

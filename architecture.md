@@ -23,11 +23,15 @@ connections, rendering, resource lifetimes and asynchronous work.
 - Logind owns session identities, power actions and inhibitor descriptors.
   Power profiles owns its daemon connection. Brightness owns device discovery
   and authorized writes. None requires another handle to be running.
-- Desktop entries use GIO for discovery, monitoring and asynchronous launch.
-  Launch completion reports submission, not application readiness.
+- Desktop entries use GIO for discovery and monitoring. Desktop and portal email
+  launches use a private, short-lived GIO helper. Launch completion reports
+  submission processing, not application readiness.
 - Notifications, tray watching, credential agents, Polkit and portals implement
   their standard provider protocols. Applications decide which process owns a
   provider and how its requests are presented.
+- Keyring operations use libsecret's asynchronous API against oo7. NetworkManager
+  get/save/delete requests expose private typed settings; Lua composes the two
+  handles and owns persistence and interaction policy.
 - Wayland surfaces, rendering, input, accessibility, clipboard transfers and
   capture belong to the GUI runtime. Applications own layout, appearance,
   history, save choices and workflows.
@@ -42,9 +46,13 @@ surfaces. Poll results carry generations so retired resources cannot consume
 stale readiness.
 
 Image decoding runs on a dedicated thread. Media encoding, file copying, MIME
-detection, desktop actions and CUPS calls run as bounded background jobs. These threads publish
+detection and CUPS calls run as bounded background jobs. These threads publish
 results and wake the event loop; they never enter Lua or mutate scenes. Queues,
 retained output and resident memory have explicit limits.
+
+Each keyring connection owns a GLib event-loop thread and reports readiness through
+an eventfd. Closing cancels without joining; callbacks retain only native state,
+bounded to eight contexts process-wide, including draining connections.
 
 Lua arguments and protocol messages are validated at ingestion. Internal
 consumers use the validated data. Callback delivery retains its owner and
@@ -88,14 +96,19 @@ communication and `--no-watch` for persistent entries.
 Shutdown stops admission, cancels disposable work and drains background jobs through
 the event loop. Recording finalizes admitted frames. Job inputs and wake
 descriptors remain alive until completion. A failed shutdown is reported through
-the process exit status. A running GIO desktop-action call cannot be interrupted;
-its cancellation suppresses delivery while teardown waits for the call to return.
+the process exit status. GIO desktop-action calls run in a process isolated from
+the invocation. Launch cancellation signals only
+the helper through its pidfd. A bounded shared child reaper owns cleanup without
+retaining invocation resources. Private reply descriptors close across application
+exec; application output and process exit are not launch acknowledgments.
 
 ## Build
 
 Every build includes the native and Lua libraries, GUI and desktop integrations.
-GUI startup requires the supported Wayland protocols; `--headless` runs without
-a display connection. CMake exports `hyprworks::hyprworks` and `hyprworks::lua`.
+GUI startup requires the toolkit's core Wayland protocols; capture, clipboard
+observation, focus grabs and other optional protocol features validate availability
+when used. `--headless` runs without a display connection. CMake exports
+`hyprworks::hyprworks` and `hyprworks::lua`.
 
 The retained checks include pre-rewrite API references and are not all compatible
 with this API. Live Wayland, capture and portal validation requires an isolated

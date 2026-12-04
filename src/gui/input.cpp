@@ -877,6 +877,7 @@ static int clipboard_snapshot(lua_State* lua) {
 
 static int on_clipboard(lua_State* lua) {
     auto& gui = gui_state(lua);
+    if (!lua_isnil(lua, 1) && !gui.data_control) throw std::runtime_error("background clipboard observation is unavailable");
     auto& clipboard = gui.clipboard;
     clipboard.pending = replace_callback(lua, 1, clipboard.callback, gui.owner.closing);
     clipboard.active = true;

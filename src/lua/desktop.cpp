@@ -116,7 +116,6 @@ int desktop_refresh(lua_State* lua) {
 int desktop_restart(lua_State* lua) {
     auto& binding = desktop_handle(lua, true);
     if (!binding.results.empty()) return operation_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
-    if (binding.entries.draining()) return operation_result(lua, std::unexpected(std::string("a desktop launch is still draining")));
     const auto result = binding.entries.start();
     binding.closed = false; ++binding.generation;
     binding.status_pending = true; binding.change_pending = result.has_value();
@@ -141,6 +140,7 @@ int desktop_close(lua_State* lua) {
 int desktop_launch(lua_State* lua) {
     const auto id = check_view(lua, 2);
     const auto action = lua_isnoneornil(lua, 4) ? std::string_view{} : check_view(lua, 4);
+    const auto token = lua_isnoneornil(lua, 5) ? std::string_view{} : check_view(lua, 5);
     std::array<std::string_view, 256> uris;
     std::size_t count = 0;
     if (!lua_isnoneornil(lua, 3)) {
@@ -154,7 +154,7 @@ int desktop_launch(lua_State* lua) {
     }
     auto& binding = desktop_handle(lua);
     if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
-    return request_result(lua, binding.entries.launch(id, std::span(uris).first(count), action));
+    return request_result(lua, binding.entries.launch(id, std::span(uris).first(count), action, token));
 }
 
 int desktop_cancel(lua_State* lua) {

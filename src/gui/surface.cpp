@@ -1235,6 +1235,7 @@ int popup_reposition(lua_State* lua) {
 
 int grab_focus(lua_State* lua) {
     auto& gui = gui_state(lua); const auto identity = handle(lua, 1, surface_type);
+    if (!gui.focus_grabs) throw std::runtime_error("compositor focus grabs are unavailable");
     auto& surface = live_surface(gui, identity);
     if (surface.parent) throw std::runtime_error("focus grabs belong to the root surface");
     if (surface.close_pending) throw std::runtime_error("surface is closing");

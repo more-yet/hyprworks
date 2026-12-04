@@ -1,4 +1,5 @@
 #include <hyprworks/host.hpp>
+#include "reaper.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -167,6 +168,10 @@ std::string executable_path(const std::string& program, const std::string& direc
 }
 
 }
+
+int detail::reserve_child() { return reaper().reserve(); }
+void detail::release_child(int& slot) noexcept { reaper().release(slot); }
+void detail::adopt_child(int slot, int pidfd) noexcept { reaper().adopt(slot, pidfd, -1, -1); }
 
 std::expected<void, std::string> Timer::start(std::chrono::milliseconds delay, bool repeat) {
     const auto now = Clock::now();

@@ -111,13 +111,6 @@ const Value* group(const Value& values, std::string_view name) {
     }
     return result;
 }
-void set_field(Value& values, std::string_view name, Value value) {
-    auto& fields = std::get<Body>(values.data);
-    const auto found = std::ranges::find_if(fields, [&](const auto& entry) { return string(items(entry)[0]) == name; });
-    Value entry{"{sv}", Body{text(std::string(name)), {"v", Body{std::move(value)}}}};
-    if (found == fields.end()) fields.push_back(std::move(entry));
-    else *found = std::move(entry);
-}
 void settings_budget(const Value& value, std::size_t& nodes, std::size_t& bytes, unsigned depth = 0) {
     if (++nodes > 2048) throw std::runtime_error("connection settings exceed 2048 values");
     if (depth > 32) throw std::runtime_error("connection settings exceed 32 container levels");
@@ -128,6 +121,15 @@ void settings_budget(const Value& value, std::size_t& nodes, std::size_t& bytes,
         bytes += text->size();
     } else if (const auto* body = std::get_if<Body>(&value.data))
         for (const auto& child : *body) settings_budget(child, nodes, bytes, depth + 1);
+}
+void wipe(Value& value) noexcept {
+    if (auto* text = std::get_if<std::string>(&value.data)) {
+        volatile char* data = text->data();
+        for (std::size_t i = 0; i < text->size(); ++i) data[i] = 0;
+        text->clear();
+    } else if (auto* body = std::get_if<Body>(&value.data)) {
+        for (auto& child : *body) wipe(child);
+    }
 }
 Profile read_profile(Object object, const Value& settings) {
     std::size_t nodes = 0, bytes = 0;
@@ -162,7 +164,7 @@ template<class T> const T& object(const std::vector<T>& objects, const Ids& ids,
 }
 const char* service_name(Service service) { return service == Service::network ? nm : bluez; }
 const char* cancelled(Service service) {
-    return service == Service::network ? "org.freedesktop.NetworkManager.SecretAgent.Error.UserCanceled" : "org.bluez.Error.Canceled";
+    return service == Service::network ? "org.freedesktop.NetworkManager.SecretAgent.Error.AgentCanceled" : "org.bluez.Error.Canceled";
 }
 
 }
@@ -193,8 +195,13 @@ struct Connection::State {
     struct Pending {
         Request request;
         std::uint64_t call = 0;
-        std::string path;
+        std::string path, owner;
+        Value settings;
         Clock::time_point deadline;
+        Pending() = default;
+        Pending(Pending&&) noexcept = default;
+        Pending& operator=(Pending&&) noexcept = default;
+        ~Pending() { wipe(settings); }
     };
     struct Discovery : Object {
         std::uint64_t stop = 0;
@@ -265,6 +272,7 @@ struct Connection::State {
     void retire(std::size_t index, bool reply = true) {
         auto& pending = requests[index];
         if (reply && pending.call) (void)bus.error(pending.call, cancelled(pending.request.service), "Request cancelled");
+        wipe(pending.settings);
         requests.erase(requests.begin() + static_cast<std::ptrdiff_t>(index));
         changed = true;
     }
@@ -395,8 +403,8 @@ struct Connection::State {
         changed = true;
     }
     void reconcile_network();
-    void event(const dbus::Event& event);
-    void agent_method(const dbus::Event& event);
+    void event(dbus::Event& event);
+    void agent_method(dbus::Event& event);
     void complete(const dbus::Event& event, std::size_t index);
     void advance();
 };
@@ -604,10 +612,11 @@ void Connection::State::complete(const dbus::Event& event, std::size_t index) {
     actions.erase(actions.begin() + static_cast<std::ptrdiff_t>(index));
 }
 
-void Connection::State::event(const dbus::Event& event) {
+void Connection::State::event(dbus::Event& event) {
     if (event.kind == dbus::EventKind::method) {
         try { agent_method(event); }
         catch (const std::exception& error) { (void)bus.error(event.id, "org.freedesktop.DBus.Error.InvalidArgs", error.what()); }
+        if (event.interface == secret_interface) for (auto& argument : event.arguments) wipe(argument);
         return;
     }
     if (event.kind == dbus::EventKind::expired || event.kind == dbus::EventKind::peer_gone) {
@@ -825,7 +834,7 @@ Update Connection::dispatch(const WaitSet& ready) {
         auto update = state.bus.dispatch(wait);
         state.status = state.bus.status();
         if (state.status.phase == dbus::Phase::failed) throw std::runtime_error(state.status.error);
-        for (const auto& event : update.events) state.event(event);
+        for (auto& event : update.events) state.event(event);
         if (state.status.phase == dbus::Phase::ready) state.advance();
         state.publish();
     } catch (const std::exception& error) {
@@ -850,19 +859,20 @@ void Connection::refresh() {
     }
 }
 
-void Connection::State::agent_method(const dbus::Event& event) {
+void Connection::State::agent_method(dbus::Event& event) {
     const auto service = event.interface == secret_interface ? Service::network : Service::bluetooth;
     auto& peer = daemon(service);
     if (peer.owner.empty() || event.sender != peer.owner) {
         require(bus.error(event.id, "org.freedesktop.DBus.Error.AccessDenied", "Unexpected connectivity agent caller"));
         return;
     }
-    const auto& args = event.arguments;
+    auto& args = event.arguments;
     if (event.member == "Release" || event.member == "Cancel" || event.member == "CancelGetSecrets") {
         for (std::size_t i = requests.size(); i-- > 0;) {
             const auto& request = requests[i];
             if (request.request.service == service && (event.member != "CancelGetSecrets" ||
-                (request.path == string(args[0]) && request.request.setting == string(args[1])))) retire(i);
+                (request.request.kind == RequestKind::secrets && request.path == string(args[0]) &&
+                 request.request.setting == string(args[1])))) retire(i);
         }
         if (event.member == "Release") {
             peer.wanted_agent = false; service_status(service).agent = false; changed = true;
@@ -873,60 +883,58 @@ void Connection::State::agent_method(const dbus::Event& event) {
         require(bus.reply(event.id, {}));
         return;
     }
-    if (event.member == "DeleteSecrets") { require(bus.reply(event.id, {})); return; }
-    if (event.member == "SaveSecrets") {
-        require(bus.error(event.id, "org.freedesktop.NetworkManager.SecretAgent.Error.Failed", "Store credentials through NetworkManager"));
-        return;
-    }
     if (!peer.wanted_agent) {
         require(bus.error(event.id, service == Service::network ? "org.freedesktop.NetworkManager.SecretAgent.Error.NoSecrets" :
             "org.bluez.Error.Rejected", "Connectivity agent is unavailable"));
         return;
     }
     Pending pending;
-    pending.call = event.id;
+    pending.call = event.id; pending.owner = event.sender;
     Action* interaction = nullptr;
     auto& request = pending.request;
     request.id = allocate_id(); request.service = service;
     if (service == Service::network) {
-        request.flags = static_cast<std::uint32_t>(std::get<std::uint64_t>(args[4].data));
-        if (!(request.flags & 1)) {
-            require(bus.error(event.id, "org.freedesktop.NetworkManager.SecretAgent.Error.NoSecrets", "Interaction is required"));
-            return;
+        if (event.member == "GetSecrets") {
+            signature(args, "a{sa{sv}}osasu");
+            request.kind = RequestKind::secrets;
+        } else if (event.member == "SaveSecrets") {
+            signature(args, "a{sa{sv}}o");
+            request.kind = RequestKind::save_secrets;
+        } else if (event.member == "DeleteSecrets") {
+            signature(args, "a{sa{sv}}o");
+            request.kind = RequestKind::delete_secrets;
+        } else throw std::runtime_error("unsupported NetworkManager agent method");
+        pending.settings = std::move(args[0]);
+        std::size_t nodes = 0, bytes = 0;
+        settings_budget(pending.settings, nodes, bytes);
+        pending.path = string(args[1]);
+        bounded_text(pending.path, 1024);
+        if (request.kind == RequestKind::secrets) {
+            request.setting = string(args[2]);
+            bounded_text(request.setting, 255);
+            request.flags = static_cast<std::uint32_t>(std::get<std::uint64_t>(args[4].data));
+            settings_budget(args[3], nodes, bytes);
+            for (const auto& hint : items(args[3])) request.hints.push_back(string(hint));
         }
-        pending.path = string(args[1]); request.setting = string(args[2]);
-        bounded_text(pending.path, 1024); bounded_text(request.setting, 255);
-        if (const auto* connection = group(args[0], "connection")) {
+        if (const auto* connection = group(pending.settings, "connection")) {
             request.name = text_field(*connection, "id"); request.uuid = text_field(*connection, "uuid");
         }
         if (const auto saved = profiles.find(pending.path); saved != profiles.end() && saved->second.profile.uuid != request.uuid)
             throw std::runtime_error("credential request profile identity changed");
-        if (std::ranges::any_of(actions, [&](const auto& action) {
-            return action.service == service && action.stage == Stage::retiring && action.uuid == request.uuid;
-        })) {
-            require(bus.error(event.id, cancelled(service), "Activation is retiring"));
-            return;
-        }
-        const auto found = std::ranges::find_if(actions, [&](const auto& action) {
-            return action.service == service && action.interactive() && action.stage != Stage::retiring &&
-                !request.uuid.empty() && action.uuid == request.uuid &&
-                (action.profile.empty() || action.profile == pending.path);
-        });
-        if (found != actions.end()) interaction = &*found;
-        else if (request.uuid.empty() || pending.path.empty())
-            throw std::runtime_error("external credential request lacks connection identity");
-        const auto* setting = group(args[0], request.setting);
-        if (!setting) throw std::runtime_error("credential request lacks the requested setting");
-        if (request.setting == "802-11-wireless-security") {
-            const auto method = text_field(*setting, "key-mgmt");
-            if (method == "wpa-psk" || method == "sae") request.fields.push_back("psk");
-        } else if (request.setting == "802-1x") {
-            const auto eap = string_fields(*setting, "eap");
-            request.fields.push_back(!eap.empty() && eap.front() == "tls" ? "private-key-password" : "password");
-        }
-        if (request.fields.empty()) {
-            require(bus.error(event.id, "org.freedesktop.NetworkManager.SecretAgent.Error.NoSecrets", "Unsupported credential setting"));
-            return;
+        if (request.uuid.empty() || pending.path.empty())
+            throw std::runtime_error("credential request lacks connection identity");
+        if (request.kind == RequestKind::secrets) {
+            if (std::ranges::any_of(actions, [&](const auto& action) {
+                return action.service == service && action.stage == Stage::retiring && action.uuid == request.uuid;
+            })) {
+                require(bus.error(event.id, cancelled(service), "Activation is retiring"));
+                return;
+            }
+            const auto found = std::ranges::find_if(actions, [&](const auto& action) {
+                return action.service == service && action.interactive() && action.stage != Stage::retiring &&
+                    action.uuid == request.uuid && (action.profile.empty() || action.profile == pending.path);
+            });
+            if (found != actions.end()) interaction = &*found;
         }
     } else {
         pending.path = string(args[0]);
@@ -963,7 +971,8 @@ void Connection::State::agent_method(const dbus::Event& event) {
     if (interaction) request.object = interaction->object.id;
     pending.deadline = interaction ? interaction->deadline : Clock::now() + 120s;
     const auto matches = [&](const Pending& old) {
-        return old.request.service == service && old.path == pending.path && old.request.setting == request.setting;
+        return old.request.service == service && old.path == pending.path && old.request.setting == request.setting &&
+            (service == Service::bluetooth || (request.kind == RequestKind::secrets && old.request.kind == RequestKind::secrets));
     };
     if (Clock::now() >= pending.deadline) {
         require(bus.error(event.id, cancelled(service), "Connectivity interaction expired"));
@@ -1008,18 +1017,24 @@ std::expected<void, std::string> Connection::respond(std::uint64_t id, const Ans
             state.retire(index);
             throw std::runtime_error("connectivity request expired");
         }
-        if (!answer.accept) { state.retire(index); return; }
+        const auto& peer = state.daemon(found->request.service);
+        if (!peer.wanted_agent || peer.owner != found->owner) {
+            state.retire(index);
+            throw std::runtime_error("connectivity agent changed");
+        }
+        if (!answer.accept) {
+            if (found->call) require(state.bus.error(found->call, found->request.service == Service::network ?
+                "org.freedesktop.NetworkManager.SecretAgent.Error.UserCanceled" : "org.bluez.Error.Canceled", "Request cancelled"));
+            state.retire(index, false);
+            return;
+        }
         Body reply;
         const auto& request = found->request;
         if (request.kind == RequestKind::secrets) {
-            auto secrets = dictionary({});
-            for (const auto& key : request.fields) {
-                const auto field = std::ranges::find(answer.secrets, key, &std::pair<std::string, std::string>::first);
-                if (field == answer.secrets.end() || field->second.empty()) throw std::runtime_error("complete the requested credentials");
-                bounded_text(field->second);
-                set_field(secrets, key, text(field->second));
-            }
-            reply.push_back({"a{sa{sv}}", Body{{"{sa{sv}}", Body{text(request.setting), std::move(secrets)}}}});
+            if (answer.secrets.signature != "a{sa{sv}}") throw std::runtime_error("expected typed NetworkManager secrets");
+            std::size_t nodes = 0, bytes = 0;
+            settings_budget(answer.secrets, nodes, bytes);
+            reply.push_back(answer.secrets);
         } else if (request.kind == RequestKind::pin) {
             if (answer.value.empty() || answer.value.size() > 16 ||
                 std::ranges::any_of(answer.value, [](unsigned char c) { return c < 32 || c > 126; }))
@@ -1035,6 +1050,19 @@ std::expected<void, std::string> Connection::respond(std::uint64_t id, const Ans
         }
         if (found->call) require(state.bus.reply(found->call, reply));
         state.retire(index, false);
+    });
+}
+
+std::expected<dbus::Value, std::string> Connection::request_settings(std::uint64_t id) const {
+    return attempt([&] {
+        auto& state = *state_;
+        const auto found = std::ranges::find_if(state.requests, [&](const auto& pending) { return pending.request.id == id; });
+        if (found == state.requests.end()) throw std::runtime_error("connectivity request is stale");
+        if (found->request.service != Service::network) throw std::runtime_error("request has no NetworkManager settings");
+        if (Clock::now() >= found->deadline) throw std::runtime_error("connectivity request expired");
+        const auto& peer = state.daemon(Service::network);
+        if (!peer.wanted_agent || peer.owner != found->owner) throw std::runtime_error("connectivity agent changed");
+        return found->settings;
     });
 }
 

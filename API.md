@@ -143,17 +143,23 @@ and is an empty string when absent. Metadata changes update the snapshot revisio
 Discovery and monitoring use GIO. Entries are sorted by desktop ID and retain
 non-visible metadata; applications choose visibility filtering and ranking.
 
-`entries:launch(id, uris, action)` returns an asynchronous action ID. Omit
+`entries:launch(id, uris, action, activation_token)` returns an asynchronous action ID. Omit
 `action` for a normal launch with up to 256 URIs. A desktop action accepts no URIs.
 `entries:on_result(callback)` delivers `(entries, result)` using the action-result
 contract. Acknowledgment means GIO completed launch submission, not that a window
 appeared. Desktop actions cannot report execution success through GIO's void API.
+The optional token comes from `surface:activation_token`; it is forwarded as
+`XDG_ACTIVATION_TOKEN` for spawned applications and `activation-token` for D-Bus
+application activation.
 
 Only one launch or undelivered result is admitted. `cancel(id)` requests
 cancellation; it cannot undo a submitted launch. `close()` returns an outstanding
-result or `nil`. Native embedders continue polling while `draining()` is true.
-The five-second deadline requests cancellation, but a running GIO desktop-action
-call must finish before its resources can be released.
+result or `nil`. Launches run in the installed private `hyprworks-launch` helper,
+not in an invocation thread. The five-second deadline or cancellation terminates
+only the helper; its reaping does not retain the invocation. The helper has an
+independent ten-second expiry. The parent authorizes submission after helper
+setup; `may_have_executed` is false before authorization and conservatively true
+afterward. A missing reply or helper exit alone is never acknowledgment.
 
 ### Content types
 
@@ -272,24 +278,93 @@ credentials match the profile UUID supplied before submission.
 Each request contains `id`, `interaction`, `service`, `kind`, device `object` and
 `name`. Kinds are:
 
-- `secrets`: `setting`, profile `uuid`, NetworkManager `flags` and required
-  credential names in `fields`.
+- `secrets`: `setting`, profile `uuid`, NetworkManager `flags` and the daemon's
+  unmodified `hints`. Requests without `ALLOW_INTERACTION` still reach the
+  application for noninteractive keyring lookup.
+- `save_secrets`, `delete_secrets`: profile `uuid`; complete storage work before
+  acknowledging the request.
 - `pin`, `passkey`: request a PIN or numeric passkey.
 - `confirmation`: confirm the numeric `passkey`.
 - `authorization`, `service`: authorize pairing or the service in `uuid`.
 - `display_pin`, `display_passkey`: display `value`, or `passkey` and `entered`.
 
 Respond with `respond(id, {accept = false})` to reject or dismiss, or
-`{accept = true, secrets = {psk = "..."}}` for credentials,
+`{accept = true, secrets = settings}` for credentials, where `settings` is a typed
+`a{sa{sv}}` table, for example
+`{["802-11-wireless-security"] = {psk = {signature = "s", value = "..."}}}`,
 `{accept = true, value = "123456"}` for PIN/passkey input, and
-`{accept = true}` for confirmation. Passkeys use up to six digits; display them
+`{accept = true}` for confirmation or successful save/delete work.
+Passkeys use up to six digits; display them
 with leading zeroes. Display requests acknowledge the daemon immediately and
 remain available for presentation.
+
+`request_settings(id)` returns the authenticated request's complete typed
+NetworkManager settings. Unlike `profile_settings`, these may contain secrets.
+They are retained privately until retirement, not copied into recurring
+snapshots. VPN dictionaries and binary credentials retain their backend types.
+The application chooses which agent-owned secrets to store in oo7 and honors
+NetworkManager secret flags; Hyprworks does not persist them automatically.
+Do not prompt or unlock a keyring interactively when the request forbids it.
 
 Responses validate before completing once. Interaction completion, cancellation,
 expiry and object or daemon departure retire requests. Interactions last up to two
 minutes; prompts share that deadline. Each connection bounds retained operations
 and results to 16 and agent requests to eight.
+Save/delete requests are independent; `CancelGetSecrets` retires only matching
+GetSecrets requests. Automatic retirement uses `AgentCanceled`; explicit rejection
+uses `UserCanceled`, so capacity limits or expiry do not masquerade as a user
+decision. Native request-owned secret strings are wiped on retirement;
+transport copies and strings returned to Lua are not guaranteed to be erased.
+
+### Keyring
+
+`hw.keyring()` opens an asynchronous connection to oo7's standard Secret Service
+through libsecret. It works in headless entries and does not open connectivity or
+choose a credential-storage policy.
+
+| Method | Operation |
+|---|---|
+| `status()` | Connection phase (`connecting`, `ready`, `failed`, `closed`) and error |
+| `on_status(callback)` | Deliver `(keyring)` when connection status changes |
+| `on_result(callback)` | Deliver `(keyring, result)` for an admitted operation |
+| `lookup(attributes, options)` | Find a matching secret; noninteractive by default |
+| `store(attributes, secret, label, options)` | Store or replace a matching item |
+| `remove(attributes, options)` | Delete matching unlocked items across collections |
+| `cancel(id)` | Cancel local waiting; cannot undo a remote mutation |
+| `close()` | Retire callbacks and cancel work; return result metadata or `nil` |
+| `restart()` | Reconnect after outstanding native work has drained |
+
+Operations return an action ID or `nil, error`. Attributes are a nonempty table of
+UTF-8 string keys and values; they are lookup metadata, not secret storage.
+Use application-specific attributes to avoid
+matching another application's items. There is no automatic NetworkManager
+mapping, serialization, cache or persistence.
+
+Options accept `timeout_ms` from 1 to 120000 (default 30000). Lookup accepts
+`unlock` (default `false`). Store accepts `content_type` (default
+`application/octet-stream`) and `collection` (default `default`, a collection
+alias or object path). Store can invoke Secret Service unlocking or collection
+creation; only lookup guarantees noninteractive access when `unlock=false`.
+
+Results use the action-result contract. A successful lookup has `found=false`
+when absent, or `found=true`, `locked=false`, `secret` and `content_type` when
+available. `secret` is a binary Lua string, including an empty string for a
+present empty secret. A matching locked item yields a rejected result with
+`found=true`, `locked=true`, not an absent or empty secret. Lookup returns one
+matching item; it does not enumerate the keyring. Remove's `found` reports whether
+an unlocked matching item was removed, not whether locked matches exist.
+
+One active operation or undelivered result is admitted per handle. The limits are
+32 attributes, 16 KiB aggregate attribute data and 1 MiB secret data. Secret
+Service owner replacement fails the connection; restart explicitly rather than
+replaying mutations. Closing never returns secret bytes or waits for callbacks.
+Cancelled callbacks retain native state only, with at most eight contexts
+process-wide, including contexts still draining after close.
+
+Native secret values use libsecret ownership and secure-memory cleanup. Lua
+strings and transport copies cannot be reliably wiped. Do not log result secrets
+or retain them in recurring application snapshots. Secret portal support is
+provided by oo7's existing backend, not by this handle.
 
 ### Logind, power profiles and brightness
 
@@ -551,8 +626,9 @@ Native request closure and deadlines also retire identities. Up to 16 dialogs
 may be retained; pending portal requests generally expire after three minutes.
 
 `close()` and Lua `<close>` remove the callback immediately, release protocol
-ownership, and cancel outstanding work. Native owners remain alive while email
-callbacks, print jobs and screenshot copies drain through the event loop.
+ownership, and cancel outstanding work. Native owners remain alive while print
+jobs and screenshot copies drain through the event loop. Email helpers are
+cancelled and reaped independently of the portal.
 Opening another backend in the same invocation is rejected until that drain
 completes. Closed handles cannot be reused, and old callbacks cannot reach a
 replacement handle. Consume any needed action results before closing.
@@ -719,8 +795,9 @@ with a default action and up to three buttons each.
   recipients, subject and body. Nonempty `attachments` or `attachment_fds` lists
   are rejected with `org.freedesktop.portal.Error.NotSupported`; empty lists are
   accepted. Mailto parameters do not provide portable attachment support.
-  Four launches may be outstanding; cancellation drains native callbacks before
-  releasing their owners.
+   Four launches may be outstanding. Each uses the private launch helper and
+   desktop-launch timeout/activation rules; cancellation does not retain the
+   portal or wait for the launched application.
 - Print dialogs (`print`) expose `settings`, `page-setup`, `printers`, `prepare`
   and `phase` (`loading`, `choosing`, `printing`) in typed options. Accepted results
   provide `settings` and `page-setup`, each a variant with signature `a{sv}` and
@@ -827,7 +904,8 @@ Errors are delivered as `callback(nil, reason)`.
 #### Background clipboard and primary selection
 
 `hw.on_clipboard(callback)` attaches background devices and delivers selection
-snapshots across the desktop. Passing `nil` removes the callback.
+snapshots across the desktop. It reports an error when background clipboard
+control is unavailable. Passing `nil` removes the callback.
 
 `hw.clipboard_snapshot()` returns `seats`. Seats contain `id`,
 `background`, `primary_available`, and `clipboard`/`primary` records with a

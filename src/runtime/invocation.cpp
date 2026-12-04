@@ -22,6 +22,7 @@ void active_connections(InvocationState& state, Visit visit) {
     for (auto& b : state.buses) if (b) visit(*b, b->connection);
     if (auto& b = state.power; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.connectivity; b && !b->closed) visit(*b, b->connection);
+    if (auto& b = state.keyring; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.logind; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.power_profiles; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.brightness; b && !b->closed) visit(*b, b->connection);
@@ -31,7 +32,7 @@ void active_connections(InvocationState& state, Visit visit) {
     if (auto& b = state.tray; b && !b->closed) visit(*b, b->connection);
     for (auto& b : state.menus) if (b) visit(*b, b->connection);
     if (auto& b = state.shortcuts; b && !b->closed) visit(*b, b->connection);
-    if (auto& b = state.desktop; b && (!b->closed || b->entries.draining())) visit(*b, b->entries);
+    if (auto& b = state.desktop; b && !b->closed) visit(*b, b->entries);
     if (auto& b = state.polkit; b && !b->closed) visit(*b, b->agent);
 }
 
@@ -110,6 +111,7 @@ int open_module(lua_State* lua) {
     lua_setfield(lua, -2, "hyprland");
     register_upower(lua);
     register_connectivity(lua);
+    register_keyring(lua);
     register_logind(lua);
     register_power_profiles(lua);
     register_brightness(lua);
@@ -247,6 +249,7 @@ void Invocation::close() noexcept {
     state.timezone_watch.stop();
     state.clock_pending = false;
     active_connections(state, [](auto& binding, auto& connection) { binding.closed = true; connection.stop(); });
+    if (state.keyring) state.keyring->result.reset();
     for (auto& timer : state.timers) if (timer) timer->timer.stop();
     for (auto& process : state.processes) if (process) {
         try { (void)process->process.cancel(); } catch (...) {}
@@ -257,18 +260,12 @@ void Invocation::close() noexcept {
     for (;;) {
         bool drained = !state.gui || advance_gui_shutdown(*state.gui);
         for (auto& binding : state.mime_jobs) if (binding) drained &= binding->job.done();
-        std::array<pollfd, 17 + 4 * ProcessBinding::limit> fds{};
+        std::array<pollfd, 1 + 4 * ProcessBinding::limit> fds{};
         std::size_t count = 1;
         fds[0] = {state.wake_fd, POLLIN, 0};
         for (auto& binding : state.processes) if (binding && binding->process.running()) {
             drained = false;
             binding->wait = binding->process.prepare_wait();
-            binding->offset = count;
-            for (const auto& fd : binding->wait.fds) fds[count++] = fd;
-        }
-        if (auto& binding = state.desktop; binding && binding->entries.draining()) {
-            drained = false;
-            binding->wait = binding->entries.prepare_wait();
             binding->offset = count;
             for (const auto& fd : binding->wait.fds) fds[count++] = fd;
         }
@@ -282,11 +279,6 @@ void Invocation::close() noexcept {
             for (std::size_t i = 0; i < binding->wait.fds.size(); ++i)
                 binding->wait.fds[i].revents = fds[binding->offset + i].revents;
             try { (void)binding->process.dispatch(binding->wait); } catch (...) {}
-        }
-        if (auto& binding = state.desktop; binding && binding->entries.draining()) {
-            for (std::size_t i = 0; i < binding->wait.fds.size(); ++i)
-                binding->wait.fds[i].revents = fds[binding->offset + i].revents;
-            (void)binding->entries.dispatch(binding->wait);
         }
     }
     for (auto& binding : state.mime_jobs) binding.reset();
@@ -306,6 +298,7 @@ void Invocation::close() noexcept {
     state.audio.reset();
     state.power.reset();
     state.connectivity.reset();
+    state.keyring.reset();
     state.logind.reset();
     state.power_profiles.reset();
     state.brightness.reset();
@@ -493,6 +486,8 @@ void Invocation::dispatch() {
         status = deliver_observer(state.lua, *state.power);
     if (status >= 0 && state.connectivity)
         status = dispatch_connectivity(state.lua, *state.connectivity);
+    if (status >= 0 && state.keyring)
+        status = dispatch_keyring(state.lua, *state.keyring);
     if (status >= 0 && state.logind)
         status = deliver_results(state.lua, *state.logind, push_action_result);
     if (status >= 0 && state.power_profiles)

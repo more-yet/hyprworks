@@ -79,13 +79,13 @@ struct Bluetooth {
     std::vector<BluetoothDevice> devices;
     bool operator==(const Bluetooth&) const = default;
 };
-enum class RequestKind { secrets, pin, passkey, confirmation, authorization, service, display_pin, display_passkey };
+enum class RequestKind { secrets, pin, passkey, confirmation, authorization, service, display_pin, display_passkey, save_secrets, delete_secrets };
 struct Request {
     std::uint64_t id = 0, interaction = 0, object = 0;
     Service service = Service::network;
     RequestKind kind = RequestKind::secrets;
     std::string name, setting, uuid, value;
-    std::vector<std::string> fields;
+    std::vector<std::string> hints;
     std::uint32_t flags = 0, passkey = 0;
     std::uint16_t entered = 0;
     bool operator==(const Request&) const = default;
@@ -107,7 +107,7 @@ struct Snapshot {
 struct Answer {
     bool accept = true;
     std::string value;
-    std::vector<std::pair<std::string, std::string>> secrets;
+    dbus::Value secrets;
 };
 struct Result : ActionResult {
     std::string path;
@@ -139,6 +139,7 @@ public:
     Update dispatch(const WaitSet& ready);
     void refresh();
     std::expected<void, std::string> agent(Service service, bool enabled);
+    std::expected<dbus::Value, std::string> request_settings(std::uint64_t request) const;
     std::expected<void, std::string> respond(std::uint64_t request, const Answer& answer);
     std::expected<void, std::string> cancel(std::uint64_t action);
     std::expected<std::uint64_t, std::string> set_networking(bool enabled);

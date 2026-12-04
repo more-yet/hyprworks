@@ -1,4 +1,5 @@
 #include <hyprworks/desktop.hpp>
+#include "launch.hpp"
 #include <gio/gdesktopappinfo.h>
 #include <algorithm>
 #include <array>
@@ -40,20 +41,10 @@ std::vector<std::string> copy_list(const char* const* values, std::size_t& bytes
 }
 
 struct DesktopEntries::State {
-    enum class Cancellation { none, requested, timeout };
     struct Launch {
-        std::uint64_t id = 0, owner = 0;
-        App app{nullptr, g_object_unref};
-        std::string action;
-        std::vector<std::string> uris;
-        std::unique_ptr<GList, decltype(&g_list_free)> arguments{nullptr, g_list_free};
-        std::unique_ptr<GCancellable, decltype(&g_object_unref)> cancel{g_cancellable_new(), g_object_unref};
-        std::unique_ptr<GDBusConnection, decltype(&g_object_unref)> bus{nullptr, g_object_unref};
-        GError* error = nullptr;
-        std::optional<Clock::time_point> deadline;
-        Cancellation cancellation = Cancellation::none;
-        bool submitted = false, done = false, success = false;
-        ~Launch() { if (error) g_error_free(error); }
+        std::uint64_t id = 0;
+        native::LaunchJob job;
+        native::LaunchWait wait;
     };
 
     GMainContext* context = g_main_context_new();
@@ -61,14 +52,13 @@ struct DesktopEntries::State {
     gulong monitor_handler = 0;
     std::array<GPollFD, 16> polls{};
     int priority = 0, poll_count = 0;
-    std::vector<App> apps;
     std::shared_ptr<const Snapshot> snapshot;
     Status status;
     bool status_pending = false, change_pending = false;
     std::optional<Clock::time_point> refresh_at;
     std::unique_ptr<Launch> launch;
     std::optional<ActionResult> result;
-    std::uint64_t generation = 0, owner = 0, revision = 0, next_action = 0;
+    std::uint64_t generation = 0, revision = 0, next_action = 0;
 
     ~State() {
         release_monitor();
@@ -80,7 +70,6 @@ struct DesktopEntries::State {
             g_signal_handler_disconnect(monitor, monitor_handler);
             g_clear_object(&monitor);
         }
-        apps.clear();
         refresh_at.reset();
     }
 
@@ -153,7 +142,6 @@ struct DesktopEntries::State {
             ++revision;
             change_pending = true;
         }
-        apps = std::move(next_apps);
         refresh_at.reset();
     }
 
@@ -162,85 +150,14 @@ struct DesktopEntries::State {
         status = {Phase::failed, error};
         status_pending = true;
     }
-
-    static void uris_launched(GObject* object, GAsyncResult* result, void* data) noexcept {
-        const std::unique_ptr<std::shared_ptr<State>> retained(static_cast<std::shared_ptr<State>*>(data));
-        auto& launch = *(*retained)->launch;
-        launch.success = g_app_info_launch_uris_finish(G_APP_INFO(object), result, &launch.error);
-        launch.done = true;
-    }
-
-    static void action_flushed(GObject* object, GAsyncResult* result, void* data) noexcept {
-        const std::unique_ptr<std::shared_ptr<State>> retained(static_cast<std::shared_ptr<State>*>(data));
-        auto& launch = *(*retained)->launch;
-        launch.success = g_dbus_connection_flush_finish(G_DBUS_CONNECTION(object), result, &launch.error);
-        launch.done = true;
-    }
-
-    static void action_submitted(GObject*, GAsyncResult* result, void* data) noexcept {
-        std::unique_ptr<std::shared_ptr<State>> retained(static_cast<std::shared_ptr<State>*>(data));
-        auto& launch = *(*retained)->launch;
-        launch.success = g_task_propagate_boolean(G_TASK(result), &launch.error);
-        if (launch.success && launch.bus) {
-            g_dbus_connection_flush(launch.bus.get(), launch.cancel.get(), action_flushed, retained.release());
-        } else {
-            launch.done = true;
-        }
-    }
-
-    static void action_bus_ready(GObject*, GAsyncResult* result, void* data) noexcept {
-        std::unique_ptr<std::shared_ptr<State>> retained(static_cast<std::shared_ptr<State>*>(data));
-        auto& launch = *(*retained)->launch;
-        launch.bus.reset(g_bus_get_finish(result, nullptr));
-        if (g_cancellable_is_cancelled(launch.cancel.get())) {
-            launch.done = true;
-            return;
-        }
-        auto* task = g_task_new(launch.app.get(), launch.cancel.get(), action_submitted, retained.release());
-        g_task_set_task_data(task, &launch, nullptr);
-        g_task_set_return_on_cancel(task, false);
-        launch.submitted = true;
-        g_task_run_in_thread(task, [](GTask* task, void*, void* data, GCancellable* cancel) {
-            auto& launch = *static_cast<Launch*>(data);
-            if (g_task_return_error_if_cancelled(task)) return;
-            g_desktop_app_info_launch_action(G_DESKTOP_APP_INFO(launch.app.get()), launch.action.c_str(), nullptr);
-            g_task_return_boolean(task, !g_cancellable_is_cancelled(cancel));
-        });
-        g_object_unref(task);
-    }
-
-    void complete() {
-        if (!launch || !launch->done) return;
-        if (launch->owner == owner) {
-            ActionResult completed{launch->id, ActionOutcome::acknowledged, launch->submitted, {}};
-            if (launch->cancellation == Cancellation::requested) {
-                completed.outcome = ActionOutcome::cancelled;
-            } else if (launch->cancellation == Cancellation::timeout) {
-                completed.outcome = ActionOutcome::failed;
-                completed.error = "desktop launch timed out";
-            } else if (!launch->success) {
-                completed.outcome = ActionOutcome::failed;
-                const auto* message = launch->error ? launch->error->message : "desktop launch failed";
-                completed.error.assign(message, strnlen(message, 65536));
-            }
-            result = std::move(completed);
-        }
-        launch.reset();
-    }
 };
 
-DesktopEntries::DesktopEntries() : state_(std::make_shared<State>()) {}
-DesktopEntries::~DesktopEntries() {
-    stop();
-    const ContextScope scope(state_->context);
-    while (state_->launch && !state_->launch->done)
-        g_main_context_iteration(state_->context, true);
-    state_->launch.reset();
-}
+DesktopEntries::DesktopEntries() : state_(std::make_unique<State>()) {}
+DesktopEntries::~DesktopEntries() { stop(); }
 
 std::expected<void, std::string> DesktopEntries::start() {
     auto& state = *state_;
-    if (state.launch) return std::unexpected("a desktop launch is still draining");
+    if (state.launch) return std::unexpected("a desktop launch is pending");
     if (state.result) return std::unexpected("a desktop launch result awaits delivery");
     stop();
     try {
@@ -263,12 +180,10 @@ std::expected<void, std::string> DesktopEntries::start() {
 std::optional<ActionResult> DesktopEntries::stop() noexcept {
     auto& state = *state_;
     auto result = std::exchange(state.result, {});
-    if (state.launch && state.launch->owner == state.owner) {
-        if (!result) result = ActionResult{state.launch->id, ActionOutcome::cancelled, state.launch->submitted, {}};
-        g_cancellable_cancel(state.launch->cancel.get());
-        state.launch->deadline.reset();
+    if (state.launch) {
+        if (!result) result = ActionResult{state.launch->id, ActionOutcome::cancelled, state.launch->job.may_have_executed(), {}};
+        state.launch.reset();
     }
-    ++state.owner;
     ++state.generation;
     state.release_monitor();
     state.status = {};
@@ -277,7 +192,6 @@ std::optional<ActionResult> DesktopEntries::stop() noexcept {
     return result;
 }
 
-bool DesktopEntries::draining() const noexcept { return bool(state_->launch); }
 void DesktopEntries::refresh() { if (state_->monitor) state_->refresh_at = Clock::time_point::min(); }
 const Status& DesktopEntries::status() const noexcept { return state_->status; }
 std::shared_ptr<const Snapshot> DesktopEntries::snapshot() const noexcept { return state_->snapshot; }
@@ -287,45 +201,56 @@ WaitSet DesktopEntries::prepare_wait() {
     WaitSet wait;
     wait.generation = ++state.generation;
     wait.deadline = state.refresh_at;
-    if (state.launch && state.launch->deadline && (!wait.deadline || *state.launch->deadline < *wait.deadline))
-        wait.deadline = state.launch->deadline;
     const ContextScope scope(state.context);
     const bool ready = g_main_context_prepare(state.context, &state.priority);
     int timeout = -1;
     state.poll_count = g_main_context_query(state.context, state.priority, &timeout, state.polls.data(), static_cast<int>(state.polls.size()));
     if (state.poll_count > static_cast<int>(state.polls.size())) throw std::runtime_error("desktop GLib descriptor limit exceeded (16)");
-    wait.fds.reserve(static_cast<std::size_t>(state.poll_count));
+    wait.fds.reserve(static_cast<std::size_t>(state.poll_count) + 2);
     for (int i = 0; i < state.poll_count; ++i) {
         const auto& fd = state.polls[static_cast<std::size_t>(i)];
         wait.fds.push_back({fd.fd, static_cast<short>(fd.events), 0});
+    }
+    if (state.launch) {
+        state.launch->wait = state.launch->job.prepare_wait();
+        for (const auto& fd : state.launch->wait.fds) wait.fds.push_back(fd);
+        const auto deadline = state.launch->wait.deadline;
+        if (deadline && (!wait.deadline || *deadline < *wait.deadline)) wait.deadline = deadline;
     }
     if (timeout >= 0) {
         const auto at = Clock::now() + std::chrono::milliseconds(timeout);
         if (!wait.deadline || at < *wait.deadline) wait.deadline = at;
     }
-    if (ready || state.status_pending || state.change_pending || state.result || (state.launch && state.launch->done))
+    if (ready || state.status_pending || state.change_pending || state.result)
         wait.deadline = Clock::time_point::min();
     return wait;
 }
 
 Update DesktopEntries::dispatch(const WaitSet& ready) {
     auto& state = *state_;
-    if (ready.generation != state.generation || ready.fds.size() != static_cast<std::size_t>(state.poll_count)) return {};
-    for (std::size_t i = 0; i < ready.fds.size(); ++i)
+    const auto polls = static_cast<std::size_t>(state.poll_count);
+    if (ready.generation != state.generation || ready.fds.size() != polls + (state.launch ? 2 : 0)) return {};
+    for (std::size_t i = 0; i < polls; ++i)
         if (ready.fds[i].fd != state.polls[i].fd) return {};
+    if (state.launch)
+        for (std::size_t i = 0; i < state.launch->wait.fds.size(); ++i)
+            if (ready.fds[polls + i].fd != state.launch->wait.fds[i].fd) return {};
     ++state.generation;
     try {
         const ContextScope scope(state.context);
-        for (std::size_t i = 0; i < ready.fds.size(); ++i)
+        for (std::size_t i = 0; i < polls; ++i)
             state.polls[i].revents = static_cast<gushort>(ready.fds[i].revents);
         if (g_main_context_check(state.context, state.priority, state.polls.data(), state.poll_count))
             g_main_context_dispatch(state.context);
-        if (state.launch && !state.launch->done && state.launch->deadline && Clock::now() >= *state.launch->deadline) {
-            state.launch->cancellation = State::Cancellation::timeout;
-            state.launch->deadline.reset();
-            g_cancellable_cancel(state.launch->cancel.get());
+        if (state.launch) {
+            for (std::size_t i = 0; i < state.launch->wait.fds.size(); ++i)
+                state.launch->wait.fds[i].revents = ready.fds[polls + i].revents;
+            if (auto result = state.launch->job.dispatch(state.launch->wait)) {
+                result->id = state.launch->id;
+                state.result = std::move(result);
+                state.launch.reset();
+            }
         }
-        state.complete();
         if (state.refresh_at && Clock::now() >= *state.refresh_at) state.scan();
     } catch (const std::exception& error) {
         state.fail(error.what());
@@ -333,7 +258,8 @@ Update DesktopEntries::dispatch(const WaitSet& ready) {
     return {std::exchange(state.status_pending, false), std::exchange(state.change_pending, false), std::exchange(state.result, {})};
 }
 
-std::expected<std::uint64_t, std::string> DesktopEntries::launch(std::string_view id, std::span<const std::string_view> uris, std::string_view action) {
+std::expected<std::uint64_t, std::string> DesktopEntries::launch(std::string_view id, std::span<const std::string_view> uris,
+    std::string_view action, std::string_view activation_token) {
     auto& state = *state_;
     if (state.status.phase != Phase::ready) return std::unexpected("desktop entries are not ready");
     if (state.launch || state.result) return std::unexpected("a desktop launch or result is pending");
@@ -345,45 +271,22 @@ std::expected<std::uint64_t, std::string> DesktopEntries::launch(std::string_vie
         if (std::ranges::find(found->actions, action, &Action::id) == found->actions.end())
             return std::unexpected("unknown desktop action");
     }
-    if (uris.size() > 256) return std::unexpected("desktop launch exceeds 256 URIs");
-    std::size_t bytes = 0;
-    for (const auto uri : uris) {
-        if (uri.size() > 65536 || uri.contains('\0') || (bytes += uri.size()) > 1024 * 1024)
-            return std::unexpected("invalid desktop launch URI or URI budget exceeded");
-    }
     auto launch = std::make_unique<State::Launch>();
+    const auto started = launch->job.start({native::LaunchKind::desktop, found->filename, uris, action, activation_token});
+    if (!started) return std::unexpected(started.error());
     launch->id = state.next_action + 1;
-    launch->owner = state.owner;
-    launch->app.reset(G_APP_INFO(g_object_ref(state.apps[static_cast<std::size_t>(found - state.snapshot->entries.begin())].get())));
-    launch->action = action;
-    launch->uris.reserve(uris.size());
-    for (const auto uri : uris) launch->uris.emplace_back(uri);
-    for (auto it = launch->uris.rbegin(); it != launch->uris.rend(); ++it)
-        launch->arguments.reset(g_list_prepend(launch->arguments.release(), it->data()));
-    auto retained = std::make_unique<std::shared_ptr<State>>(state_);
-    const ContextScope scope(state.context);
     state.launch = std::move(launch);
-    state.launch->deadline = Clock::now() + std::chrono::seconds(5);
     ++state.next_action;
     ++state.generation;
-    if (action.empty()) {
-        state.launch->submitted = true;
-        g_app_info_launch_uris_async(state.launch->app.get(), state.launch->arguments.get(), nullptr,
-            state.launch->cancel.get(), State::uris_launched, retained.release());
-    } else {
-        g_bus_get(G_BUS_TYPE_SESSION, state.launch->cancel.get(), State::action_bus_ready, retained.release());
-    }
     return state.next_action;
 }
 
 std::expected<void, std::string> DesktopEntries::cancel(std::uint64_t action) {
     auto& state = *state_;
-    if (!state.launch || state.launch->owner != state.owner || state.launch->id != action || state.launch->done)
+    if (!state.launch || state.launch->id != action)
         return std::unexpected("unknown desktop launch");
-    if (state.launch->cancellation == State::Cancellation::none)
-        state.launch->cancellation = State::Cancellation::requested;
-    state.launch->deadline.reset();
-    g_cancellable_cancel(state.launch->cancel.get());
+    state.result = ActionResult{action, ActionOutcome::cancelled, state.launch->job.may_have_executed(), {}};
+    state.launch.reset();
     ++state.generation;
     return {};
 }

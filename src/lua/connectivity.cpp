@@ -128,7 +128,8 @@ int snapshot(lua_State* lua) {
         push_bluetooth(lua, snapshot->bluetooth); lua_setfield(lua, -2, "bluetooth");
         lua_createtable(lua, static_cast<int>(snapshot->requests.size()), 0);
         lua_Integer index = 1;
-        static const char* kinds[] = {"secrets", "pin", "passkey", "confirmation", "authorization", "service", "display_pin", "display_passkey"};
+        static const char* kinds[] = {"secrets", "pin", "passkey", "confirmation", "authorization", "service", "display_pin", "display_passkey",
+            "save_secrets", "delete_secrets"};
         for (const auto& request : snapshot->requests) {
             lua_createtable(lua, 0, 13);
             id_field(lua, "id", request.id); id_field(lua, "object", request.object);
@@ -136,7 +137,7 @@ int snapshot(lua_State* lua) {
             lua_pushstring(lua, request.service == Service::network ? "network" : "bluetooth"); lua_setfield(lua, -2, "service");
             lua_pushstring(lua, kinds[static_cast<unsigned>(request.kind)]); lua_setfield(lua, -2, "kind");
             string_field(lua, "name", request.name); string_field(lua, "setting", request.setting); string_field(lua, "uuid", request.uuid);
-            string_field(lua, "value", request.value); push_strings(lua, "fields", request.fields);
+            string_field(lua, "value", request.value); push_strings(lua, "hints", request.hints);
             number_field(lua, "flags", request.flags); number_field(lua, "passkey", request.passkey); number_field(lua, "entered", request.entered);
             lua_rawseti(lua, -2, index++);
         }
@@ -246,6 +247,18 @@ int profile_settings(lua_State* lua) {
         return 1;
     }, 2);
 }
+int request_settings(lua_State* lua) {
+    const auto id = check_uint64(lua, 2, 1);
+    const auto settings = handle(lua).connection.request_settings(id);
+    return protected_call(lua, [&](lua_State* lua) {
+        if (!settings) {
+            lua_pushnil(lua); lua_pushlstring(lua, settings.error().data(), settings.error().size());
+            return 2;
+        }
+        push_bus_value(lua, *settings);
+        return 1;
+    }, 2);
+}
 int add_and_activate(lua_State* lua) {
     auto& binding = handle(lua);
     const auto device = check_uint64(lua, 2, 1);
@@ -293,6 +306,7 @@ int cancel(lua_State* lua) {
     return operation_result(lua, handle(lua).connection.cancel(id));
 }
 int respond(lua_State* lua) {
+    auto& binding = handle(lua);
     const auto id = check_uint64(lua, 2, 1);
     luaL_checktype(lua, 3, LUA_TTABLE);
     connectivity::Answer answer;
@@ -309,21 +323,12 @@ int respond(lua_State* lua) {
         lua_pop(lua, 1);
         field(lua, 2, "secrets");
         if (!lua_isnil(lua, -1)) {
-            luaL_checktype(lua, -1, LUA_TTABLE);
-            lua_pushnil(lua);
-            while (lua_next(lua, -2)) {
-                if (answer.secrets.size() == 16) luaL_error(lua, "credential field limit reached");
-                std::size_t key_size, value_size;
-                const auto* key = check_string(lua, -2, &key_size);
-                const auto* value = check_string(lua, -1, &value_size);
-                if (key_size > 255 || value_size > 4096) luaL_error(lua, "credential field exceeds limit");
-                answer.secrets.emplace_back(std::string(key, key_size), std::string(value, value_size));
-                lua_pop(lua, 1);
-            }
+            read_bus_value(lua, -1, "a{sa{sv}}", answer.secrets);
         }
         return 0;
     }, 0, 0, 1) < 0) return -1;
-    return operation_result(lua, handle(lua).connection.respond(id, answer));
+    if (binding.closed) throw std::runtime_error("connectivity connection is closed");
+    return operation_result(lua, binding.connection.respond(id, answer));
 }
 
 }
@@ -342,6 +347,7 @@ void register_connectivity(lua_State* lua) {
         {"on_result", guarded<subscribe<&ConnectivityBinding::on_result>>},
         {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
         {"agent", guarded<agent>}, {"respond", guarded<respond>}, {"cancel", guarded<cancel>},
+        {"request_settings", guarded<request_settings>},
         {"set_networking", guarded<set_enabled<&Connection::set_networking>>},
         {"set_wireless", guarded<set_enabled<&Connection::set_wireless>>},
         {"scan", guarded<object_action<&Connection::scan>>}, {"activate", guarded<activate>},

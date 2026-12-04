@@ -10,7 +10,7 @@ find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 find_package(Cups 2.4 REQUIRED)
 set(HYPRWORKS_NATIVE_DEPS json-c>=0.19 libsystemd>=262 wayland-client>=1.26.0
-    gio-unix-2.0>=2.90.1 libpulse>=17.0 polkit-agent-1>=128)
+    gio-unix-2.0>=2.90.1 libsecret-1>=0.21.8 libpulse>=17.0 polkit-agent-1>=128)
 set(HYPRWORKS_LUA_DEPS lua>=5.5.1 wayland-client>=1.26.0 xkbcommon>=1.13.2
     cairo pangocairo libpng librsvg-2.0 libturbojpeg>=3.0 libwebp fontconfig atspi-2
     libpipewire-0.3>=1.4 gio-unix-2.0>=2.90.1 libavcodec libavformat libavutil libswscale)
@@ -32,8 +32,8 @@ add_custom_command(OUTPUT hyprland-global-shortcuts-v1-client.h hyprland-global-
     DEPENDS "${SHORTCUT_PROTOCOL}" VERBATIM)
 add_library(hyprworks SHARED
     src/native/hyprland/workspaces.cpp src/native/hyprland/protocol.cpp src/native/hyprland/shortcuts.cpp
-    src/native/host.cpp src/native/dbus.cpp src/native/dbusmenu.cpp src/native/mime.cpp
-    src/native/audio.cpp src/native/connectivity.cpp src/native/desktop.cpp src/native/mpris.cpp
+    src/native/host.cpp src/native/launch.cpp src/native/dbus.cpp src/native/dbusmenu.cpp src/native/mime.cpp
+    src/native/audio.cpp src/native/connectivity.cpp src/native/keyring.cpp src/native/desktop.cpp src/native/mpris.cpp
     src/native/notifications.cpp src/native/polkit.cpp src/native/logind.cpp
     src/native/power_profiles.cpp src/native/brightness.cpp src/native/tray.cpp src/native/upower.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/hyprland-global-shortcuts-v1-protocol.c")
@@ -47,7 +47,19 @@ foreach(dependency IN LISTS HYPRWORKS_NATIVE_DEPS)
     string(REGEX REPLACE "[<>=].*" "" module "${dependency}")
     target_link_libraries(hyprworks PRIVATE PkgConfig::HYPRWORKS_${module})
 endforeach()
-target_link_libraries(hyprworks PRIVATE Threads::Threads)
+target_link_libraries(hyprworks PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+file(RELATIVE_PATH HYPRWORKS_HELPER_FROM_LIBRARY "${CMAKE_INSTALL_FULL_LIBDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}")
+target_compile_definitions(hyprworks PRIVATE
+    HYPRWORKS_LAUNCH_BUILD_DIRECTORY="$<TARGET_FILE_DIR:hyprworks>"
+    HYPRWORKS_LAUNCH_HELPER_RELATIVE="${HYPRWORKS_HELPER_FROM_LIBRARY}/hyprworks-launch")
+
+add_executable(hyprworks-launch src/native/launch_helper.cpp)
+target_compile_features(hyprworks-launch PRIVATE cxx_std_23)
+target_include_directories(hyprworks-launch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(hyprworks-launch PRIVATE PkgConfig::HYPRWORKS_gio-unix-2.0)
+target_compile_options(hyprworks-launch PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+set_target_properties(hyprworks-launch PROPERTIES CXX_EXTENSIONS OFF RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:hyprworks>")
+add_dependencies(hyprworks hyprworks-launch)
 
 set(GUI_PROTOCOLS
     "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml"
@@ -58,7 +70,7 @@ set(GUI_PROTOCOLS
     "${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml"
     "${WAYLAND_PROTOCOLS_DIR}/staging/fractional-scale/fractional-scale-v1.xml"
     "${WAYLAND_PROTOCOLS_DIR}/staging/cursor-shape/cursor-shape-v1.xml"
-    "${WAYLAND_PROTOCOLS_DIR}/unstable/tablet/tablet-unstable-v2.xml"
+    "${WAYLAND_PROTOCOLS_DIR}/stable/tablet/tablet-v2.xml"
     "${WAYLAND_PROTOCOLS_DIR}/unstable/text-input/text-input-unstable-v3.xml"
     "${WAYLAND_PROTOCOLS_DIR}/staging/ext-data-control/ext-data-control-v1.xml"
     "${WAYLAND_PROTOCOLS_DIR}/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml"
@@ -79,7 +91,7 @@ foreach(protocol IN LISTS GUI_PROTOCOLS)
 endforeach()
 add_library(hyprworks-lua SHARED
     src/runtime/invocation.cpp src/lua/host.cpp src/lua/hyprland/workspaces.cpp src/lua/hyprland/shortcuts.cpp
-    src/lua/audio.cpp src/lua/connectivity.cpp src/lua/dbus.cpp src/lua/desktop.cpp src/lua/mpris.cpp
+    src/lua/audio.cpp src/lua/connectivity.cpp src/lua/keyring.cpp src/lua/dbus.cpp src/lua/desktop.cpp src/lua/mpris.cpp
     src/lua/notifications.cpp src/lua/polkit.cpp src/lua/logind.cpp
     src/lua/power_profiles.cpp src/lua/brightness.cpp src/lua/tray.cpp src/lua/upower.cpp
     src/gui/gui.cpp src/gui/surface.cpp src/gui/input.cpp src/gui/render.cpp src/gui/images.cpp
@@ -115,11 +127,12 @@ endif()
 install(TARGETS hyprworks hyprworks-lua EXPORT hyprworks-targets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(TARGETS hyprworks-cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(TARGETS hyprworks-launch RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
 install(FILES share/hyprworks.portal DESTINATION "${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals")
 install(DIRECTORY include/hyprworks DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/hyprworks")
 install(DIRECTORY protocols/ DESTINATION "${CMAKE_INSTALL_DATADIR}/hyprworks/protocols")
-install(FILES README.md API.md architecture.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(FILES README.md API.md architecture.md support.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(EXPORT hyprworks-targets NAMESPACE hyprworks:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")
 configure_package_config_file(cmake/hyprworksConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")

@@ -3,12 +3,12 @@
 #include "windows.hpp"
 #include "printing.hpp"
 #include "screenshots.hpp"
+#include "../native/launch.hpp"
 #include <hyprworks/dbus.hpp>
 #include <hyprworks/hyprland/shortcuts.hpp>
 #include <hyprworks/logind.hpp>
 #include "hyprland-input-capture-v1-client.h"
 #include <pipewire/pipewire.h>
-#include <gio/gio.h>
 #include <array>
 #include <memory>
 #include <string>
@@ -110,14 +110,11 @@ struct PortalNotification {
 };
 
 struct PortalEmail {
-    std::string path, uri, error;
+    std::string path;
     std::uint64_t request = 0;
-    GCancellable* cancel = g_cancellable_new();
-    GAppLaunchContext* launch = g_app_launch_context_new();
-    GAppInfo* app = nullptr;
-    GList uri_list{};
-    bool done = true;
-    ~PortalEmail();
+    hyprworks::native::LaunchJob launch;
+    hyprworks::native::LaunchWait wait;
+    std::size_t offset = 0;
 };
 
 struct PortalAppearance {
@@ -212,10 +209,6 @@ struct Portal {
     std::vector<ActionResult> results;
     struct Failure { std::uint64_t id; std::string error; };
     std::vector<Failure> failures;
-    GMainContext* launch_context = nullptr;
-    std::array<GPollFD, 128> context_fds{};
-    int context_count = 0, context_priority = 0;
-    std::size_t context_offset = 0;
     std::vector<std::unique_ptr<PortalEmail>> emails;
     std::vector<std::unique_ptr<PrintJob>> print_jobs;
     ScreenshotStore screenshots;
