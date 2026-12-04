@@ -214,8 +214,6 @@ WaitSet DesktopEntries::prepare_wait() {
     if (state.launch) {
         state.launch->wait = state.launch->job.prepare_wait();
         for (const auto& fd : state.launch->wait.fds) wait.fds.push_back(fd);
-        const auto deadline = state.launch->wait.deadline;
-        if (deadline && (!wait.deadline || *deadline < *wait.deadline)) wait.deadline = deadline;
     }
     if (timeout >= 0) {
         const auto at = Clock::now() + std::chrono::milliseconds(timeout);

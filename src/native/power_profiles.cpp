@@ -63,7 +63,6 @@ bool uncertain(std::string_view error) {
 struct Connection::State {
     struct Action {
         std::uint64_t id, call;
-        Clock::time_point deadline;
     };
     dbus::Connection bus;
     dbus::Status status;
@@ -79,7 +78,7 @@ struct Connection::State {
     State() { actions.reserve(operation_limit); results.reserve(operation_limit); }
     void lookup_owner() {
         lookup = require(bus.call({"org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "GetNameOwner", {text(name)}, 5s}));
+            "org.freedesktop.DBus", "GetNameOwner", {text(name)}}));
     }
     void invalidate() {
         ++epoch;
@@ -167,10 +166,8 @@ struct Connection::State {
         if (!read && !lookup && refresh_at && now >= *refresh_at) {
             refresh_at.reset(); read_epoch = epoch;
             if (data.owner.empty()) lookup_owner();
-            else read = require(bus.call({data.owner, path, properties, "GetAll", {text(name)}, 5s}));
+            else read = require(bus.call({data.owner, path, properties, "GetAll", {text(name)}}));
         }
-        for (std::size_t i = actions.size(); i-- > 0;)
-            if (now >= actions[i].deadline) finish(i, ActionOutcome::failed, true, "Power profile operation timed out");
     }
     void publish() {
         if (!changed) return;
@@ -225,7 +222,6 @@ WaitSet Connection::prepare_wait() {
     wait.fd = wait.bus.fd; wait.deadline = wait.bus.deadline;
     const auto due = [&](Clock::time_point at) { if (!wait.deadline || at < *wait.deadline) wait.deadline = at; };
     if (!state.read && !state.lookup && state.refresh_at) due(*state.refresh_at);
-    for (const auto& action : state.actions) due(action.deadline);
     if (state.changed || !state.results.empty()) due(Clock::time_point::min());
     return wait;
 }
@@ -265,8 +261,8 @@ std::expected<std::uint64_t, std::string> Connection::set_profile(std::string_vi
         if (state.last_id == UINT64_MAX) throw std::runtime_error("power profiles identities exhausted");
         const auto id = ++state.last_id;
         const auto call = require(state.bus.call({state.data.owner, path, properties, "Set",
-            {text(name), text("ActiveProfile"), {"v", Body{text(std::string(profile))}}}, 30s, true}));
-        state.actions.push_back({id, call, Clock::now() + 30s});
+            {text(name), text("ActiveProfile"), {"v", Body{text(std::string(profile))}}}, true}));
+        state.actions.push_back({id, call});
         return id;
     });
 }

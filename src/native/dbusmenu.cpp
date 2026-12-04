@@ -78,13 +78,13 @@ struct MenuConnection::State {
     std::size_t bytes = 0, binary = 0;
     unsigned installed = 0;
     bool layout = false, more = false, showing = false;
-    std::optional<Clock::time_point> deadline, refresh_at;
+    std::optional<Clock::time_point> refresh_at;
     std::exception_ptr callback_error;
 
     void disconnect() noexcept {
         query = sd_bus_slot_unref(query); command = sd_bus_slot_unref(command);
         owners = sd_bus_slot_unref(owners); signals = sd_bus_slot_unref(signals); property_signals = sd_bus_slot_unref(property_signals);
-        bus = sd_bus_close_unref(bus); deadline.reset(); refresh_at.reset(); pending = {}; installed = 0; more = false; callback_error = {};
+        bus = sd_bus_close_unref(bus); refresh_at.reset(); pending = {}; installed = 0; more = false; callback_error = {};
     }
     void invalidate() {
         if (!refresh_at) refresh_at = Clock::now() + std::chrono::milliseconds(16);
@@ -95,7 +95,7 @@ struct MenuConnection::State {
             check(sd_bus_message_append(message.get(), "ii", 0, -1));
             check(sd_bus_message_open_container(message.get(), 'a', "s")); check(sd_bus_message_close_container(message.get()));
         } else check(sd_bus_message_append(message.get(), "s", interface));
-        check(sd_bus_call_async(bus, &query, message.get(), query_reply, this, 2000000));
+        check(sd_bus_call_async(bus, &query, message.get(), query_reply, this, UINT64_MAX));
     }
     static int query_reply(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(data);
@@ -112,7 +112,7 @@ struct MenuConnection::State {
                 std::ranges::sort(ids);
                 if (std::ranges::adjacent_find(ids) != ids.end()) throw std::runtime_error("invalid or duplicate menu item ID");
                 publish_snapshot(state.snapshot, state.pending);
-                state.deadline.reset(); state.status = {Phase::ready, {}};
+                state.status = {Phase::ready, {}};
             } else {
                 read_properties(message, state.pending, nullptr, state.bytes, state.binary);
                 state.layout = true; state.send_query();
@@ -184,7 +184,7 @@ std::expected<void, std::string> MenuConnection::start(const Target& target, con
             target.path.contains('\0') || target.path.size() > 16384 || !sd_bus_object_path_is_valid(target.path.c_str())) throw std::runtime_error("invalid menu owner or path");
         state.target = target;
         dbus::open(state.bus, address);
-        state.status = {Phase::connecting, {}}; state.deadline = Clock::now() + std::chrono::seconds(10);
+        state.status = {Phase::connecting, {}};
         const auto owner_match = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" + target.owner + "'";
         const auto match = "type='signal',sender='" + target.owner + "',path='" + target.path + "',interface='";
         check(sd_bus_add_match_async(state.bus, &state.owners, owner_match.c_str(), State::owner_changed, State::installed_reply, &state));
@@ -210,7 +210,7 @@ std::expected<std::uint64_t, std::string> MenuConnection::about_to_show(std::int
         state.item(id);
         auto message = dbus::method(state.bus, state.target.owner.c_str(), state.target.path.c_str(), interface, "AboutToShow");
         check(sd_bus_message_append(message.get(), "i", id));
-        check(sd_bus_call_async(state.bus, &state.command, message.get(), State::command_reply, &state, 2000000));
+        check(sd_bus_call_async(state.bus, &state.command, message.get(), State::command_reply, &state, UINT64_MAX));
         state.showing = true; ++state.generation; return ++state.last_request;
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
@@ -222,7 +222,7 @@ std::expected<std::uint64_t, std::string> MenuConnection::event(std::int32_t id,
         if (!item.visible || (event == "clicked" && (!item.enabled || item.type == "separator" || id == 0))) throw std::runtime_error("menu item is not interactive");
         auto message = dbus::method(state.bus, state.target.owner.c_str(), state.target.path.c_str(), interface, "Event");
         check(sd_bus_message_append(message.get(), "isvu", id, event.c_str(), "i", 0, timestamp));
-        check(sd_bus_call_async(state.bus, &state.command, message.get(), State::command_reply, &state, 2000000));
+        check(sd_bus_call_async(state.bus, &state.command, message.get(), State::command_reply, &state, UINT64_MAX));
         state.showing = false; ++state.generation; return ++state.last_request;
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
@@ -230,7 +230,6 @@ WaitSet MenuConnection::prepare_wait() {
     auto& state = *state_;
     WaitSet wait; wait.generation = ++state.generation;
     if (!state.bus) return wait;
-    wait.deadline = state.deadline;
     dbus::prepare(state.bus, wait.fd, wait.deadline);
     if (state.refresh_at && !state.query && state.installed == 3 && (!wait.deadline || *state.refresh_at < *wait.deadline)) wait.deadline = state.refresh_at;
     if (state.more || state.result || !state.activations.empty()) wait.deadline = Clock::time_point::min();
@@ -254,10 +253,9 @@ Update MenuConnection::dispatch(const WaitSet& ready) {
         const auto now = Clock::now();
         if (state.status.phase == Phase::unavailable) state.disconnect();
         else {
-            if (state.deadline && now >= *state.deadline) throw std::runtime_error("menu synchronization timed out");
             if (state.refresh_at && !state.query && state.installed == 3 && now >= *state.refresh_at) {
                 state.refresh_at.reset(); state.pending = {}; state.bytes = state.binary = 0; state.layout = false;
-                state.status = {Phase::synchronizing, {}}; state.deadline = now + std::chrono::seconds(10); state.send_query();
+                state.status = {Phase::synchronizing, {}}; state.send_query();
             }
         }
     } catch (const std::exception& error) {

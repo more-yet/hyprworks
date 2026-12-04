@@ -54,7 +54,6 @@ struct DisplayConfiguration {
     zwlr_output_configuration_v1* native = nullptr;
     std::vector<zwlr_output_configuration_head_v1*> heads;
     ActionResult result;
-    std::chrono::steady_clock::time_point deadline;
     bool complete = false, apply = false;
     void finish(ActionOutcome outcome, bool uncertain);
     ~DisplayConfiguration();

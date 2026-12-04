@@ -1194,7 +1194,6 @@ int request_activation(lua_State* lua) {
     if (gui.event_seat && gui.event_serial && gui.event_surface == surface.id)
         xdg_activation_token_v1_set_serial(request->native, gui.event_serial, gui.event_seat->native);
     xdg_activation_token_v1_commit(request->native);
-    request->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     surface.activation = std::move(request);
     lua_pushboolean(lua, true); return 1;
 }
@@ -1339,12 +1338,11 @@ int input_region(lua_State* lua) {
 
 int dispatch_activation(Surface& surface) {
     if (!surface.activation || surface.closed || surface.close_pending) return 0;
-    if (surface.activation->native && std::chrono::steady_clock::now() < surface.activation->deadline) return 0;
+    if (surface.activation->native) return 0;
     auto request = std::move(surface.activation);
     auto& state = surface.gui->owner;
     if (state.requests.load(std::memory_order_relaxed)) return 0;
-    const char* error = request->native ? "activation token request timed out" :
-        request->token.empty() ? "compositor returned an empty activation token" : nullptr;
+    const char* error = request->token.empty() ? "compositor returned an empty activation token" : nullptr;
     lua_pushcfunction(state.lua, traceback);
     lua_rawgeti(state.lua, LUA_REGISTRYINDEX, request->callback);
     const int result = protected_call(state.lua, [&](lua_State* lua) {

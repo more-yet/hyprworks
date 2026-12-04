@@ -173,8 +173,12 @@ struct ShortcutBinding {
     shortcuts::ShortcutConnection connection;
     shortcuts::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || !events.empty(); }
-    void retain(shortcuts::Update update) { status_pending |= update.status_changed; events = std::move(update.events); }
+    bool pending() const { return status_pending || (on_event >= 0 && !events.empty()); }
+    void retain(shortcuts::Update update) {
+        status_pending |= update.status_changed;
+        if (update.events.size() > 256 - events.size()) throw std::length_error("shortcut event queue exceeds 256 entries");
+        for (auto& event : update.events) events.push_back(std::move(event));
+    }
     std::string app_id, display;
     std::vector<shortcuts::Shortcut> shortcuts;
     std::vector<shortcuts::Event> events;
@@ -189,7 +193,7 @@ struct WorkspaceBinding {
     native::WorkspaceConnection connection;
     native::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || change_pending || result; }
+    bool pending() const { return status_pending || change_pending || (on_result >= 0 && result); }
     void retain(native::DispatchResult update) {
         status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
         if (update.switch_result) result = std::move(update.switch_result);
@@ -205,7 +209,7 @@ struct TrayBinding {
     tray::TrayConnection connection;
     tray::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || change_pending || result; }
+    bool pending() const { return status_pending || change_pending || (on_result >= 0 && result); }
     void retain(tray::Update update) {
         status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
         if (update.result) result = std::move(update.result);
@@ -220,11 +224,14 @@ struct MenuBinding {
     dbusmenu::MenuConnection connection;
     dbusmenu::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || change_pending || result || !activations.empty(); }
+    bool pending() const {
+        return status_pending || change_pending || (on_result >= 0 && result) || (on_activation >= 0 && !activations.empty());
+    }
     void retain(dbusmenu::Update update) {
         status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
         if (update.result) result = std::move(update.result);
-        activations = std::move(update.activations);
+        if (update.activations.size() > 128 - activations.size()) throw std::length_error("menu activation queue exceeds 128 entries");
+        for (auto& activation : update.activations) activations.push_back(std::move(activation));
     }
     int handle = LUA_NOREF, on_status = LUA_NOREF, on_change = LUA_NOREF, on_result = LUA_NOREF, on_activation = LUA_NOREF;
     bool closed = false, status_pending = false, change_pending = false;
@@ -237,8 +244,12 @@ struct NotificationBinding {
     notifications::NotificationServer server;
     notifications::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || !events.empty(); }
-    void retain(notifications::Update update) { status_pending |= update.status_changed; events = std::move(update.events); }
+    bool pending() const { return status_pending || (on_event >= 0 && !events.empty()); }
+    void retain(notifications::Update update) {
+        status_pending |= update.status_changed;
+        if (update.events.size() > 256 - events.size()) throw std::length_error("notification event queue exceeds 256 entries");
+        for (auto& event : update.events) events.push_back(std::move(event));
+    }
     notifications::Options options;
     int handle = LUA_NOREF, on_status = LUA_NOREF, on_event = LUA_NOREF;
     bool closed = false, status_pending = false;
@@ -250,7 +261,7 @@ struct MediaBinding {
     mpris::MediaConnection connection;
     mpris::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || change_pending || result; }
+    bool pending() const { return status_pending || change_pending || (on_result >= 0 && result); }
     void retain(mpris::Update update) {
         status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
         if (update.result) result = std::move(update.result);
@@ -265,7 +276,7 @@ struct AudioBinding {
     audio::AudioConnection connection;
     audio::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || change_pending || result; }
+    bool pending() const { return status_pending || change_pending || (on_result >= 0 && result); }
     void retain(audio::Update update) {
         status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
         if (update.result) result = std::move(update.result);
@@ -307,8 +318,12 @@ struct PolkitBinding {
     polkit::Options options;
     polkit::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || !events.empty(); }
-    void retain(polkit::Update update) { status_pending |= update.status_changed; events = std::move(update.events); }
+    bool pending() const { return status_pending || (on_event >= 0 && !events.empty()); }
+    void retain(polkit::Update update) {
+        status_pending |= update.status_changed;
+        if (update.events.size() > 32 - events.size()) throw std::length_error("Polkit event queue exceeds 32 entries");
+        for (auto& event : update.events) events.push_back(std::move(event));
+    }
     std::vector<polkit::Event> events;
     int handle = LUA_NOREF, on_status = LUA_NOREF, on_event = LUA_NOREF;
     std::uint64_t generation = 0;
@@ -409,8 +424,8 @@ struct BusBinding {
     dbus::Connection connection;
     dbus::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || !events.empty(); }
-    void retain(dbus::Update update) { status_pending |= update.status_changed; events = std::move(update.events); }
+    bool pending() const { return status_pending || (on_event >= 0 && !events.empty()); }
+    void retain(dbus::Update update);
     std::vector<dbus::Event> events;
     int handle = LUA_NOREF, on_event = LUA_NOREF, on_status = LUA_NOREF;
     std::uint64_t generation = 0;
@@ -514,8 +529,7 @@ int deliver_observer(lua_State* lua, Binding& binding, Push push_result = nullpt
     if (status && dispatch_callback(lua, binding, binding.on_status, generation, no_args) < 0) return -1;
     if (change && dispatch_callback(lua, binding, binding.on_change, generation, no_args) < 0) return -1;
     if constexpr (requires { binding.result; }) {
-        if (binding.result && !binding.closed && binding.generation == generation && !invocation(lua).requests.load()) {
-            if (binding.on_result < 0) { binding.result.reset(); return 0; }
+        if (binding.result && binding.on_result >= 0) {
             const auto result = binding.result;
             if (dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
                 push_result(lua, *result); return 1;
@@ -558,6 +572,7 @@ int close_action_observer(lua_State* lua, Binding& binding, Push push_result) {
 }
 
 void wake(InvocationState& state) noexcept;
+int read_signals(InvocationState& state) noexcept;
 
 void register_workspaces(lua_State* lua);
 int dispatch_workspaces(lua_State* lua, InvocationState& state);

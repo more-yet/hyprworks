@@ -1,68 +1,37 @@
 #include "printing.hpp"
+#include "printing_protocol.hpp"
 #include <hyprworks/host.hpp>
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
-#include <memory>
+#include <filesystem>
 #include <stdexcept>
+#include <system_error>
+#include <dlfcn.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <cups/cups.h>
 
 namespace hyprworks::lua {
 namespace {
 
-using Clock = std::chrono::steady_clock;
 constexpr std::uint64_t document_limit = 256 * 1024 * 1024;
 
-std::string printer_text(const char* value) {
-    if (!value) return {};
-    const auto length = strnlen(value, 256);
-    if (length > 255) throw std::runtime_error("printer metadata exceeds 255 bytes");
-    return {value, length};
+std::string helper_path() {
+    static const char anchor = 0;
+    Dl_info info{};
+    if (!dladdr(&anchor, &info) || !info.dli_fname) throw std::runtime_error("cannot locate print helper library");
+    const auto library = std::filesystem::canonical(info.dli_fname).parent_path();
+    std::error_code error;
+    const auto build = std::filesystem::canonical(HYPRWORKS_PRINT_BUILD_DIRECTORY, error);
+    if (!error && library == build) return (library / "hyprworks-print").string();
+    return (library / HYPRWORKS_PRINT_HELPER_RELATIVE).lexically_normal().string();
 }
 
-struct Destinations {
-    int count = 0;
-    cups_dest_t* data = nullptr;
-    PrintJob& job;
-    std::string_view printer;
-    std::exception_ptr error;
-    explicit Destinations(PrintJob& job, std::string_view printer = {}) : job(job), printer(printer) {}
-    ~Destinations() { cupsFreeDests(count, data); }
-    static int add(void* data, unsigned flags, cups_dest_t* destination) noexcept {
-        auto& list = *static_cast<Destinations*>(data);
-        if (list.error || list.job.cancelled || Clock::now() >= list.job.deadline) return 0;
-        try {
-            if ((flags & CUPS_DEST_FLAGS_REMOVED) || destination->instance) return 1;
-            if (!list.printer.empty()) {
-                if (list.printer != destination->name) return 1;
-                list.count = cupsCopyDest(destination, 0, &list.data);
-                return 0;
-            }
-            Printer printer{printer_text(destination->name),
-                printer_text(cupsGetOption("printer-info", destination->num_options, destination->options)),
-                printer_text(cupsGetOption("printer-location", destination->num_options, destination->options)),
-                bool(destination->is_default)};
-            auto& printers = list.job.printers;
-            const auto found = std::ranges::find(printers, printer.name, &Printer::name);
-            if (found != printers.end()) *found = std::move(printer);
-            else {
-                if (printers.size() == 64) throw std::runtime_error("printer count exceeds 64");
-                printers.push_back(std::move(printer));
-            }
-            return 1;
-        } catch (...) { list.error = std::current_exception(); return 0; }
-    }
-    void scan() {
-        cupsEnumDests(CUPS_DEST_FLAGS_NONE, 2000, nullptr, 0, 0, add, this);
-        if (error) std::rethrow_exception(error);
-        job.check();
-    }
-};
-
-void read_document(PrintJob& job, const PrintJob::Document& document, auto write) {
+void print_file(PrintJob& job, const PrintJob::Options& options) {
+    host::AtomicFileWriter writer(options.destination);
+    const auto& document = *options.document;
     std::array<char, 65536> buffer{};
     std::uint64_t offset = 0;
     while (offset < document.size) {
@@ -71,60 +40,60 @@ void read_document(PrintJob& job, const PrintJob::Document& document, auto write
         const auto count = pread(document.fd.get(), buffer.data(), size, static_cast<off_t>(offset));
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) throw std::runtime_error("print document became unreadable");
-        write(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
+        writer.append(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
         offset += static_cast<std::uint64_t>(count);
     }
+    job.check();
+    writer.commit(false);
 }
 
-void print(PrintJob& job, const PrintJob::Options& options) {
-    if (!options.destination.empty()) {
-        host::AtomicFileWriter writer(options.destination);
-        read_document(job, *options.document, [&](std::string_view bytes) { writer.append(bytes); });
-        job.check();
-        writer.commit(false);
-        return;
+void run_helper(PrintJob& job, const PrintJob::Options& options) {
+    std::vector<std::string> arguments{helper_path(), std::to_string(getpid()), options.document ? "print" : "enumerate"};
+    host::ProcessOptions process_options;
+    process_options.output_limit = 64 * sizeof(printing::Printer);
+    if (!options.document) process_options.stdin_file = "/dev/null";
+    if (options.document) {
+        arguments.push_back(options.printer);
+        arguments.push_back(options.title);
+        for (const auto& [name, value] : options.values) {
+            arguments.push_back(name);
+            arguments.push_back(value);
+        }
+        process_options.stdin_fd = options.document->fd.get();
     }
-    Destinations destinations(job, options.printer);
-    destinations.scan();
-    auto* destination = destinations.data;
-    if (!destination) throw std::runtime_error("selected printer is unavailable");
-    std::array<char, 4096> resource{};
-    std::unique_ptr<http_t, decltype(&httpClose)> http(cupsConnectDest(destination, CUPS_DEST_FLAGS_NONE, 3000, nullptr,
-        resource.data(), resource.size(), nullptr, nullptr), httpClose);
-    if (!http) throw std::runtime_error("cannot connect to printer");
-    httpSetTimeout(http.get(), 1, [](http_t*, void* data) {
-        auto& job = *static_cast<PrintJob*>(data);
-        return !job.cancelled && Clock::now() < job.deadline ? 1 : 0;
-    }, &job);
     job.check();
-    std::unique_ptr<cups_dinfo_t, decltype(&cupsFreeDestInfo)> info(cupsCopyDestInfo(http.get(), destination), cupsFreeDestInfo);
-    if (!info) throw std::runtime_error(cupsLastErrorString());
-    struct Settings {
-        cups_option_t* values = nullptr;
-        int count = 0;
-        ~Settings() { cupsFreeOptions(count, values); }
-    } settings;
-    for (const auto& [name, value] : options.values)
-        settings.count = cupsAddOption(name.c_str(), value.c_str(), settings.count, &settings.values);
-    job.check();
-    int job_id = 0;
-    if (cupsCreateDestJob(http.get(), destination, info.get(), &job_id, options.title.c_str(),
-        settings.count, settings.values) >= IPP_STATUS_ERROR_BAD_REQUEST) throw std::runtime_error(cupsLastErrorString());
-    try {
+    host::Process process;
+    const auto started = process.start(arguments, process_options);
+    if (!started) throw std::runtime_error(started.error());
+    while (process.running()) {
         job.check();
-        if (cupsStartDestDocument(http.get(), destination, info.get(), job_id, options.title.c_str(), CUPS_FORMAT_AUTO,
-            0, nullptr, 1) != HTTP_STATUS_CONTINUE) throw std::runtime_error(cupsLastErrorString());
-        read_document(job, *options.document, [&](std::string_view bytes) {
-            if (cupsWriteRequestData(http.get(), bytes.data(), bytes.size()) != HTTP_STATUS_CONTINUE)
-                throw std::runtime_error(cupsLastErrorString());
-        });
+        auto wait = process.prepare_wait();
+        std::array<pollfd, 5> fds{};
+        std::ranges::copy(wait.fds, fds.begin());
+        fds.back() = {job.cancel_fd, POLLIN, 0};
+        if (poll(fds.data(), fds.size(), -1) < 0) {
+            if (errno == EINTR) continue;
+            throw std::system_error(errno, std::generic_category(), "poll print helper");
+        }
         job.check();
-        if (cupsFinishDestDocument(http.get(), destination, info.get()) >= IPP_STATUS_ERROR_BAD_REQUEST)
-            throw std::runtime_error(cupsLastErrorString());
-    } catch (...) {
-        httpSetTimeout(http.get(), 1, nullptr, nullptr);
-        (void)cupsCancelDestJob(http.get(), destination, job_id);
-        throw;
+        std::copy_n(fds.begin(), wait.fds.size(), wait.fds.begin());
+        process.dispatch(wait);
+    }
+    const auto& result = *process.result();
+    if (result.outcome != host::ProcessOutcome::exited || result.exit_code || result.truncated)
+        throw std::runtime_error(!result.error.empty() ? result.error :
+            !result.stderr_text.empty() ? result.stderr_text : "print helper failed");
+    if (options.document) return;
+    const auto& output = result.stdout_text;
+    if (output.size() % sizeof(printing::Printer)) throw std::runtime_error("invalid printer reply");
+    for (std::size_t offset = 0; offset < output.size(); offset += sizeof(printing::Printer)) {
+        printing::Printer printer;
+        std::memcpy(&printer, output.data() + offset, sizeof(printer));
+        if (!std::memchr(printer.name, 0, sizeof(printer.name)) ||
+            !std::memchr(printer.description, 0, sizeof(printer.description)) ||
+            !std::memchr(printer.location, 0, sizeof(printer.location)) || printer.default_printer > 1)
+            throw std::runtime_error("invalid printer metadata");
+        job.printers.push_back({printer.name, printer.description, printer.location, bool(printer.default_printer)});
     }
 }
 
@@ -138,31 +107,40 @@ PrintJob::Document::Document(dbus::FileDescriptor fd) : fd(std::move(fd)) {
     size = static_cast<std::uint64_t>(info.st_size);
 }
 
-PrintJob::PrintJob(std::uint64_t token, int wake, Options options)
-    : token(token), deadline(Clock::now() + std::chrono::seconds(30)) {
-    thread = std::thread([this, wake, options = std::move(options)] {
-        try {
-            if (options.document) print(*this, options);
-            else {
-                Destinations destinations(*this);
-                destinations.scan();
-            }
-        } catch (const std::exception& failure) { error = failure.what(); }
-        done.store(true, std::memory_order_release);
-        const std::uint64_t one = 1;
-        ssize_t written;
-        do { written = write(wake, &one, sizeof(one)); } while (written < 0 && errno == EINTR);
-    });
+PrintJob::PrintJob(std::uint64_t token, int wake, Options options) : token(token) {
+    cancel_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (cancel_fd < 0) throw std::system_error(errno, std::generic_category(), "print cancellation descriptor");
+    try {
+        thread = std::thread([this, wake, options = std::move(options)] {
+            try {
+                if (!options.destination.empty()) print_file(*this, options);
+                else run_helper(*this, options);
+            } catch (const std::exception& failure) { error = failure.what(); }
+            done.store(true, std::memory_order_release);
+            const std::uint64_t one = 1;
+            ssize_t written;
+            do { written = write(wake, &one, sizeof(one)); } while (written < 0 && errno == EINTR);
+        });
+    } catch (...) {
+        close(cancel_fd);
+        throw;
+    }
 }
 
 PrintJob::~PrintJob() {
-    cancelled = true;
+    cancel();
     if (thread.joinable()) thread.join();
+    close(cancel_fd);
+}
+
+void PrintJob::cancel() noexcept {
+    if (cancelled.exchange(true)) return;
+    const std::uint64_t one = 1;
+    while (write(cancel_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
 }
 
 void PrintJob::check() const {
     if (cancelled) throw std::runtime_error("print operation cancelled");
-    if (Clock::now() >= deadline) throw std::runtime_error("print operation timed out");
 }
 
 }

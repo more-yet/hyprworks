@@ -93,12 +93,12 @@ int start(lua_State* lua) {
 }
 
 int authenticate(lua_State* lua) {
-    const auto timeout = std::chrono::milliseconds(lua_isnoneornil(lua, 2) ? 60000 : check_integer(lua, 2));
     auto& lock = handle(lua);
     if (lock.phase != SessionLock::Phase::locked) throw std::runtime_error("session is not locked");
     if (lock.result) throw std::runtime_error("authentication result awaits delivery");
-    lock.authorized = false;
-    return operation_result(lua, lock.authentication.start(lock.pam_service, timeout));
+    const auto started = lock.authentication.start(lock.pam_service);
+    if (started && std::exchange(lock.authorized, false)) lock.pending = true;
+    return operation_result(lua, started);
 }
 
 int respond(lua_State* lua) {
@@ -112,16 +112,21 @@ int respond(lua_State* lua) {
         lua_rawgeti(lua, 3, static_cast<lua_Integer>(i + 1));
         responses[i] = check_view(lua, -1);
     }
-    return operation_result(lua, handle(lua).authentication.respond(id, std::span(responses).first(count)));
+    auto& lock = handle(lua);
+    const auto answered = lock.authentication.respond(id, std::span(responses).first(count));
+    if (answered) lock.prompt.reset();
+    return operation_result(lua, answered);
 }
 
 int cancel(lua_State* lua) {
     auto& lock = handle(lua);
     lock.authentication.cancel();
-    lock.authorized = false;
+    if (std::exchange(lock.authorized, false)) lock.pending = true;
     lock.prompt.reset();
-    lock.result.reset();
-    return 0;
+    if (lock.result)
+        lock.result = std::make_shared<authentication::Result>(authentication::Outcome::cancelled, std::string{});
+    lua_pushboolean(lua, true);
+    return 1;
 }
 
 int unlock(lua_State* lua) {
@@ -134,6 +139,8 @@ int close(lua_State* lua) {
     auto& lock = handle(lua, true);
     if (lock.active()) throw std::runtime_error("an active session lock cannot be closed");
     lock.authentication.cancel();
+    lock.prompt.reset();
+    lock.result.reset();
     lock.login.stop();
     lock.closed = true;
     ++lock.generation;
@@ -193,40 +200,36 @@ void SessionLock::unlock() {
             auto& lock = *static_cast<SessionLock*>(data);
             wl_callback_destroy(callback);
             lock.sync = nullptr;
-            lock.unlock_deadline.reset();
             lock.phase = Phase::unlocked;
             lock.desired_hint = false;
             lock.pending = true;
         }
     };
     wl_callback_add_listener(sync, &listener, this);
-    unlock_deadline = authentication::Clock::now() + std::chrono::seconds(3);
     pending = true;
 }
 
 void prepare_session_lock(SessionLock& lock, WaitSet& wait) {
     lock.authentication_wait = lock.authentication.prepare_wait();
     if (lock.authentication_wait.fd.fd >= 0) lock.authentication_offset = wait.append(lock.authentication_wait.fd);
-    wait.include_deadline(lock.authentication_wait.deadline);
     lock.login_wait = lock.login.prepare_wait();
     if (lock.login_wait.fd.fd >= 0) lock.login_offset = wait.append(lock.login_wait.fd);
     wait.include_deadline(lock.login_wait.deadline);
-    wait.include_deadline(lock.unlock_deadline);
     if ((lock.pending && lock.on_status >= 0) || (!lock.surfaces_pending.empty() && lock.on_surface >= 0) ||
         (lock.prompt && lock.on_prompt >= 0) || (lock.result && lock.on_result >= 0))
-        wait.include_deadline(authentication::Clock::time_point::min());
+        wait.include_deadline(std::chrono::steady_clock::time_point::min());
 }
 
 void read_session_lock(SessionLock& lock, const WaitSet& wait) {
-    if (lock.authentication_wait.fd.fd >= 0) {
+    if (lock.authentication_wait.fd.fd >= 0 && wait.fds[lock.authentication_offset].revents) {
         lock.authentication_wait.fd.revents = wait.fds[lock.authentication_offset].revents;
         auto update = lock.authentication.dispatch(lock.authentication_wait);
-        if (update.prompt) lock.prompt = std::move(update.prompt);
+        if (update.prompt) lock.prompt = std::make_shared<authentication::Prompt>(std::move(*update.prompt));
         if (update.result) {
             lock.prompt.reset();
             lock.authorized = update.result->outcome == authentication::Outcome::authenticated &&
                 lock.phase == SessionLock::Phase::locked;
-            lock.result = std::move(update.result);
+            lock.result = std::make_shared<authentication::Result>(std::move(*update.result));
             lock.pending = true;
         }
     }
@@ -245,8 +248,6 @@ void read_session_lock(SessionLock& lock, const WaitSet& wait) {
             lock.pending = true;
         }
     }
-    if (lock.unlock_deadline && authentication::Clock::now() >= *lock.unlock_deadline)
-        throw std::runtime_error("compositor did not acknowledge session unlock");
     const auto snapshot = lock.login.snapshot();
     if (snapshot && snapshot->owner != lock.report_owner) {
         lock.report_owner = snapshot->owner;
@@ -290,7 +291,7 @@ int dispatch_session_lock(SessionLock& lock) {
         }) < 0) return -1;
     }
     if (lock.prompt && lock.on_prompt >= 0) {
-        auto prompt = std::exchange(lock.prompt, {});
+        const auto prompt = lock.prompt;
         if (dispatch_callback(lua, lock, lock.on_prompt, generation, [&](lua_State* lua) {
             identifier(lua, prompt->id);
             lua_createtable(lua, static_cast<int>(prompt->messages.size()), 0);
@@ -303,16 +304,24 @@ int dispatch_session_lock(SessionLock& lock) {
                 lua_rawseti(lua, -2, index++);
             }
             return 2;
+        }, [&] {
+            if (lock.prompt != prompt) return false;
+            lock.prompt.reset();
+            return true;
         }) < 0) return -1;
     }
     if (lock.result && lock.on_result >= 0) {
-        auto result = std::exchange(lock.result, {});
+        const auto result = lock.result;
         if (dispatch_callback(lua, lock, lock.on_result, generation, [&](lua_State* lua) {
             static const char* outcomes[]{"authenticated", "denied", "failed", "cancelled"};
             lua_createtable(lua, 0, 2);
             string_field(lua, "outcome", outcomes[static_cast<unsigned>(result->outcome)]);
             if (!result->error.empty()) string_field(lua, "error", result->error);
             return 1;
+        }, [&] {
+            if (lock.result != result) return false;
+            lock.result.reset();
+            return true;
         }) < 0) return -1;
     }
     return 0;
@@ -322,7 +331,7 @@ void register_session_lock(lua_State* lua) {
     luaL_newmetatable(lua, metatable);
     const luaL_Reg methods[]{
         {"status", guarded<status>}, {"lock", operation_call<start>}, {"unlock", operation_call<unlock>},
-        {"authenticate", guarded<authenticate>}, {"respond", guarded<respond>}, {"cancel_authentication", guarded<cancel>},
+        {"authenticate", operation_call<authenticate>}, {"respond", guarded<respond>}, {"cancel_authentication", guarded<cancel>},
         {"close", operation_call<close>}, {"on_status", guarded<subscribe<&SessionLock::on_status>>},
         {"on_surface", guarded<subscribe<&SessionLock::on_surface>>}, {"on_prompt", guarded<subscribe<&SessionLock::on_prompt>>},
         {"on_result", guarded<subscribe<&SessionLock::on_result>>}, {nullptr, nullptr}

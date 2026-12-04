@@ -176,7 +176,7 @@ struct Connection::State {
         std::uint64_t owner_call = 0, read = 0, epoch = 0, read_epoch = 0, agent_call = 0;
         bool wanted_agent = false, registering = false;
         unsigned retries = 0;
-        std::optional<Clock::time_point> refresh_at, read_deadline;
+        std::optional<Clock::time_point> refresh_at;
     };
     struct Saved { Profile profile; Value settings; };
     enum class Kind { plain, activate, create, update, pair, connect, discover };
@@ -188,7 +188,6 @@ struct Connection::State {
         Stage stage = Stage::waiting;
         Object object{};
         std::string profile{}, uuid{}, active{};
-        Clock::time_point deadline{};
         bool release = false;
         bool interactive() const { return kind == Kind::activate || kind == Kind::create || kind == Kind::pair || kind == Kind::connect; }
     };
@@ -197,7 +196,6 @@ struct Connection::State {
         std::uint64_t call = 0;
         std::string path, owner;
         Value settings;
-        Clock::time_point deadline;
         Pending() = default;
         Pending(Pending&&) noexcept = default;
         Pending& operator=(Pending&&) noexcept = default;
@@ -205,8 +203,7 @@ struct Connection::State {
     };
     struct Discovery : Object {
         std::uint64_t stop = 0;
-        bool starting = true;
-        Clock::time_point deadline;
+        bool starting = true, release = false;
     };
     dbus::Connection bus;
     dbus::Status status;
@@ -242,11 +239,11 @@ struct Connection::State {
         const auto& owner = daemon(service).owner;
         if (owner.empty()) throw std::runtime_error("connectivity service is unavailable");
         return require(bus.call({owner, std::move(path), std::move(interface), std::move(member),
-            std::move(arguments), allow_interaction ? 120s : 10s, allow_interaction}));
+            std::move(arguments), allow_interaction}));
     }
     void lookup_owner(Service service) {
         daemon(service).owner_call = require(bus.call({"org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "GetNameOwner", {text(service_name(service))}, 5s}));
+            "org.freedesktop.DBus", "GetNameOwner", {text(service_name(service))}}));
     }
     std::uint64_t submit(Action action, std::string path, std::string interface, std::string member, Body arguments = {}) {
         if (service_status(action.service).phase != Phase::ready)
@@ -262,7 +259,7 @@ struct Connection::State {
                      (!action.uuid.empty() && old.uuid == action.uuid)))
                     throw std::runtime_error("connectivity interaction is still active");
         }
-        action.id = allocate_id(); action.deadline = Clock::now() + 120s;
+        action.id = allocate_id();
         action.call = call(action.service, std::move(path), std::move(interface), std::move(member), std::move(arguments), true);
         const auto id = action.id;
         actions.push_back(std::move(action));
@@ -302,13 +299,13 @@ struct Connection::State {
         if (!release_remote) action.release = false;
         if (action.stage == Stage::waiting) result(action, outcome, true, error);
         if (action.stage == Stage::retiring) return;
-        action.stage = Stage::retiring; action.deadline = Clock::now() + 10s; changed = true;
+        action.stage = Stage::retiring; changed = true;
         if (action.interactive()) {
             action.release = release_remote;
             release(action);
         } else if (action.kind == Kind::discover) {
             const auto scan = std::ranges::find(discoveries, action.object.id, &Discovery::id);
-            if (scan != discoveries.end()) scan->deadline = Clock::now();
+            if (scan != discoveries.end()) scan->release = true;
         } else {
             if (action.call) (void)bus.cancel(std::exchange(action.call, 0));
         }
@@ -336,7 +333,6 @@ struct Connection::State {
     void discard_read(Service service) {
         auto& peer = daemon(service);
         if (peer.read) (void)bus.cancel(std::exchange(peer.read, 0));
-        peer.read_deadline.reset();
         if (service == Service::network) {
             pending_network.reset(); profile_queue.clear(); reading_profile.clear();
         }
@@ -523,7 +519,7 @@ void Connection::State::read_objects(Service service, const Value& value) {
                 next.devices.push_back(std::move(device));
             }
         }
-        data.bluetooth = std::move(next); peer.read_deadline.reset(); peer.retries = 0; changed = true;
+        data.bluetooth = std::move(next); peer.retries = 0; changed = true;
     }
     for (auto it = peer.ids.begin(); it != peer.ids.end();) {
         const auto path = (it++)->first;
@@ -546,7 +542,7 @@ void Connection::State::read_next_profile() {
     pending_network->status.phase = Phase::ready;
     pending_network->status.error.clear();
     data.network = std::move(*pending_network); pending_network.reset(); reading_profile.clear();
-    peer.read_deadline.reset(); peer.retries = 0; changed = true;
+    peer.retries = 0; changed = true;
     reconcile_network();
 }
 
@@ -589,13 +585,13 @@ void Connection::State::complete(const dbus::Event& event, std::size_t index) {
             outcome = ActionOutcome::failed; error = failure.what();
         }
     }
-    if (action.interactive() && uncertain) throw std::runtime_error("Connectivity interaction timed out: " + error);
+    if (action.interactive() && uncertain) throw std::runtime_error("Connectivity interaction failed: " + error);
     if (action.kind == Kind::discover) {
         const auto found = std::ranges::find(discoveries, action.object.id, &Discovery::id);
         if (found != discoveries.end()) {
             if (event.error.empty() || uncertain) {
                 found->starting = false;
-                if (uncertain) found->deadline = Clock::now();
+                if (uncertain) found->release = true;
             } else discoveries.erase(found);
         }
     }
@@ -619,7 +615,7 @@ void Connection::State::event(dbus::Event& event) {
         if (event.interface == secret_interface) for (auto& argument : event.arguments) wipe(argument);
         return;
     }
-    if (event.kind == dbus::EventKind::expired || event.kind == dbus::EventKind::peer_gone) {
+    if (event.kind == dbus::EventKind::retired || event.kind == dbus::EventKind::peer_gone) {
         for (std::size_t i = requests.size(); i-- > 0;) if (requests[i].call == event.id) retire(i, false);
         return;
     }
@@ -734,30 +730,19 @@ void Connection::State::advance() {
     const auto now = Clock::now();
     for (const auto service : {Service::network, Service::bluetooth}) {
         auto& peer = daemon(service);
-        if (peer.read_deadline && now >= *peer.read_deadline) {
-            read_failed(service, "Connectivity synchronization timed out", true);
-        }
         if (peer.refresh_at && now >= *peer.refresh_at && !peer.read && !peer.owner_call) {
             peer.refresh_at.reset(); peer.read_epoch = peer.epoch;
             if (peer.owner.empty()) lookup_owner(service);
             else {
                 peer.read = call(service, service == Service::network ? "/org/freedesktop" : "/", object_manager, "GetManagedObjects");
-                peer.read_deadline = now + 15s;
             }
         }
         sync_agent(service);
     }
-    for (std::size_t i = actions.size(); i-- > 0;) {
-        const auto& action = actions[i];
-        if (now < action.deadline) continue;
-        if (action.stage == Stage::retiring) throw std::runtime_error("Connectivity cancellation timed out");
-        if (action.interactive()) retire_action(i, ActionOutcome::failed, "Connectivity interaction timed out", true);
-    }
     for (auto& scan : discoveries) {
-        if (scan.starting || scan.stop || now < scan.deadline) continue;
+        if (scan.starting || scan.stop || !scan.release) continue;
         scan.stop = call(Service::bluetooth, scan.path, "org.bluez.Adapter1", "StopDiscovery");
     }
-    for (std::size_t i = requests.size(); i-- > 0;) if (now >= requests[i].deadline) retire(i);
 }
 
 Connection::Connection() : state_(std::make_unique<State>()) {}
@@ -794,11 +779,11 @@ std::expected<void, std::string> Connection::start(const std::string& address) {
         }
         require(state.bus.export_interface(nm_agent, secret_interface,
             {{"GetSecrets", "a{sa{sv}}osasu", "a{sa{sv}}"}, {"CancelGetSecrets", "os", ""},
-             {"SaveSecrets", "a{sa{sv}}o", ""}, {"DeleteSecrets", "a{sa{sv}}o", ""}}, {}, {}, 120s));
+             {"SaveSecrets", "a{sa{sv}}o", ""}, {"DeleteSecrets", "a{sa{sv}}o", ""}}, {}, {}));
         require(state.bus.export_interface(bt_agent, agent_interface,
             {{"Release", "", ""}, {"Cancel", "", ""}, {"RequestPinCode", "o", "s"}, {"RequestPasskey", "o", "u"},
              {"DisplayPinCode", "os", ""}, {"DisplayPasskey", "ouq", ""}, {"RequestConfirmation", "ou", ""},
-             {"RequestAuthorization", "o", ""}, {"AuthorizeService", "os", ""}}, {}, {}, 120s));
+             {"RequestAuthorization", "o", ""}, {"AuthorizeService", "os", ""}}, {}, {}));
     });
     if (!started) { stop(); state.status = {dbus::Phase::failed, started.error()}; }
     return started;
@@ -812,12 +797,9 @@ WaitSet Connection::prepare_wait() {
     const auto due = [&](Clock::time_point at) { if (!wait.deadline || at < *wait.deadline) wait.deadline = at; };
     for (const auto& peer : state.daemons) {
         if (!peer.read && !peer.owner_call && peer.refresh_at) due(*peer.refresh_at);
-        if (peer.read_deadline) due(*peer.read_deadline);
     }
-    for (const auto& scan : state.discoveries) if (!scan.starting && !scan.stop) due(scan.deadline);
-    for (const auto& request : state.requests) due(request.deadline);
-    for (const auto& action : state.actions)
-        if (action.interactive() || action.stage == State::Stage::retiring) due(action.deadline);
+    for (const auto& scan : state.discoveries)
+        if (scan.release && !scan.starting && !scan.stop) due(Clock::time_point::min());
     if (state.changed || !state.results.empty()) due(Clock::time_point::min());
     return wait;
 }
@@ -969,15 +951,10 @@ void Connection::State::agent_method(dbus::Event& event) {
     }
     request.interaction = interaction ? interaction->id : request.id;
     if (interaction) request.object = interaction->object.id;
-    pending.deadline = interaction ? interaction->deadline : Clock::now() + 120s;
     const auto matches = [&](const Pending& old) {
         return old.request.service == service && old.path == pending.path && old.request.setting == request.setting &&
             (service == Service::bluetooth || (request.kind == RequestKind::secrets && old.request.kind == RequestKind::secrets));
     };
-    if (Clock::now() >= pending.deadline) {
-        require(bus.error(event.id, cancelled(service), "Connectivity interaction expired"));
-        return;
-    }
     if (requests.size() == request_limit && std::ranges::none_of(requests, matches)) {
         require(bus.error(event.id, cancelled(service), "Connectivity request limit reached"));
         return;
@@ -1013,10 +990,6 @@ std::expected<void, std::string> Connection::respond(std::uint64_t id, const Ans
         const auto found = std::ranges::find_if(state.requests, [&](const auto& pending) { return pending.request.id == id; });
         if (found == state.requests.end()) throw std::runtime_error("connectivity request is stale");
         const auto index = static_cast<std::size_t>(found - state.requests.begin());
-        if (Clock::now() >= found->deadline) {
-            state.retire(index);
-            throw std::runtime_error("connectivity request expired");
-        }
         const auto& peer = state.daemon(found->request.service);
         if (!peer.wanted_agent || peer.owner != found->owner) {
             state.retire(index);
@@ -1059,7 +1032,6 @@ std::expected<dbus::Value, std::string> Connection::request_settings(std::uint64
         const auto found = std::ranges::find_if(state.requests, [&](const auto& pending) { return pending.request.id == id; });
         if (found == state.requests.end()) throw std::runtime_error("connectivity request is stale");
         if (found->request.service != Service::network) throw std::runtime_error("request has no NetworkManager settings");
-        if (Clock::now() >= found->deadline) throw std::runtime_error("connectivity request expired");
         const auto& peer = state.daemon(Service::network);
         if (!peer.wanted_agent || peer.owner != found->owner) throw std::runtime_error("connectivity agent changed");
         return found->settings;
@@ -1190,17 +1162,16 @@ std::expected<std::uint64_t, std::string> Connection::set_trusted(std::uint64_t 
             {text("org.bluez.Device1"), text("Trusted"), {"v", Body{{"b", trusted}}}});
     });
 }
-std::expected<std::uint64_t, std::string> Connection::discover(std::uint64_t id, std::chrono::seconds duration) {
+std::expected<std::uint64_t, std::string> Connection::discover(std::uint64_t id) {
     return attempt([&] {
         auto& state = *state_;
-        if (duration < 1s || duration > 300s) throw std::runtime_error("discovery duration requires 1–300 seconds");
         const auto& adapter = object(state.data.bluetooth.adapters, state.daemon(Service::bluetooth).ids, id);
         if (std::ranges::find(state.discoveries, id, &State::Discovery::id) != state.discoveries.end())
             throw std::runtime_error("adapter already has an owned discovery session");
         if (state.discoveries.size() == 32) throw std::runtime_error("discovery session limit reached");
         const auto action = state.submit({.service = Service::bluetooth, .kind = State::Kind::discover, .object = adapter},
             adapter.path, "org.bluez.Adapter1", "StartDiscovery");
-        state.discoveries.push_back({adapter, 0, true, Clock::now() + duration}); state.changed = true;
+        state.discoveries.push_back({adapter}); state.changed = true;
         return action;
     });
 }
@@ -1209,7 +1180,7 @@ std::expected<void, std::string> Connection::stop_discovery(std::uint64_t id) {
         auto& state = *state_;
         const auto scan = std::ranges::find(state.discoveries, id, &State::Discovery::id);
         if (scan == state.discoveries.end()) throw std::runtime_error("discovery session is stale");
-        scan->deadline = Clock::now();
+        scan->release = true;
     });
 }
 std::expected<std::uint64_t, std::string> Connection::pair(std::uint64_t id) {

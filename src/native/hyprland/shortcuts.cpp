@@ -29,7 +29,6 @@ struct ShortcutConnection::State {
     Status status;
     bool registered = false, pending_status = false;
     const char* callback_error = nullptr;
-    std::optional<Clock::time_point> deadline;
     std::uint64_t generation = 0;
 
     void release() noexcept {
@@ -41,7 +40,7 @@ struct ShortcutConnection::State {
         if (display && owns_display) wl_display_disconnect(display);
         display = nullptr; owns_display = false;
         wake = {};
-        registrations.clear(); events.clear(); deadline.reset();
+        registrations.clear(); events.clear();
         registered = false; manager_name = 0; callback_error = nullptr;
     }
 
@@ -97,7 +96,7 @@ struct ShortcutConnection::State {
         if (state.callback_error) return;
         if (!state.manager) { state.callback_error = "compositor does not support Hyprland global shortcuts"; return; }
         if (state.registered) {
-            state.status.phase = Phase::ready; state.pending_status = true; state.deadline.reset();
+            state.status.phase = Phase::ready; state.pending_status = true;
             if (state.wake) state.wake();
             return;
         }
@@ -131,7 +130,6 @@ struct ShortcutConnection::State {
         begin_sync();
         if (callback_error) { fail(callback_error); return std::unexpected(status.error); }
         status = {Phase::connecting, {}}; pending_status = true;
-        deadline = Clock::now() + std::chrono::seconds(2);
         return {};
     }
 };
@@ -195,7 +193,7 @@ WaitSet ShortcutConnection::prepare_wait() {
             else { state.fail_display(); wait.fd = {-1, 0, 0}; }
         }
     }
-    wait.deadline = state.pending_status || state.callback_error || !state.events.empty() ? Clock::time_point::min() : state.deadline;
+    if (state.pending_status || state.callback_error || !state.events.empty()) wait.deadline = Clock::time_point::min();
     return wait;
 }
 
@@ -213,7 +211,6 @@ Update ShortcutConnection::dispatch(const WaitSet& ready) {
         if (state.display && (ready.fd.revents & POLLNVAL)) state.fail("invalid shortcut display descriptor");
     }
     if (state.callback_error) state.fail(state.callback_error);
-    if (state.deadline && Clock::now() >= *state.deadline) state.fail("global shortcut registration timed out");
     Update update{std::exchange(state.pending_status, false), {}};
     if (state.status.phase == Phase::ready) update.events = std::exchange(state.events, {});
     return update;

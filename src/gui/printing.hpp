@@ -2,7 +2,6 @@
 
 #include <hyprworks/dbus.hpp>
 #include <atomic>
-#include <chrono>
 #include <optional>
 #include <string>
 #include <thread>
@@ -30,10 +29,11 @@ struct PrintJob {
     std::vector<Printer> printers;
     std::string error;
     std::atomic<bool> cancelled{false}, done{false};
-    std::chrono::steady_clock::time_point deadline;
+    int cancel_fd = -1;
     std::thread thread;
     PrintJob(std::uint64_t token, int wake, Options options);
     ~PrintJob();
+    void cancel() noexcept;
     void check() const;
 };
 

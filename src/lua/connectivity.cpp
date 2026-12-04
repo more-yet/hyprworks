@@ -294,8 +294,7 @@ int update_profile(lua_State* lua) {
 }
 int discover(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
-    const auto duration = lua_isnoneornil(lua, 3) ? 30 : check_integer(lua, 3);
-    return action(lua, [&](auto& connection) { return connection.discover(id, std::chrono::seconds(duration)); });
+    return action(lua, [&](auto& connection) { return connection.discover(id); });
 }
 int stop_discovery(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);

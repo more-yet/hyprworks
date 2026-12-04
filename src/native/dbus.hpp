@@ -94,7 +94,7 @@ inline void open(sd_bus*& bus, const std::string& address, bool system = false) 
     check(sd_bus_new(&bus));
     check(sd_bus_set_address(bus, target.c_str()));
     check(sd_bus_set_bus_client(bus, true));
-    check(sd_bus_set_method_call_timeout(bus, 2000000));
+    check(sd_bus_set_method_call_timeout(bus, UINT64_MAX));
     check(sd_bus_start(bus));
 }
 

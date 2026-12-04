@@ -41,7 +41,7 @@ struct Capture {
     std::uint32_t buffer_width = 0, buffer_height = 0, buffer_format = UINT32_MAX;
     int max_width = 0, max_height = 0;
     std::chrono::milliseconds interval{};
-    std::optional<std::chrono::steady_clock::time_point> next_frame, deadline;
+    std::optional<std::chrono::steady_clock::time_point> next_frame;
     const char* error = nullptr;
     unsigned constraint_failures = 0;
     bool closed = false, unavailable = false, constraints = false, ready = false;
@@ -98,8 +98,8 @@ struct WindowCatalog {
     bool closed = false, registered = false;
     bool event_connecting = false, events_drained = false, subscribed = false, marking = false;
     bool change_pending = false, status_pending = false;
-    std::optional<std::chrono::steady_clock::time_point> refresh_at, deadline;
-    std::optional<std::chrono::steady_clock::time_point> subscription_deadline;
+    std::optional<std::chrono::steady_clock::time_point> refresh_at;
+    unsigned marker_attempts = 0;
     std::size_t wait_offset = 0, event_offset = 0;
 };
 

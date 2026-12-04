@@ -53,13 +53,16 @@ auto descriptors(Prepared& wait) {
 template<class Binding, class Push>
 int deliver_events(lua_State* lua, Binding& binding, Push push_event) {
     const auto generation = binding.generation;
-    const auto events = std::exchange(binding.events, {});
     if (std::exchange(binding.status_pending, false) &&
         dispatch_callback(lua, binding, binding.on_status, generation, [](lua_State*) { return 0; }) < 0) return -1;
-    for (const auto& event : events) {
-        if (dispatch_callback(lua, binding, binding.on_event, generation, [&](lua_State* lua) {
+    while (binding.on_event >= 0 && !binding.events.empty()) {
+        const auto event = binding.events.front();
+        const int status = dispatch_callback(lua, binding, binding.on_event, generation, [&](lua_State* lua) {
             push_event(lua, event); return 1;
-        }) < 0) return -1;
+        }, [&] {
+            binding.events.erase(binding.events.begin()); return true;
+        });
+        if (status <= 0) return status;
     }
     return 0;
 }
@@ -137,6 +140,8 @@ int open_module(lua_State* lua) {
     return 1;
 }
 
+}
+
 int read_signals(InvocationState& state) noexcept {
     if (!state.signals) return 0;
     for (unsigned i = 0; i < 16; ++i) {
@@ -154,6 +159,8 @@ int read_signals(InvocationState& state) noexcept {
     state.requests.fetch_or(pending, std::memory_order_release);
     return 0;
 }
+
+namespace {
 
 void interrupt_hook(lua_State* lua, lua_Debug*) {
     auto& state = invocation(lua);
@@ -285,7 +292,11 @@ void Invocation::close() noexcept {
             for (const auto& fd : binding->wait.fds) fds[count++] = fd;
         }
         if (drained) break;
-        if (poll(fds.data(), count, 50) < 0 && errno == EINTR) continue;
+        if (poll(fds.data(), count, -1) < 0) {
+            if (errno == EINTR) continue;
+            state.exit_code = 1;
+            break;
+        }
         if (fds[0].revents) {
             std::uint64_t value;
             while (read(state.wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
@@ -343,7 +354,10 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
             std::fill_n(source->begin(), end == std::string::npos ? source->size() : end, ' ');
         }
         const auto chunk_name = "@" + filename;
-        if (state.loop == EventLoop::gui) start_gui(state);
+        if (state.loop == EventLoop::gui && !start_gui(state)) {
+            state.loaded = true;
+            return {};
+        }
         const auto module_path = path.parent_path().string() + "/?.lua;" + path.parent_path().string() + "/?/init.lua;";
         state.lua = luaL_newstate();
         if (!state.lua) throw std::runtime_error("cannot allocate Lua state");

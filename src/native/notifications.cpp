@@ -89,11 +89,10 @@ struct NotificationServer::State {
     std::uint64_t generation = 0;
     bool more = false;
     std::exception_ptr callback_error;
-    std::optional<Clock::time_point> deadline;
 
     void disconnect() noexcept {
         ownership = sd_bus_slot_unref(ownership); object = sd_bus_slot_unref(object);
-        bus = sd_bus_close_unref(bus); deadline.reset(); more = false; callback_error = {};
+        bus = sd_bus_close_unref(bus); more = false; callback_error = {};
     }
 
     void ready(std::size_t event_count = 1) const {
@@ -115,7 +114,7 @@ struct NotificationServer::State {
             std::uint32_t reply;
             require(sd_bus_message_read(message, "u", &reply));
             if (reply != 1 && reply != 4) throw std::runtime_error("another notification server owns the name");
-            state.status = {Phase::ready, {}}; state.deadline.reset();
+            state.status = {Phase::ready, {}};
         } catch (...) { state.callback_error = std::current_exception(); }
         return 0;
     }
@@ -230,7 +229,7 @@ std::expected<void, std::string> NotificationServer::start(const Options& option
             SD_BUS_VTABLE_END
         };
         check(sd_bus_add_object_vtable(state.bus, &state.object, path, interface, vtable, &state));
-        state.status = {Phase::connecting, {}}; state.deadline = Clock::now() + std::chrono::seconds(10);
+        state.status = {Phase::connecting, {}};
         check(sd_bus_request_name_async(state.bus, &state.ownership, interface, 0, State::acquired, &state));
         return {};
     } catch (const std::exception& error) {
@@ -277,7 +276,6 @@ WaitSet NotificationServer::prepare_wait() {
     auto& state = *state_;
     WaitSet wait; wait.generation = ++state.generation;
     if (!state.bus) return wait;
-    wait.deadline = state.deadline;
     dbus::prepare(state.bus, wait.fd, wait.deadline);
     for (const auto& notification : state.notifications)
         if (notification.expires_at && (!wait.deadline || *notification.expires_at < *wait.deadline)) wait.deadline = notification.expires_at;
@@ -295,7 +293,6 @@ Update NotificationServer::dispatch(const WaitSet& ready) {
     try {
         state.more = dbus::process(state.bus, state.callback_error);
         const auto now = Clock::now();
-        if (state.deadline && now >= *state.deadline) throw std::runtime_error("notification name acquisition timed out");
         if (state.status.phase == Phase::ready) {
             for (std::size_t i = 0; i < state.notifications.size() && state.events.size() < 256;)
                 if (state.notifications[i].expires_at && now >= *state.notifications[i].expires_at) state.close(i, CloseReason::expired);

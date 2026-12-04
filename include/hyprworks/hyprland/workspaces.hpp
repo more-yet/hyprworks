@@ -46,7 +46,7 @@ struct Snapshot {
 };
 
 enum class ErrorCode {
-    invalid_target, unavailable, io, timeout, protocol, limit_exceeded,
+    invalid_target, unavailable, io, protocol, limit_exceeded,
     not_ready, unknown_workspace, busy
 };
 
@@ -77,7 +77,6 @@ struct ConnectionStatus {
 };
 
 struct ConnectionOptions {
-    std::chrono::milliseconds request_timeout{2000};
     std::chrono::milliseconds event_coalesce{16};
 };
 
@@ -120,7 +119,7 @@ public:
     DispatchResult dispatch(const WaitSet& ready, TimePoint now = Clock::now());
     std::shared_ptr<const Snapshot> snapshot() const noexcept { return snapshot_; }
     const ConnectionStatus& status() const noexcept { return status_; }
-    std::expected<std::uint64_t, Error> switch_workspace(const WorkspaceKey& key, TimePoint now = Clock::now());
+    std::expected<std::uint64_t, Error> switch_workspace(const WorkspaceKey& key);
     std::expected<void, Error> refresh(TimePoint now = Clock::now());
 
 private:
@@ -138,7 +137,6 @@ private:
         std::uint64_t id;
         WorkspaceKey key;
         std::string request;
-        TimePoint deadline;
         bool may_have_executed = false;
     };
 
@@ -159,13 +157,11 @@ private:
     Socket command_;
     bool event_connecting_ = false;
     bool subscription_ready_ = false;
-    TimePoint event_deadline_{};
-    TimePoint marker_retry_at_{};
+    unsigned marker_attempts_ = 0;
     std::string subscription_marker_;
     std::string event_line_;
     CommandKind command_kind_ = CommandKind::snapshot;
     CommandPhase command_phase_ = CommandPhase::idle;
-    TimePoint command_deadline_{};
     std::string request_;
     std::string reply_;
     std::optional<PendingSwitch> pending_switch_;

@@ -99,7 +99,6 @@ struct ActivationRequest {
     xdg_activation_token_v1* native = nullptr;
     int callback = -2;
     std::string token;
-    std::chrono::steady_clock::time_point deadline;
     explicit ActivationRequest(Gui& gui) : gui(gui) {}
     ~ActivationRequest();
     ActivationRequest(const ActivationRequest&) = delete;
@@ -286,7 +285,6 @@ struct Transfer {
     std::size_t offset = 0, limit = 1024 * 1024;
     std::uint64_t surface = 0, revision = 0, edit_revision = 0;
     int element = -1;
-    std::chrono::steady_clock::time_point deadline;
     std::unique_ptr<Offer> drop;
 };
 
@@ -374,7 +372,7 @@ struct Gui {
     ~Gui();
 };
 
-void start_gui(InvocationState& state);
+bool start_gui(InvocationState& state);
 void open_gui(lua_State* lua);
 void prepare_gui(Gui& gui, WaitSet& wait);
 void read_gui(Gui& gui, const WaitSet& wait);

@@ -100,23 +100,15 @@ std::size_t read_attributes(lua_State* lua, int index, std::array<keyring::Attri
     return count;
 }
 
-keyring::Options read_options(lua_State* lua, int index) {
-    keyring::Options options;
-    if (lua_isnoneornil(lua, index)) return options;
-    luaL_checktype(lua, index, LUA_TTABLE);
-    options.timeout = std::chrono::milliseconds(integer_field(lua, index, "timeout_ms", 30000, 1, 120000));
-    return options;
-}
-
 int lookup(lua_State* lua) {
     lua_settop(lua, 3);
     std::array<keyring::Attribute, 32> attributes;
     const auto count = read_attributes(lua, 2, attributes);
-    const auto options = read_options(lua, 3);
+    if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TTABLE);
     const bool unlock = !lua_isnoneornil(lua, 3) && boolean_field(lua, 3, "unlock", false);
     auto& binding = handle(lua);
     if (binding.result) return request_result(lua, std::unexpected(std::string("a keyring result awaits delivery")));
-    return request_result(lua, binding.connection.lookup(std::span(attributes).first(count), unlock, options));
+    return request_result(lua, binding.connection.lookup(std::span(attributes).first(count), unlock));
 }
 
 int store(lua_State* lua) {
@@ -125,9 +117,9 @@ int store(lua_State* lua) {
     const auto count = read_attributes(lua, 2, attributes);
     const auto secret = check_view(lua, 3);
     const auto label = check_view(lua, 4);
-    const auto options = read_options(lua, 5);
     std::string_view content_type = "application/octet-stream", collection = "default";
     if (!lua_isnoneornil(lua, 5)) {
+        luaL_checktype(lua, 5, LUA_TTABLE);
         field(lua, 5, "content_type");
         if (!lua_isnil(lua, -1)) content_type = check_view(lua, -1);
         field(lua, 5, "collection");
@@ -136,17 +128,16 @@ int store(lua_State* lua) {
     auto& binding = handle(lua);
     if (binding.result) return request_result(lua, std::unexpected(std::string("a keyring result awaits delivery")));
     return request_result(lua, binding.connection.store(std::span(attributes).first(count),
-        std::as_bytes(std::span(secret.data(), secret.size())), label, content_type, collection, options));
+        std::as_bytes(std::span(secret.data(), secret.size())), label, content_type, collection));
 }
 
 int remove(lua_State* lua) {
-    lua_settop(lua, 3);
+    lua_settop(lua, 2);
     std::array<keyring::Attribute, 32> attributes;
     const auto count = read_attributes(lua, 2, attributes);
-    const auto options = read_options(lua, 3);
     auto& binding = handle(lua);
     if (binding.result) return request_result(lua, std::unexpected(std::string("a keyring result awaits delivery")));
-    return request_result(lua, binding.connection.remove(std::span(attributes).first(count), options));
+    return request_result(lua, binding.connection.remove(std::span(attributes).first(count)));
 }
 
 int cancel(lua_State* lua) {

@@ -20,7 +20,7 @@ WorkspaceBinding& workspace(lua_State* lua, bool allow_closed = false) {
 }
 
 void push_error(lua_State* lua, const native::Error& error) {
-    static const char* codes[] = {"invalid_target", "unavailable", "io", "timeout", "protocol",
+    static const char* codes[] = {"invalid_target", "unavailable", "io", "protocol",
         "limit_exceeded", "not_ready", "unknown_workspace", "busy"};
     lua_createtable(lua, 0, 4);
     lua_pushstring(lua, codes[static_cast<unsigned>(error.code)]);

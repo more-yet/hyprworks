@@ -144,7 +144,7 @@ bool valid_text(std::string_view text, std::size_t limit) {
         (text.empty() || g_utf8_validate(text.data(), static_cast<gssize>(text.size()), nullptr));
 }
 
-std::expected<void, std::string> validate(std::span<const Attribute> attributes, const Options& options) {
+std::expected<void, std::string> validate(std::span<const Attribute> attributes) {
     if (attributes.empty() || attributes.size() > 32)
         return std::unexpected("keyring requires between 1 and 32 attributes");
     std::size_t bytes = 0;
@@ -154,8 +154,6 @@ std::expected<void, std::string> validate(std::span<const Attribute> attributes,
             !valid_text(attribute.value, 4096) || bytes > 16384)
             return std::unexpected("invalid keyring attributes or attribute budget exceeded");
     }
-    if (options.timeout < std::chrono::milliseconds(1) || options.timeout > std::chrono::minutes(2))
-        return std::unexpected("keyring timeout must be between 1 and 120000 milliseconds");
     return {};
 }
 
@@ -195,12 +193,11 @@ struct Connection::State {
         SecretItem* item = nullptr;
         std::string label, collection;
         std::optional<Secret> value;
-        std::optional<Clock::time_point> deadline;
         unsigned removed = 0;
         bool unlock = false, submitted = false, terminal = false, cancel_requested = false;
 
-        Operation(Kind kind, std::uint64_t id, std::span<const Attribute> values, const Options& options)
-            : kind(kind), id(id), deadline(Clock::now() + options.timeout) {
+        Operation(Kind kind, std::uint64_t id, std::span<const Attribute> values)
+            : kind(kind), id(id) {
             for (const auto& attribute : values)
                 g_hash_table_insert(attributes, g_strndup(attribute.name.data(), attribute.name.size()),
                     g_strndup(attribute.value.empty() ? "" : attribute.value.data(), attribute.value.size()));
@@ -223,8 +220,7 @@ struct Connection::State {
     Status status{Phase::connecting, {}};
     std::unique_ptr<Operation> operation;
     std::optional<Result> result;
-    std::optional<Clock::time_point> opening_deadline = Clock::now() + std::chrono::seconds(10);
-    bool opening = true, opening_cancel_requested = false, stopping = false, done = false, reserved = true;
+    bool opening = true, opening_cancel_requested = false, stopping = false, done = false;
 
     State() {
         if (active_contexts.fetch_add(1) >= 8) {
@@ -244,7 +240,7 @@ struct Connection::State {
         g_clear_object(&opening_cancel);
         g_main_context_unref(context);
         ::close(fd);
-        if (reserved) active_contexts.fetch_sub(1);
+        if (!done) active_contexts.fetch_sub(1);
     }
 
     void notify() noexcept {
@@ -261,7 +257,6 @@ struct Connection::State {
         completed.error = error;
         result = std::move(completed);
         operation->terminal = true;
-        operation->deadline.reset();
         operation->cancel_requested = true;
         notify();
         g_main_context_wakeup(context);
@@ -278,19 +273,12 @@ struct Connection::State {
 
     bool opening_live() {
         std::lock_guard lock(mutex);
-        if (opening_deadline && Clock::now() >= *opening_deadline) {
-            status = {Phase::failed, "keyring connection timed out"};
-            opening_cancel_requested = true;
-        }
         return opening && status.phase == Phase::connecting && !stopping && !opening_cancel_requested;
     }
 
     void finish_open(bool success, const char* error = "Secret Service is unavailable") {
         std::lock_guard lock(mutex);
         opening = false;
-        if (opening_deadline && Clock::now() >= *opening_deadline)
-            status = {Phase::failed, "keyring connection timed out"};
-        opening_deadline.reset();
         if (!stopping && status.phase == Phase::connecting)
             status = success ? Status{Phase::ready, {}} : Status{Phase::failed, error};
         notify();
@@ -330,20 +318,15 @@ struct Connection::State {
 
     bool operation_live() {
         std::lock_guard lock(mutex);
-        if (operation->deadline && Clock::now() >= *operation->deadline)
-            cancel_operation(ActionOutcome::failed, "keyring operation timed out");
         return !operation->terminal && !stopping && status.phase == Phase::ready;
     }
 
     void finish_operation(Result completed) {
         std::lock_guard lock(mutex);
-        if (operation->deadline && Clock::now() >= *operation->deadline)
-            cancel_operation(ActionOutcome::failed, "keyring operation timed out");
         completed.id = operation->id;
         completed.may_have_executed = operation->submitted;
         if (!operation->terminal && !stopping) result = std::move(completed);
         operation->terminal = true;
-        operation->deadline.reset();
         operation->stage = Stage::complete;
         notify();
     }
@@ -507,8 +490,6 @@ struct Connection::State {
                 if ((opening_cancel_requested || shutting_down) && !g_cancellable_is_cancelled(opening_cancel))
                     cancel_opening = G_CANCELLABLE(g_object_ref(opening_cancel));
                 if (operation) {
-                    if (operation->deadline && Clock::now() >= *operation->deadline)
-                        cancel_operation(ActionOutcome::failed, "keyring operation timed out");
                     if (operation->cancel_requested && !g_cancellable_is_cancelled(operation->cancellable))
                         cancel_request = G_CANCELLABLE(g_object_ref(operation->cancellable));
                     const bool ready = operation->stage != Stage::pending && operation->stage != Stage::complete;
@@ -569,7 +550,6 @@ struct Connection::State {
         g_main_context_pop_thread_default(context);
         {
             std::lock_guard lock(mutex);
-            reserved = false;
             active_contexts.fetch_sub(1);
             done = true;
             notify();
@@ -615,7 +595,6 @@ std::optional<Result> Connection::stop() noexcept {
     if (!state_) return {};
     std::lock_guard lock(state_->mutex);
     state_->stopping = true;
-    state_->opening_deadline.reset();
     state_->opening_cancel_requested = true;
     state_->cancel_operation(ActionOutcome::cancelled, "");
     auto result = std::exchange(state_->result, {});
@@ -638,10 +617,6 @@ WaitSet Connection::prepare_wait() {
     if (!state_ || status_.phase == Phase::stopped) return wait;
     std::lock_guard lock(state_->mutex);
     wait.fd.fd = state_->fd;
-    wait.deadline = state_->opening_deadline;
-    if (state_->operation && state_->operation->deadline &&
-        (!wait.deadline || state_->operation->deadline < wait.deadline))
-        wait.deadline = state_->operation->deadline;
     if ((state_->result && (!state_->operation || state_->operation->cancel_requested)) || status_ != state_->status)
         wait.deadline = Clock::time_point::min();
     return wait;
@@ -654,15 +629,6 @@ Update Connection::dispatch(const WaitSet& ready) {
     std::lock_guard lock(state_->mutex);
     std::uint64_t value;
     while (::read(state_->fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
-    const auto now = Clock::now();
-    if (state_->opening_deadline && now >= *state_->opening_deadline) {
-        state_->opening_deadline.reset();
-        state_->status = {Phase::failed, "keyring connection timed out"};
-        state_->opening_cancel_requested = true;
-        g_main_context_wakeup(state_->context);
-    }
-    if (state_->operation && state_->operation->deadline && now >= *state_->operation->deadline)
-        state_->cancel_operation(ActionOutcome::failed, "keyring operation timed out");
     Update update;
     update.status_changed = status_ != state_->status;
     status_ = state_->status;
@@ -671,12 +637,12 @@ Update Connection::dispatch(const WaitSet& ready) {
     return update;
 }
 
-std::expected<std::uint64_t, std::string> Connection::lookup(std::span<const Attribute> attributes, bool unlock, const Options& options) {
-    if (const auto valid = validate(attributes, options); !valid) return std::unexpected(valid.error());
+std::expected<std::uint64_t, std::string> Connection::lookup(std::span<const Attribute> attributes, bool unlock) {
+    if (const auto valid = validate(attributes); !valid) return std::unexpected(valid.error());
     if (!state_ || status_.phase != Phase::ready) return std::unexpected("keyring is not ready");
     std::lock_guard lock(state_->mutex);
     if (const auto admitted = state_->admit(next_id_); !admitted) return std::unexpected(admitted.error());
-    auto operation = std::make_unique<State::Operation>(State::Kind::lookup, next_id_ + 1, attributes, options);
+    auto operation = std::make_unique<State::Operation>(State::Kind::lookup, next_id_ + 1, attributes);
     operation->unlock = unlock;
     state_->operation = std::move(operation);
     ++generation_;
@@ -686,8 +652,8 @@ std::expected<std::uint64_t, std::string> Connection::lookup(std::span<const Att
 
 std::expected<std::uint64_t, std::string> Connection::store(std::span<const Attribute> attributes,
     std::span<const std::byte> secret, std::string_view label, std::string_view content_type,
-    std::string_view collection, const Options& options) {
-    if (const auto valid = validate(attributes, options); !valid) return std::unexpected(valid.error());
+    std::string_view collection) {
+    if (const auto valid = validate(attributes); !valid) return std::unexpected(valid.error());
     if (secret.size() > max_secret_bytes) return std::unexpected("keyring secret exceeds 1048576 bytes");
     if (!valid_text(label, 4096) || content_type.empty() || !valid_text(content_type, 256) ||
         collection.empty() || !valid_text(collection, 1024))
@@ -703,7 +669,7 @@ std::expected<std::uint64_t, std::string> Connection::store(std::span<const Attr
     if (!state_ || status_.phase != Phase::ready) return std::unexpected("keyring is not ready");
     std::lock_guard lock(state_->mutex);
     if (const auto admitted = state_->admit(next_id_); !admitted) return std::unexpected(admitted.error());
-    auto operation = std::make_unique<State::Operation>(State::Kind::store, next_id_ + 1, attributes, options);
+    auto operation = std::make_unique<State::Operation>(State::Kind::store, next_id_ + 1, attributes);
     operation->label = label;
     operation->collection = collection;
     const std::string type(content_type);
@@ -715,12 +681,12 @@ std::expected<std::uint64_t, std::string> Connection::store(std::span<const Attr
     return ++next_id_;
 }
 
-std::expected<std::uint64_t, std::string> Connection::remove(std::span<const Attribute> attributes, const Options& options) {
-    if (const auto valid = validate(attributes, options); !valid) return std::unexpected(valid.error());
+std::expected<std::uint64_t, std::string> Connection::remove(std::span<const Attribute> attributes) {
+    if (const auto valid = validate(attributes); !valid) return std::unexpected(valid.error());
     if (!state_ || status_.phase != Phase::ready) return std::unexpected("keyring is not ready");
     std::lock_guard lock(state_->mutex);
     if (const auto admitted = state_->admit(next_id_); !admitted) return std::unexpected(admitted.error());
-    state_->operation = std::make_unique<State::Operation>(State::Kind::remove, next_id_ + 1, attributes, options);
+    state_->operation = std::make_unique<State::Operation>(State::Kind::remove, next_id_ + 1, attributes);
     ++generation_;
     g_main_context_wakeup(state_->context);
     return ++next_id_;

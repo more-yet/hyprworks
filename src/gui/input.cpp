@@ -322,7 +322,6 @@ static void send_payload(Gui& gui, const std::vector<ClipboardFormat>& formats, 
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return; }
     protocol(gui, [&] {
         Transfer transfer; transfer.source = found->payload;
-        transfer.deadline = Clock::now() + std::chrono::seconds(5);
         gui.clipboard.transfers.push_back(std::move(transfer));
         gui.clipboard.transfers.back().fd = fd; fd = -1;
     });
@@ -650,7 +649,6 @@ static const std::string& offered_mime(const Offer& offer, std::string_view mime
 static void receive_offer(Offer& offer, const std::string& mime, Transfer transfer) {
     auto& transfers = offer.gui->clipboard.transfers;
     if (transfers.size() == 16) throw std::runtime_error("clipboard transfer limit reached");
-    transfer.deadline = Clock::now() + std::chrono::seconds(5);
     transfers.push_back(std::move(transfer));
     int pipe[2];
     if (pipe2(pipe, O_CLOEXEC) < 0) { transfers.pop_back(); throw std::runtime_error("cannot create clipboard pipe"); }
@@ -888,7 +886,6 @@ static int on_clipboard(lua_State* lua) {
 void transfer_io(Transfer& transfer, short events) {
     if (transfer.fd < 0) return;
     try {
-        if (Clock::now() >= transfer.deadline) throw std::runtime_error("clipboard transfer timed out");
         if (events & POLLNVAL) throw std::runtime_error("invalid clipboard descriptor");
         if (!events) return;
         for (unsigned batch = 0;; ++batch) {
@@ -932,7 +929,7 @@ void Clipboard::prepare(WaitSet& wait) {
     wait_offset = wait.fds.size(); wait_count = transfers.size();
     for (const auto& transfer : transfers) {
         wait.append({transfer.fd, static_cast<short>(transfer.source ? POLLOUT : POLLIN), 0});
-        wait.include_deadline(transfer.fd < 0 ? Clock::time_point::min() : transfer.deadline);
+        if (transfer.fd < 0) wait.include_deadline(Clock::time_point::min());
     }
     if (pending) wait.include_deadline(Clock::time_point::min());
 }

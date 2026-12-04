@@ -81,7 +81,7 @@ struct TrayConnection::State {
     enum class Step { watcher_owner, register_host, list, item_owner, item_properties } step = Step::watcher_owner;
     bool own = false, acquired = false, more = false;
     std::string watcher_owner;
-    std::optional<Clock::time_point> deadline, refresh_at;
+    std::optional<Clock::time_point> refresh_at;
     std::exception_ptr callback_error;
     std::vector<ItemKey> registrations, hosts;
     struct Registration {
@@ -99,17 +99,16 @@ struct TrayConnection::State {
         query = sd_bus_slot_unref(query); command = sd_bus_slot_unref(command);
         object = sd_bus_slot_unref(object); ownership = sd_bus_slot_unref(ownership); owners = sd_bus_slot_unref(owners);
         watcher_signals = sd_bus_slot_unref(watcher_signals); item_signals = sd_bus_slot_unref(item_signals); property_signals = sd_bus_slot_unref(property_signals);
-        bus = sd_bus_close_unref(bus); pending = {}; deadline.reset(); refresh_at.reset(); installed = 0; acquired = more = false; watcher_owner.clear(); callback_error = {};
+        bus = sd_bus_close_unref(bus); pending = {}; refresh_at.reset(); installed = 0; acquired = more = false; watcher_owner.clear(); callback_error = {};
     }
     void invalidate() {
         if (!refresh_at) refresh_at = Clock::now() + std::chrono::milliseconds(16);
     }
     void publish() {
         publish_snapshot(snapshot, pending);
-        deadline.reset(); status = {Phase::ready, {}};
+        status = {Phase::ready, {}};
     }
     void send() {
-        deadline = Clock::now() + std::chrono::seconds(3);
         const bool owner = step == Step::watcher_owner || step == Step::item_owner;
         auto message = dbus::method(bus, owner ? "org.freedesktop.DBus" : step == Step::item_properties ? pending.items[item].key.owner.c_str() : watcher_owner.c_str(),
             owner ? "/org/freedesktop/DBus" : step == Step::item_properties ? pending.items[item].key.path.c_str() : watcher_path,
@@ -123,7 +122,7 @@ struct TrayConnection::State {
         }
         else check(sd_bus_message_append(message.get(), "s", step == Step::watcher_owner ? watcher : step == Step::item_owner ? pending.items[item].key.service.c_str() :
                                             item_interface));
-        check(sd_bus_call_async(bus, &query, message.get(), reply, this, 2000000));
+        check(sd_bus_call_async(bus, &query, message.get(), reply, this, UINT64_MAX));
     }
     void next_item() {
         bytes = 0;
@@ -314,7 +313,7 @@ struct TrayConnection::State {
             pending->key = {service, {}, path};
             auto query = dbus::method(state.bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner");
             check(sd_bus_message_append(query.get(), "s", service.c_str()));
-            check(sd_bus_call_async(state.bus, &pending->slot, query.get(), registration_reply, pending.get(), 2000000));
+            check(sd_bus_call_async(state.bus, &pending->slot, query.get(), registration_reply, pending.get(), UINT64_MAX));
             state.registering.push_back(std::move(pending));
             return 1;
         } catch (const std::exception& exception) { return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "%s", exception.what()); }
@@ -344,7 +343,7 @@ std::expected<void, std::string> TrayConnection::start(bool own_watcher, const s
     stop(); state.snapshot.reset(); state.own = own_watcher;
     try {
         dbus::open(state.bus, address);
-        state.status = {Phase::connecting, {}}; state.deadline = Clock::now() + std::chrono::seconds(10);
+        state.status = {Phase::connecting, {}};
         check(sd_bus_add_match_async(state.bus, &state.owners, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'", State::owner_changed, State::installed_reply, &state));
         check(sd_bus_add_match_async(state.bus, &state.watcher_signals, "type='signal',interface='org.kde.StatusNotifierWatcher'", State::signal, State::installed_reply, &state));
         check(sd_bus_add_match_async(state.bus, &state.item_signals, "type='signal',interface='org.kde.StatusNotifierItem'", State::signal, State::installed_reply, &state));
@@ -386,7 +385,7 @@ std::expected<std::uint64_t, std::string> TrayConnection::action(const ItemKey& 
         auto message = dbus::method(state.bus, key.owner.c_str(), key.path.c_str(), item_interface, member);
         check(sd_bus_message_append(message.get(), "ii", x, y));
         state.command_item = key;
-        check(sd_bus_call_async(state.bus, &state.command, message.get(), State::command_reply, &state, 2000000));
+        check(sd_bus_call_async(state.bus, &state.command, message.get(), State::command_reply, &state, UINT64_MAX));
         ++state.generation; return ++state.last_request;
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
@@ -397,7 +396,7 @@ std::expected<std::uint64_t, std::string> TrayConnection::scroll(const ItemKey& 
         auto message = dbus::method(state.bus, key.owner.c_str(), key.path.c_str(), item_interface, "Scroll");
         check(sd_bus_message_append(message.get(), "is", delta, horizontal ? "horizontal" : "vertical"));
         state.command_item = key;
-        check(sd_bus_call_async(state.bus, &state.command, message.get(), State::command_reply, &state, 2000000));
+        check(sd_bus_call_async(state.bus, &state.command, message.get(), State::command_reply, &state, UINT64_MAX));
         ++state.generation; return ++state.last_request;
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
@@ -405,7 +404,7 @@ WaitSet TrayConnection::prepare_wait() {
     auto& state = *state_;
     WaitSet wait; wait.generation = ++state.generation;
     if (!state.bus) return wait;
-    wait.deadline = state.deadline; dbus::prepare(state.bus, wait.fd, wait.deadline);
+    dbus::prepare(state.bus, wait.fd, wait.deadline);
     if (state.refresh_at && !state.query && state.installed == 4 && state.acquired && (!wait.deadline || *state.refresh_at < *wait.deadline)) wait.deadline = state.refresh_at;
     if (state.more || state.result) wait.deadline = Clock::time_point::min();
     return wait;
@@ -421,11 +420,9 @@ Update TrayConnection::dispatch(const WaitSet& ready) {
         state.more = dbus::process(state.bus, state.callback_error);
         std::erase_if(state.registering, [](const auto& registration) { return registration->done; });
         const auto now = Clock::now();
-        if (state.deadline && now >= *state.deadline) throw std::runtime_error("tray synchronization timed out");
         if (state.refresh_at && !state.query && state.installed == 4 && state.acquired && now >= *state.refresh_at) {
             state.refresh_at.reset(); state.pending = {}; state.item = state.bytes = state.binary = 0;
             state.step = State::Step::watcher_owner; state.status = {Phase::synchronizing, {}};
-            if (!state.deadline) state.deadline = now + std::chrono::seconds(10);
             state.send();
         }
     } catch (const std::exception& error) {

@@ -62,7 +62,7 @@ struct PowerConnection::State {
     unsigned installed = 0;
     bool more = false;
     std::uint64_t generation = 0;
-    std::optional<Clock::time_point> deadline, refresh_at;
+    std::optional<Clock::time_point> refresh_at;
     std::exception_ptr callback_error;
 
     void disconnect() noexcept {
@@ -70,7 +70,6 @@ struct PowerConnection::State {
         signals = sd_bus_slot_unref(signals);
         owner = sd_bus_slot_unref(owner);
         bus = sd_bus_close_unref(bus);
-        deadline.reset();
         refresh_at.reset();
         more = false;
         installed = 0;
@@ -91,7 +90,6 @@ struct PowerConnection::State {
     static int owner_changed(sd_bus_message*, void* userdata, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(userdata);
         state.request = sd_bus_slot_unref(state.request);
-        state.deadline.reset();
         state.status.phase = Phase::synchronizing;
         state.invalidate();
         return 0;
@@ -115,7 +113,7 @@ struct PowerConnection::State {
                                     step == Request::enumerate ? "EnumerateDevices" : "GetAll");
         if (step != Request::enumerate)
             check(sd_bus_message_append(message.get(), "s", step == Request::root ? service : device_interface));
-        check(sd_bus_call_async(bus, &request, message.get(), reply, this, 2000000));
+        check(sd_bus_call_async(bus, &request, message.get(), reply, this, UINT64_MAX));
     }
 
     static int reply(sd_bus_message* message, void* userdata, sd_bus_error*) noexcept {
@@ -125,7 +123,6 @@ struct PowerConnection::State {
             if (const auto* error = sd_bus_message_get_error(message)) {
                 state.status = {Phase::unavailable, error->message ? error->message : error->name};
                 state.pending = {};
-                state.deadline.reset();
                 return 0;
             }
             if (state.step == Request::enumerate) {
@@ -157,7 +154,6 @@ struct PowerConnection::State {
             if (state.step == Request::device && state.device == state.pending.devices.size()) {
                 publish_snapshot(state.snapshot, state.pending);
                 state.status = {Phase::ready, {}};
-                state.deadline.reset();
             } else
                 state.send();
         } catch (...) { state.callback_error = std::current_exception(); }
@@ -175,7 +171,6 @@ std::expected<void, std::string> PowerConnection::start(const std::string& addre
     try {
         dbus::open(state.bus, address, true);
         state.status = {Phase::connecting, {}};
-        state.deadline = Clock::now() + std::chrono::seconds(10);
         check(sd_bus_add_match_async(state.bus, &state.signals, "type='signal',sender='org.freedesktop.UPower',path_namespace='/org/freedesktop/UPower'",
                                     State::signal, State::match_installed, &state));
         check(sd_bus_add_match_async(state.bus, &state.owner,
@@ -208,7 +203,6 @@ WaitSet PowerConnection::prepare_wait() {
     wait.generation = ++state.generation;
     if (!state.bus)
         return wait;
-    wait.deadline = state.deadline;
     dbus::prepare(state.bus, wait.fd, wait.deadline);
     if (state.refresh_at && !state.request && state.installed == 2 && (!wait.deadline || *state.refresh_at < *wait.deadline))
         wait.deadline = state.refresh_at;
@@ -229,8 +223,6 @@ Update PowerConnection::dispatch(const WaitSet& ready) {
     try {
         state.more = dbus::process(state.bus, state.callback_error);
         const auto now = Clock::now();
-        if (state.deadline && now >= *state.deadline)
-            throw std::runtime_error("UPower synchronization timed out");
         if (state.refresh_at && !state.request && state.installed == 2 && now >= *state.refresh_at) {
             state.refresh_at.reset();
             state.pending = {};
@@ -238,7 +230,6 @@ Update PowerConnection::dispatch(const WaitSet& ready) {
             state.device = state.bytes = 0;
             state.step = State::Request::root;
             state.status = {Phase::synchronizing, {}};
-            state.deadline = now + std::chrono::seconds(10);
             state.send();
         }
     } catch (const std::exception& error) {

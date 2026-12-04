@@ -2,7 +2,6 @@
 
 #include <hyprworks/action.hpp>
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -24,7 +23,6 @@ struct LaunchRequest {
 
 struct LaunchWait {
     std::array<pollfd, 2> fds{};
-    std::optional<std::chrono::steady_clock::time_point> deadline;
 private:
     friend class LaunchJob;
     std::uint64_t generation = 0;
@@ -46,7 +44,6 @@ private:
     int pidfd_ = -1, channel_ = -1, reaper_slot_ = -1;
     bool authorized_ = false;
     std::uint64_t generation_ = 0;
-    std::chrono::steady_clock::time_point deadline_{};
 };
 
 }

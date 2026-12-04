@@ -2,6 +2,7 @@
 
 #include <hyprworks/authentication.hpp>
 #include <hyprworks/logind.hpp>
+#include <chrono>
 #include "ext-session-lock-v1-client.h"
 
 struct lua_State;
@@ -24,9 +25,8 @@ struct SessionLock {
     logind::WaitSet login_wait;
     std::size_t authentication_offset = 0, login_offset = 0;
     std::string pam_service, report_error, report_owner;
-    std::optional<authentication::Prompt> prompt;
-    std::optional<authentication::Result> result;
-    std::optional<authentication::Clock::time_point> unlock_deadline;
+    std::shared_ptr<const authentication::Prompt> prompt;
+    std::shared_ptr<const authentication::Result> result;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> surfaces_pending;
     std::optional<bool> desired_hint, reported_hint;
     std::uint64_t hint_action = 0, generation = 0;

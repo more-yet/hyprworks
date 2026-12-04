@@ -504,7 +504,6 @@ void prepare_media(Gui& gui, WaitSet& wait) {
         if (binding && binding->image->ready()) wait.include_deadline(Clock::time_point::min());
     for (const auto& binding : gui.media) if (binding) {
         if (binding->job.done.load(std::memory_order_acquire)) wait.include_deadline(Clock::time_point::min());
-        else wait.include_deadline(binding->job.started + std::chrono::hours(4));
     }
 }
 
@@ -521,7 +520,6 @@ int dispatch_media(Gui& gui) {
                     if (!job.submit(std::move(image))) ++binding->dropped;
                 }
                 if (binding->capture->error) throw std::runtime_error(binding->capture->error);
-                if (Clock::now() >= job.started + std::chrono::hours(4)) binding->stop();
             } catch (const std::exception& error) {
                 binding->error = error.what(); binding->capture.reset(); job.cancel();
             }

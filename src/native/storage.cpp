@@ -68,7 +68,7 @@ struct Connection::State {
     std::map<std::string, std::uint64_t> identities;
     std::vector<std::unique_ptr<Action>> actions;
     std::exception_ptr failure;
-    std::optional<Clock::time_point> refresh_at, connect_deadline;
+    std::optional<Clock::time_point> refresh_at;
     std::uint64_t generation = 0, next_id = 0, epoch = 0, read_epoch = 0;
     unsigned installed = 0, retries = 0;
     bool more = false, changed = false;
@@ -311,11 +311,11 @@ struct Connection::State {
         if (data.owner.empty()) {
             auto message = dbus::method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner");
             check(sd_bus_message_append(message.get(), "s", service));
-            check(sd_bus_call_async(bus, &query, message.get(), owner_reply, this, 5000000));
+            check(sd_bus_call_async(bus, &query, message.get(), owner_reply, this, UINT64_MAX));
         } else {
             auto message = dbus::method(bus, data.owner.c_str(), root, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
             read_epoch = epoch;
-            check(sd_bus_call_async(bus, &query, message.get(), read_reply, this, 5000000));
+            check(sd_bus_call_async(bus, &query, message.get(), read_reply, this, UINT64_MAX));
         }
     }
     template<class T> const T& object(const std::vector<T>& values, std::uint64_t id) {
@@ -356,7 +356,7 @@ struct Connection::State {
             if (!mount->options.empty()) option(message.get(), "options", mount->options);
         }
         check(sd_bus_message_close_container(message.get()));
-        check(sd_bus_call_async(bus, &action->slot, message.get(), action_reply, action.get(), 120000000));
+        check(sd_bus_call_async(bus, &action->slot, message.get(), action_reply, action.get(), UINT64_MAX));
         const auto id = action->result.id;
         actions.push_back(std::move(action));
         return id;
@@ -385,7 +385,7 @@ std::vector<Result> Connection::stop() noexcept {
     state.owner_watch = sd_bus_slot_unref(state.owner_watch);
     state.bus = sd_bus_close_unref(state.bus);
     state.status = {}; state.data = {}; state.published.reset(); state.identities.clear();
-    state.refresh_at.reset(); state.connect_deadline.reset(); state.failure = {};
+    state.refresh_at.reset(); state.failure = {};
     state.more = state.changed = false; state.installed = state.retries = 0;
     ++state.generation; ++state.epoch;
     return results;
@@ -397,7 +397,6 @@ std::expected<void, std::string> Connection::start(const Options& options) {
     const auto result = attempt([&] {
         dbus::open(state.bus, options.address, true);
         state.status.phase = dbus::Phase::connecting;
-        state.connect_deadline = Clock::now() + 10s;
         check(sd_bus_add_match_async(state.bus, &state.owner_watch,
             "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.UDisks2'",
             State::owner_changed, State::match_installed, &state));
@@ -422,7 +421,6 @@ WaitSet Connection::prepare_wait() {
     if (!state.bus) return wait;
     dbus::prepare(state.bus, wait.fd, wait.deadline);
     const auto due = [&](auto at) { if (at && (!wait.deadline || *at < *wait.deadline)) wait.deadline = at; };
-    due(state.connect_deadline);
     if (!state.query) due(state.refresh_at);
     if (state.more || state.changed || std::ranges::any_of(state.actions, [](const auto& action) { return action->complete; }))
         wait.deadline = Clock::time_point::min();
@@ -437,11 +435,8 @@ Update Connection::dispatch(const WaitSet& ready) {
     Update update;
     try {
         state.more = dbus::process(state.bus, state.failure);
-        if (state.installed == 2 && check(sd_bus_is_ready(state.bus))) {
+        if (state.installed == 2 && check(sd_bus_is_ready(state.bus)))
             state.status = {dbus::Phase::ready, {}};
-            state.connect_deadline.reset();
-        }
-        if (state.connect_deadline && Clock::now() >= *state.connect_deadline) throw std::runtime_error("storage connection timed out");
         state.advance();
         if (state.changed) {
             if (!state.published || *state.published != state.data) {

@@ -42,7 +42,7 @@ public:
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
-    std::expected<void, std::string> start(int input, int output, std::chrono::seconds timeout = std::chrono::seconds(60));
+    std::expected<void, std::string> start(int input, int output);
     void stop() noexcept;
     const Status& status() const noexcept;
     std::shared_ptr<const Request> request() const noexcept;

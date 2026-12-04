@@ -53,10 +53,9 @@ struct Agent::State {
     std::string owner, cookie;
     std::shared_ptr<const Request> request;
     std::vector<Event> events;
-    std::optional<Clock::time_point> deadline;
     std::uint64_t generation = 0, last_id = 0, last_prompt = 0, prompt = 0;
-    std::uint32_t uid = 0;
-    bool more = false, status_pending = false, session_done = false, authorized = false;
+    std::optional<bool> authorization;
+    bool more = false, status_pending = false;
     std::exception_ptr callback_error;
 
     void release_session() noexcept {
@@ -64,7 +63,7 @@ struct Agent::State {
         g_signal_handlers_disconnect_by_data(session, this);
         polkit_agent_session_cancel(session);
         g_object_unref(std::exchange(session, nullptr));
-        session_done = false; prompt = 0;
+        authorization.reset(); prompt = 0;
     }
 
     void release() noexcept {
@@ -78,7 +77,7 @@ struct Agent::State {
             g_main_context_release(context);
             g_main_context_unref(std::exchange(context, nullptr));
         }
-        deadline.reset(); poll_count = 0; more = false; callback_error = {};
+        poll_count = 0; more = false; callback_error = {};
     }
 
     void fail(const std::string& error) {
@@ -105,7 +104,7 @@ struct Agent::State {
             .request = {}, .text = std::string(text, length), .echo = echo});
     }
 
-    void initiate() {
+    void initiate(std::uint32_t uid) {
         release_session();
         auto* identity = polkit_unix_user_new(static_cast<int>(uid));
         session = polkit_agent_session_new(identity, cookie.c_str());
@@ -127,7 +126,7 @@ struct Agent::State {
         }), this);
         g_signal_connect(session, "completed", G_CALLBACK(+[](PolkitAgentSession*, gboolean authorized, void* data) noexcept {
             auto& state = *static_cast<State*>(data);
-            state.session_done = true; state.authorized = authorized; state.prompt = 0;
+            state.authorization = authorized; state.prompt = 0;
         }), this);
         const ScopedSigpipeBlock signals;
         g_main_context_push_thread_default(context);
@@ -144,7 +143,7 @@ struct Agent::State {
         release_session();
         if (cancelled) check(sd_bus_reply_method_errorf(call.get(), cancelled_error, "Authentication cancelled"));
         else check(sd_bus_reply_method_return(call.get(), ""));
-        call.reset(); request.reset(); cookie.clear(); deadline.reset(); ++generation;
+        call.reset(); request.reset(); cookie.clear(); ++generation;
     }
 
     static int registered(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
@@ -153,7 +152,7 @@ struct Agent::State {
             if (const auto* error = sd_bus_message_get_error(message))
                 throw std::runtime_error(error->message ? error->message : error->name);
             state.owner = sd_bus_message_get_sender(message);
-            state.status = {Phase::ready, {}}; state.deadline.reset(); state.status_pending = true;
+            state.status = {Phase::ready, {}}; state.status_pending = true;
         } catch (...) { state.callback_error = std::current_exception(); }
         return 1;
     }
@@ -237,7 +236,6 @@ struct Agent::State {
             state.events.push_back({.kind = EventKind::request, .id = request->id, .request = request, .text = {}});
             state.request = std::move(request); state.cookie = std::move(cookie);
             state.call.reset(sd_bus_message_ref(message));
-            state.deadline = Clock::now() + std::chrono::minutes(5);
             return 1;
         } catch (const std::exception& exception) { return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "%s", exception.what()); }
     }
@@ -303,16 +301,15 @@ std::expected<void, std::string> Agent::start(const Options& options, const std:
             State::owner_changed, &state));
         auto message = dbus::method(state.bus, authority, authority_path, authority_interface, "RegisterAuthenticationAgent");
         check(sd_bus_message_append(message.get(), "(sa{sv})ss", "unix-session", 1, "session-id", "s", session.c_str(), locale.c_str(), agent_path));
-        check(sd_bus_call_async(state.bus, &state.registration, message.get(), State::registered, &state, 5000000));
+        check(sd_bus_call_async(state.bus, &state.registration, message.get(), State::registered, &state, UINT64_MAX));
         state.status = {Phase::connecting, {}}; state.status_pending = true;
-        state.deadline = Clock::now() + std::chrono::seconds(5);
         return {};
     } catch (const std::exception& error) { state.fail(error.what()); return std::unexpected(state.status.error); }
 }
 
 WaitSet Agent::prepare_wait() {
     auto& state = *state_;
-    WaitSet wait; wait.generation = ++state.generation; wait.deadline = state.deadline;
+    WaitSet wait; wait.generation = ++state.generation;
     if (state.bus) {
         dbus::prepare(state.bus, wait.fds[0], wait.deadline);
         const bool ready = g_main_context_prepare(state.context, &state.priority);
@@ -329,7 +326,7 @@ WaitSet Agent::prepare_wait() {
             if (!wait.deadline || at < *wait.deadline) wait.deadline = at;
         }
     }
-    if (state.more || state.status_pending || !state.events.empty() || state.session_done || state.callback_error)
+    if (state.more || state.status_pending || !state.events.empty() || state.authorization || state.callback_error)
         wait.deadline = Clock::time_point::min();
     return wait;
 }
@@ -345,11 +342,7 @@ Update Agent::dispatch(const WaitSet& ready) {
         if (g_main_context_check(state.context, state.priority, state.polls.data(), state.poll_count))
             g_main_context_dispatch(state.context);
         if (state.callback_error) std::rethrow_exception(std::exchange(state.callback_error, {}));
-        if (state.deadline && Clock::now() >= *state.deadline) {
-            if (!state.request) throw std::runtime_error("Polkit registration timed out");
-            state.message(EventKind::error, "Authentication timed out");
-            state.finish(false, true);
-        } else if (state.session_done) state.finish(state.authorized, false);
+        if (state.authorization) state.finish(*state.authorization, false);
     } catch (const std::exception& error) { state.fail(error.what()); }
     return {std::exchange(state.status_pending, false), std::exchange(state.events, {})};
 }
@@ -361,7 +354,7 @@ std::expected<void, std::string> Agent::authenticate(std::uint64_t id, std::uint
     if (std::ranges::find(state.request->identities, uid, &Identity::uid) == state.request->identities.end())
         return std::unexpected("identity was not offered by Polkit");
     try {
-        state.uid = uid; state.initiate(); ++state.generation;
+        state.initiate(uid); ++state.generation;
         return {};
     } catch (const std::exception& error) { state.fail(error.what()); return std::unexpected(state.status.error); }
 }

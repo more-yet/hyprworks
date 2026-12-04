@@ -50,9 +50,8 @@ void WorkspaceConnection::Socket::reset() noexcept {
 
 WorkspaceConnection::WorkspaceConnection(ConnectionOptions options) : options_(options) {
     constexpr auto maximum = std::chrono::hours(24);
-    if (options.request_timeout <= std::chrono::milliseconds::zero() || options.request_timeout > maximum ||
-        options.event_coalesce < std::chrono::milliseconds::zero() || options.event_coalesce > maximum)
-        throw std::invalid_argument("connection durations must be positive (coalescing may be zero) and at most 24 hours");
+    if (options.event_coalesce < std::chrono::milliseconds::zero() || options.event_coalesce > maximum)
+        throw std::invalid_argument("event coalescing must be between zero and 24 hours");
 }
 
 WorkspaceConnection::~WorkspaceConnection() = default;
@@ -73,8 +72,7 @@ std::expected<void, Error> WorkspaceConnection::start(SessionTarget target, Time
         return std::unexpected(connected.error());
     }
     event_connecting_ = !*connected;
-    event_deadline_ = now + options_.request_timeout;
-    marker_retry_at_ = now;
+    marker_attempts_ = 0;
     status_.phase = event_connecting_ ? ConnectionPhase::connecting : ConnectionPhase::synchronizing;
     snapshot_before_switch_ = true;
     schedule_refresh(now);
@@ -112,7 +110,7 @@ std::expected<void, Error> WorkspaceConnection::refresh(TimePoint now) {
     return {};
 }
 
-std::expected<std::uint64_t, Error> WorkspaceConnection::switch_workspace(const WorkspaceKey& key, TimePoint now) {
+std::expected<std::uint64_t, Error> WorkspaceConnection::switch_workspace(const WorkspaceKey& key) {
     if (status_.phase != ConnectionPhase::ready)
         return std::unexpected(Error{ErrorCode::not_ready, "switch", "connection is not ready"});
     if (pending_switch_)
@@ -125,7 +123,7 @@ std::expected<std::uint64_t, Error> WorkspaceConnection::switch_workspace(const 
         return std::unexpected(command.error());
     if (last_request_id_ == UINT64_MAX)
         return std::unexpected(Error{ErrorCode::limit_exceeded, "switch", "request identifiers exhausted"});
-    pending_switch_ = PendingSwitch{++last_request_id_, key, std::move(*command), now + options_.request_timeout};
+    pending_switch_ = PendingSwitch{++last_request_id_, key, std::move(*command)};
     ++wait_generation_;
     return last_request_id_;
 }
@@ -140,14 +138,11 @@ WaitSet WorkspaceConnection::prepare_wait() const {
     if (!running(status_.phase))
         return wait;
     wait.fds[0] = {events_.fd, static_cast<short>(event_connecting_ ? POLLOUT : POLLIN), 0};
-    if (!subscription_ready_)
-        deadline(event_deadline_);
     if (command_phase_ != CommandPhase::idle) {
         wait.fds[1] = {command_.fd, static_cast<short>(command_phase_ == CommandPhase::reading ? POLLIN : POLLOUT), 0};
-        deadline(command_deadline_);
     } else if (!event_connecting_) {
         if (!subscription_ready_) {
-            deadline(marker_retry_at_);
+            deadline(TimePoint::min());
             return wait;
         }
         if (pending_switch_)
@@ -155,8 +150,6 @@ WaitSet WorkspaceConnection::prepare_wait() const {
         if (refresh_at_)
             deadline(*refresh_at_);
     }
-    if (pending_switch_)
-        deadline(pending_switch_->deadline);
     return wait;
 }
 
@@ -243,13 +236,7 @@ void WorkspaceConnection::start_command(CommandKind kind, std::string request, T
     command_kind_ = kind;
     request_ = std::move(request);
     reply_.clear();
-    command_deadline_ = now + options_.request_timeout;
-    if (kind == CommandKind::switch_workspace)
-        command_deadline_ = std::min(command_deadline_, pending_switch_->deadline);
-    if (kind == CommandKind::subscription_marker) {
-        command_deadline_ = std::min(command_deadline_, event_deadline_);
-        marker_retry_at_ = now + std::chrono::milliseconds(20);
-    }
+    if (kind == CommandKind::subscription_marker) ++marker_attempts_;
     auto connected = protocol::connect_socket(command_.fd, target_.directory + "/.socket.sock");
     if (!connected) {
         fail_command(connected.error(), now, result);
@@ -320,10 +307,6 @@ DispatchResult WorkspaceConnection::dispatch(const WaitSet& ready, TimePoint now
             return;
         if ((ready.fds[0].revents | ready.fds[1].revents) & POLLNVAL)
             throw std::logic_error("host closed a borrowed connection descriptor");
-        if (!subscription_ready_ && now >= event_deadline_) {
-            fail_connection(Error{ErrorCode::timeout, "subscribe", "event subscription was not confirmed before its deadline"}, ConnectionPhase::failed, result);
-            return;
-        }
         if (event_connecting_) {
             if (ready.fds[0].revents) {
                 if (auto connected = protocol::finish_connect(events_.fd); !connected) {
@@ -339,26 +322,21 @@ DispatchResult WorkspaceConnection::dispatch(const WaitSet& ready, TimePoint now
                 return;
         }
 
-        if (pending_switch_ && now >= pending_switch_->deadline) {
-            const Error error{ErrorCode::timeout, "switch", "switch deadline expired"};
-            if (command_phase_ != CommandPhase::idle && command_kind_ == CommandKind::switch_workspace) {
-                fail_command(error, now, result);
-            } else {
-                complete_switch(SwitchOutcome::failed, error, result);
-            }
-        }
-        if (command_phase_ != CommandPhase::idle) {
-            if (now >= command_deadline_)
-                fail_command(Error{ErrorCode::timeout, "command", "command deadline expired"}, now, result);
-            else if (ready.fds[1].revents)
-                advance_command(ready.fds[1].revents, now, result);
-        }
+        if (command_phase_ != CommandPhase::idle && ready.fds[1].revents)
+            advance_command(ready.fds[1].revents, now, result);
         if (!running(status_.phase) || event_connecting_ || command_phase_ != CommandPhase::idle)
             return;
         if (!subscription_ready_) {
-            if (now >= marker_retry_at_)
-                start_command(CommandKind::subscription_marker, "/dispatch hl.dsp.event(\"" + subscription_marker_ + "\")", now, result);
-            return;
+            read_events(0, now, result);
+            if (!running(status_.phase)) return;
+            if (!subscription_ready_) {
+                if (marker_attempts_ == 16)
+                    fail_connection(Error{ErrorCode::protocol, "subscribe", "event stream did not receive the subscription marker"},
+                        ConnectionPhase::failed, result);
+                else
+                    start_command(CommandKind::subscription_marker, "/dispatch hl.dsp.event(\"" + subscription_marker_ + "\")", now, result);
+                return;
+            }
         }
         if (pending_switch_ && !snapshot_before_switch_) {
             const auto workspace = std::ranges::lower_bound(snapshot_->workspaces, pending_switch_->key, {}, &Workspace::key);

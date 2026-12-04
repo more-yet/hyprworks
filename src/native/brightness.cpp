@@ -59,7 +59,6 @@ std::uint32_t attribute(sd_device* device, const char* key) {
 struct Connection::State {
     struct Action {
         std::uint64_t id, call, device;
-        Clock::time_point deadline;
     };
     dbus::Connection bus;
     dbus::Status status;
@@ -82,7 +81,7 @@ struct Connection::State {
     }
     void lookup_owner() {
         lookup = require(bus.call({"org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "GetNameOwner", {text(name)}, 5s}));
+            "org.freedesktop.DBus", "GetNameOwner", {text(name)}}));
     }
     void finish(std::size_t i, ActionOutcome outcome, bool executed, std::string error = {}) {
         const auto& action = actions[i];
@@ -217,10 +216,8 @@ struct Connection::State {
         if (!read && !lookup && refresh_at && now >= *refresh_at) {
             refresh_at.reset(); read_epoch = epoch;
             if (data.owner.empty()) lookup_owner();
-            else read = require(bus.call({data.owner, path, manager, "GetSession", {text(options.session)}, 5s}));
+            else read = require(bus.call({data.owner, path, manager, "GetSession", {text(options.session)}}));
         }
-        for (std::size_t i = actions.size(); i-- > 0;)
-            if (now >= actions[i].deadline) finish(i, ActionOutcome::failed, true, "Brightness operation timed out");
         if (devices_dirty) read_devices();
     }
     void publish() {
@@ -285,7 +282,6 @@ WaitSet Connection::prepare_wait() {
     if (state.monitor) wait.fds[1] = {sd_device_monitor_get_fd(state.monitor), POLLIN, 0};
     const auto due = [&](Clock::time_point at) { if (!wait.deadline || at < *wait.deadline) wait.deadline = at; };
     if (!state.read && !state.lookup && state.refresh_at) due(*state.refresh_at);
-    for (const auto& action : state.actions) due(action.deadline);
     if (state.changed || state.devices_dirty || !state.results.empty()) due(Clock::time_point::min());
     return wait;
 }
@@ -346,8 +342,8 @@ std::expected<std::uint64_t, std::string> Connection::set_brightness(std::uint64
         if (state.actions.size() + state.results.size() >= operation_limit) throw std::runtime_error("brightness action limit reached");
         const auto action = state.allocate_id();
         const auto call = require(state.bus.call({state.data.owner, state.data.session_path, session_interface, "SetBrightness",
-            {text(found->subsystem), text(found->name), {"u", static_cast<std::uint64_t>(value)}}, 30s, true}));
-        state.actions.push_back({action, call, id, Clock::now() + 30s});
+            {text(found->subsystem), text(found->name), {"u", static_cast<std::uint64_t>(value)}}, true}));
+        state.actions.push_back({action, call, id});
         return action;
     });
 }

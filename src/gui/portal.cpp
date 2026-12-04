@@ -54,7 +54,6 @@ constexpr std::array lockdown_keys{"disable-printing", "disable-save-to-disk", "
 constexpr char session_interface[] = "org.freedesktop.impl.portal.Session";
 constexpr char request_interface[] = "org.freedesktop.impl.portal.Request";
 constexpr char portal_type[] = "hyprworks.portal";
-constexpr auto request_timeout = std::chrono::minutes(3);
 constexpr std::size_t stream_limit = 256 * 1024 * 1024;
 std::atomic<unsigned> account_jobs{0};
 
@@ -1093,72 +1092,72 @@ Portal::Portal(Gui& gui, int fps, std::string directory, PortalAppearance appear
         {{"CreateSession", "oosa{sv}", "ua{sv}"}, {"SelectSources", "oosa{sv}", "ua{sv}"},
          {"Start", "oossa{sv}", "ua{sv}"}}, {},
         {{"version", number(6), true}, {"AvailableSourceTypes", number(0), false},
-         {"AvailableCursorModes", number(3), true}}, request_timeout));
+         {"AvailableCursorModes", number(3), true}}));
     require(bus.export_interface(path, settings,
         {{"Read", "ss", "v"}, {"ReadAll", "as", "a{sa{sv}}"}}, {{"SettingChanged", "ssv"}},
-        {{"version", number(1), true}}, std::chrono::seconds(5)));
+        {{"version", number(1), true}}));
     require(bus.export_interface(path, app_chooser,
         {{"ChooseApplication", "ossasa{sv}", "ua{sv}"}, {"UpdateChoices", "oas", ""}}, {},
-        {{"version", number(2), true}}, request_timeout));
-    require(bus.export_interface(path, access, {{"AccessDialog", "osssssa{sv}", "ua{sv}"}}, {}, {}, request_timeout));
+        {{"version", number(2), true}}));
+    require(bus.export_interface(path, access, {{"AccessDialog", "osssssa{sv}", "ua{sv}"}}, {}, {}));
     require(bus.export_interface(path, file_chooser,
         {{"OpenFile", "osssa{sv}", "ua{sv}"}, {"SaveFile", "osssa{sv}", "ua{sv}"}, {"SaveFiles", "osssa{sv}", "ua{sv}"}},
-        {}, {{"version", number(4), true}}, request_timeout));
+        {}, {{"version", number(4), true}}));
     require(bus.export_interface(path, global_shortcuts,
         {{"CreateSession", "oosa{sv}", "ua{sv}"}, {"BindShortcuts", "ooa(sa{sv})sa{sv}", "ua{sv}"},
          {"ListShortcuts", "oo", "ua{sv}"}},
         {{"Activated", "osta{sv}"}, {"Deactivated", "osta{sv}"}, {"ShortcutsChanged", "oa(sa{sv})"}},
-        {{"version", number(1), true}}, request_timeout));
+        {{"version", number(1), true}}));
     require(bus.export_interface(path, input_capture,
         {{"CreateSession2", "osa{sv}", "a{sv}"},
          {"Start", "oossa{sv}", "ua{sv}"}, {"GetZones", "oosa{sv}", "ua{sv}"},
          {"SetPointerBarriers", "oosa{sv}aa{sv}u", "ua{sv}"}, {"Enable", "osa{sv}", "ua{sv}"},
          {"Disable", "osa{sv}", "ua{sv}"}, {"Release", "osa{sv}", "ua{sv}"}, {"ConnectToEIS", "osa{sv}", "h"}},
         {{"Activated", "oa{sv}"}, {"Deactivated", "oa{sv}"}, {"Disabled", "oa{sv}"}, {"ZonesChanged", "oa{sv}"}},
-        {{"version", number(2), true}, {"SupportedCapabilities", number(gui.input_capture_manager ? 3 : 0), false}}, request_timeout));
+        {{"version", number(2), true}, {"SupportedCapabilities", number(gui.input_capture_manager ? 3 : 0), false}}));
     require(bus.export_interface(path, inhibit,
         {{"Inhibit", "ossua{sv}", ""}, {"CreateMonitor", "ooss", "u"}, {"QueryEndResponse", "o", ""}},
-        {{"StateChanged", "oa{sv}"}}, {}, request_timeout));
+        {{"StateChanged", "oa{sv}"}}, {}));
     (void)login.start();
     require(bus.export_interface(path, account, {{"GetUserInformation", "ossa{sv}", "ua{sv}"}}, {},
-        {{"version", number(1), true}}, request_timeout));
+        {{"version", number(1), true}}));
     require(bus.export_interface(path, launcher,
         {{"PrepareInstall", "osssva{sv}", "ua{sv}"}, {"RequestInstallToken", "sa{sv}", "u"}}, {},
-        {{"version", number(1), true}, {"SupportedLauncherTypes", number(3), true}}, request_timeout));
+        {{"version", number(1), true}, {"SupportedLauncherTypes", number(3), true}}));
     require(bus.export_interface(path, background,
         {{"GetAppState", "", "a{sv}"}, {"NotifyBackground", "oss", "ua{sv}"}},
-        {{"RunningApplicationsChanged", ""}}, {}, request_timeout));
-    require(bus.export_interface(path, wallpaper, {{"SetWallpaperURI", "osssa{sv}", "u"}}, {}, {}, request_timeout));
+        {{"RunningApplicationsChanged", ""}}, {}));
+    require(bus.export_interface(path, wallpaper, {{"SetWallpaperURI", "osssa{sv}", "u"}}, {}, {}));
     require(bus.export_interface(path, usb, {{"AcquireDevices", "ossa(sa{sv}a{sv})a{sv}", "ua{sv}"}}, {},
-        {{"version", number(1), true}}, request_timeout));
+        {{"version", number(1), true}}));
     require(bus.export_interface(path, clipboard,
         {{"RequestClipboard", "oa{sv}", ""}, {"SetSelection", "oa{sv}", ""}, {"SelectionWrite", "ou", "h"},
          {"SelectionWriteDone", "oub", ""}, {"SelectionRead", "os", "h"}},
         {{"SelectionOwnerChanged", "oa{sv}"}, {"SelectionTransfer", "osu"}},
-        {{"version", number(1), true}}, std::chrono::seconds(10)));
+        {{"version", number(1), true}}));
     require(bus.export_interface(path, remote_desktop,
         {{"CreateSession", "oosa{sv}", "ua{sv}"}, {"SelectDevices", "oosa{sv}", "ua{sv}"},
          {"Start", "oossa{sv}", "ua{sv}"}, {"ConnectToEIS", "osa{sv}", "h"}}, {},
-        {{"version", number(2), true}, {"AvailableDeviceTypes", number(0), false}}, request_timeout));
+        {{"version", number(2), true}, {"AvailableDeviceTypes", number(0), false}}));
     std::vector<dbus::Property> properties;
     const auto values = restrictions.values();
     for (std::size_t i = 0; i < lockdown_keys.size(); ++i)
         properties.push_back({lockdown_keys[i], {"b", values[i]}, false});
-    require(bus.export_interface(path, lockdown, {}, {}, properties, std::chrono::seconds(5)));
+    require(bus.export_interface(path, lockdown, {}, {}, properties));
     require(bus.export_interface(path, notification,
         {{"AddNotification", "ssa{sv}", ""}, {"RemoveNotification", "ss", ""}}, {{"ActionInvoked", "sssav"}},
-        {{"version", number(1), true}}, std::chrono::seconds(5)));
+        {{"version", number(1), true}}));
     require(bus.export_interface(path, email, {{"ComposeEmail", "ossa{sv}", "ua{sv}"}}, {},
-        {{"version", number(4), true}}, request_timeout));
+        {{"version", number(4), true}}));
     require(bus.export_interface(path, printing,
         {{"PreparePrint", "osssa{sv}a{sv}a{sv}", "ua{sv}"}, {"Print", "osssha{sv}", "ua{sv}"}}, {},
-        {{"version", number(3), true}}, request_timeout));
+        {{"version", number(3), true}}));
     require(bus.export_interface(path, screenshot,
         {{"Screenshot", "ossa{sv}", "ua{sv}"}, {"PickColor", "ossa{sv}", "ua{sv}"}}, {},
-        {{"version", number(3), true}, {"AvailableTargets", number(0), false}}, request_timeout));
+        {{"version", number(3), true}, {"AvailableTargets", number(0), false}}));
     require(bus.subscribe(std::string("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='") + frontend_name + "'"));
     frontend_query = require(bus.call({"org.freedesktop.DBus", "/org/freedesktop/DBus",
-        "org.freedesktop.DBus", "GetNameOwner", {text(frontend_name)}, std::chrono::seconds(5)}));
+        "org.freedesktop.DBus", "GetNameOwner", {text(frontend_name)}}));
     start_windows(gui);
     emails.reserve(4);
     print_jobs.reserve(4); print_tokens.reserve(16);
@@ -1184,7 +1183,7 @@ void Portal::stop() {
     while (!inhibitors.empty()) close_inhibitor(0);
     for (auto& item : emails) close_email(*item);
     emails.clear();
-    for (auto& job : print_jobs) job->cancelled = true;
+    for (auto& job : print_jobs) job->cancel();
     for (auto& job : screenshots.jobs) job->cancelled = true;
     notifications.clear(); activations.clear(); results.clear(); print_tokens.clear();
     login.stop();
@@ -1232,7 +1231,7 @@ void Portal::close_session(std::size_t index, std::uint32_t code, std::string_vi
 std::expected<void, std::string> Portal::close_dialog(std::size_t index, std::uint32_t code, Value results) {
     const auto& dialog = dialogs[index];
     if (code) screenshots.cancel(dialog.token);
-    for (auto& job : print_jobs) if (job->token == dialog.token) { job->cancelled = true; job->token = 0; }
+    for (auto& job : print_jobs) if (job->token == dialog.token) { job->cancel(); job->token = 0; }
     const bool simple = dialog.kind == PortalDialog::Kind::launcher_token || dialog.kind == PortalDialog::Kind::wallpaper;
     if (dialog.kind == PortalDialog::Kind::background && code) results = dictionary({{"result", number(0)}});
     const auto replied = bus.reply(dialog.request, simple ? Body{number(code)} : Body{number(code), std::move(results)});
@@ -1432,7 +1431,7 @@ void Portal::choose(std::uint64_t token, std::uint64_t source_revision, const st
         streams.push_back(std::make_unique<PortalStream>(*this, *source, session.cursor == 2));
     session.streams = std::move(streams); session.phase = PortalSession::Phase::starting;
     session.persistence = persistence; session.restore_outputs = std::move(restore_outputs);
-    session.deadline = Clock::now() + std::chrono::seconds(10); changed = true;
+    changed = true;
 }
 
 void Portal::settings_method(const dbus::Event& event) {
@@ -1492,7 +1491,7 @@ void Portal::dialog_method(const dbus::Event& event) {
     if (dialog.kind == PortalDialog::Kind::account) dialog.account_lookup = PortalAccount::start(gui.owner.wake_fd);
     dialog.token = ++next_token;
     if (!dialog.path.empty())
-        require(bus.export_interface(dialog.path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+        require(bus.export_interface(dialog.path, request_interface, {{"Close", "", ""}}, {}, {}));
     dialogs.push_back(std::move(dialog));
     changed = true;
 }
@@ -1541,7 +1540,7 @@ void Portal::respond(std::uint64_t token, std::uint64_t decision_revision, std::
             session->clipboard_granted = enabled;
             session->input = std::move(input); session->request = 0;
             require(bus.unexport(session->request_path, request_interface)); session->request_path.clear();
-            session->phase = PortalSession::Phase::streaming; session->deadline.reset(); changed = true;
+            session->phase = PortalSession::Phase::streaming; changed = true;
         }
         return;
     }
@@ -1572,9 +1571,8 @@ PortalSession& Portal::create_session(const std::string& session_path, const std
     if (sessions.size() >= 8 || next_token == UINT64_MAX) throw std::runtime_error("portal session capacity reached");
     PortalSession session;
     session.kind = kind; session.path = session_path; session.app = app; session.token = ++next_token;
-    session.deadline = Clock::now() + request_timeout;
     require(bus.export_interface(session_path, session_interface, {{"Close", "", ""}}, {{"Closed", ""}},
-        {{"version", number(1), true}}, request_timeout));
+        {{"version", number(1), true}}));
     sessions.push_back(std::move(session)); changed = true;
     return sessions.back();
 }
@@ -1614,7 +1612,7 @@ void Portal::inhibit_method(const dbus::Event& event) {
         auto& session = create_session(string(args[1]), string(args[2]), PortalSession::Kind::monitor);
         const auto replied = bus.reply(event.id, {number(0)});
         if (!replied) { close_session(sessions.size() - 1); require(replied); }
-        session.deadline.reset(); session.phase = PortalSession::Phase::streaming; monitor_dirty = true;
+        session.phase = PortalSession::Phase::streaming; monitor_dirty = true;
         return;
     }
     if (event.member == "QueryEndResponse") {
@@ -1638,7 +1636,7 @@ void Portal::inhibit_method(const dbus::Event& event) {
     std::string what;
     if (inhibitor.flags & 4) what = "sleep";
     if (inhibitor.flags & 8) what += what.empty() ? "idle" : ":idle";
-    require(bus.export_interface(inhibitor.path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+    require(bus.export_interface(inhibitor.path, request_interface, {{"Close", "", ""}}, {}, {}));
     try {
         if (!what.empty()) inhibitor.action = require(login.inhibit(what, inhibitor.app.empty() ? "Portal application" : inhibitor.app,
             inhibitor.reason.empty() ? "Application requested inhibition" : inhibitor.reason, "block"));
@@ -1689,7 +1687,7 @@ std::uint64_t Portal::notification_action(std::uint64_t notification_token, std:
             else if (character == '-') character = '_';
         }
         const auto call = require(bus.call({found->app, app_path, "org.freedesktop.Application", "ActivateAction",
-            {text(action.id.substr(4)), {"av", action.parameter}, std::move(platform)}, std::chrono::seconds(5)}));
+            {text(action.id.substr(4)), {"av", action.parameter}, std::move(platform)}}));
         activations.push_back({call, id});
     } else {
         auto parameters = action.parameter;
@@ -1742,7 +1740,7 @@ void Portal::email_method(const dbus::Event& event) {
         }
     }
     const auto token = dialog_option(options, "activation_token", bytes);
-    require(bus.export_interface(pending->path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+    require(bus.export_interface(pending->path, request_interface, {{"Close", "", ""}}, {}, {}));
     const auto launched = pending->launch.start({hyprworks::native::LaunchKind::uri, uri, {}, {}, token});
     if (!launched) {
         (void)bus.unexport(pending->path, request_interface);
@@ -1769,7 +1767,7 @@ void Portal::print_method(const dbus::Event& event) {
         options.title = dialog.title; options.document = dialog.print->document;
         dialog.print->phase = PortalDialog::Print::Phase::printing;
     }
-    require(bus.export_interface(dialog.path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+    require(bus.export_interface(dialog.path, request_interface, {{"Close", "", ""}}, {}, {}));
     try { print_jobs.push_back(std::make_unique<PrintJob>(dialog.token, gui.owner.wake_fd, std::move(options))); }
     catch (...) { (void)bus.unexport(dialog.path, request_interface); throw; }
     if (prepared != print_tokens.end()) print_tokens.erase(prepared);
@@ -1820,10 +1818,10 @@ void Portal::input_method(const dbus::Event& event) {
         const auto found = std::ranges::find(sessions, string(args[1]), &PortalSession::path);
         if (found == sessions.end() || found->kind != PortalSession::Kind::input || found->app != string(args[2]) ||
             found->phase != PortalSession::Phase::created) throw std::runtime_error("input capture session is not ready to start");
-        require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+        require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}));
         found->request_path = request_path; found->request = event.id; found->parent = std::move(parent);
         found->types = static_cast<std::uint32_t>(integer(*capabilities)) & 3;
-        found->phase = PortalSession::Phase::choosing; found->deadline = Clock::now() + request_timeout; changed = true;
+        found->phase = PortalSession::Phase::choosing; changed = true;
         return;
     }
     const bool request = event.member == "GetZones" || event.member == "SetPointerBarriers";
@@ -1870,7 +1868,7 @@ void Portal::input_method(const dbus::Event& event) {
     }
     if (event.member == "ConnectToEIS") {
         if (input.connected || input.connect_request) throw std::runtime_error("input capture transport already connected");
-        input.connect_request = event.id; found->deadline = Clock::now() + std::chrono::seconds(5);
+        input.connect_request = event.id;
         return;
     }
     if (event.member == "Enable") {
@@ -1934,10 +1932,10 @@ void Portal::shortcuts_method(const dbus::Event& event) {
         throw std::runtime_error("invalid portal request identity");
     auto parent = dialog_text(args[3], bytes, 4096);
     require(shortcuts->connection.attach(gui.display, session.app, shortcuts->bindings, [&state = gui.owner]() noexcept { wake(state); }));
-    require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+    require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}));
     session.request_path = request_path; session.parent = std::move(parent); session.request = event.id;
     session.shortcuts = std::move(shortcuts); session.phase = PortalSession::Phase::starting;
-    session.deadline = Clock::now() + std::chrono::seconds(5); changed = true;
+    changed = true;
 }
 
 void Portal::screencast_method(const dbus::Event& event) {
@@ -2000,9 +1998,9 @@ void Portal::screencast_method(const dbus::Event& event) {
         throw std::runtime_error("invalid portal request identity");
     if (string(args[3]).size() > 1024) throw std::runtime_error("parent window identifier exceeds limit");
     std::string parent = string(args[3]), request_object = request_path;
-    require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+    require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}));
     session.parent = std::move(parent); session.request = event.id; session.request_path = std::move(request_object);
-    session.phase = PortalSession::Phase::choosing; session.deadline = Clock::now() + request_timeout;
+    session.phase = PortalSession::Phase::choosing;
     changed = true;
 }
 
@@ -2063,9 +2061,9 @@ void Portal::remote_method(const dbus::Event& event) {
         const auto& request_path = string(args[0]);
         if (!request_path.starts_with("/org/freedesktop/portal/desktop/request/") || request_path.size() > 1024 ||
             string(args[3]).size() > 1024) throw std::runtime_error("invalid remote desktop request identity");
-        require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+        require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}));
         session.parent = string(args[3]); session.request_path = request_path; session.request = event.id;
-        session.phase = PortalSession::Phase::choosing; session.deadline = Clock::now() + request_timeout;
+        session.phase = PortalSession::Phase::choosing;
         changed = true;
         return;
     }
@@ -2093,7 +2091,6 @@ void prepare_portal(Portal& portal, WaitSet& wait) {
         email->wait = email->launch.prepare_wait();
         email->offset = wait.fds.size();
         for (const auto& fd : email->wait.fds) wait.append(fd);
-        wait.include_deadline(email->wait.deadline);
     }
     wait.include_deadline(portal.screenshots.deadline());
     portal.bus_wait = portal.bus.prepare_wait();
@@ -2104,7 +2101,6 @@ void prepare_portal(Portal& portal, WaitSet& wait) {
     wait.include_deadline(portal.login_wait.deadline);
     if (portal.loop) wait.append({pw_loop_get_fd(portal.loop), POLLIN, 0});
     for (auto& session : portal.sessions) {
-        wait.include_deadline(session.deadline);
         if (session.clipboard) session.clipboard->prepare(wait);
         if (session.remote) session.remote->prepare(wait);
         if (session.shortcuts) {
@@ -2188,7 +2184,7 @@ void read_portal(Portal& portal, const WaitSet& wait) {
                 portal.close_session(i); continue;
             }
             require(portal.bus.unexport(session.request_path, request_interface));
-            session.request_path.clear(); session.request = 0; session.deadline.reset();
+            session.request_path.clear(); session.request = 0;
             session.phase = PortalSession::Phase::streaming; portal.changed = true;
         }
         for (const auto& shortcut : update.events) {
@@ -2242,7 +2238,7 @@ void read_portal(Portal& portal, const WaitSet& wait) {
                     portal.frontend = string(event.arguments[2]);
                 }
                 break;
-            case dbus::EventKind::expired:
+            case dbus::EventKind::retired:
                 for (auto& email : portal.emails) if (email->request == event.id) portal.close_email(*email);
                 for (std::size_t i = portal.sessions.size(); i-- > 0;)
                     if (portal.sessions[i].request == event.id ||
@@ -2327,9 +2323,6 @@ int dispatch_portal(Portal& portal) {
     }
     for (std::size_t i = portal.sessions.size(); i-- > 0;) {
         auto& session = portal.sessions[i];
-        if (session.deadline && Clock::now() >= *session.deadline) {
-            portal.close_session(i, 2, "Portal session request timed out"); continue;
-        }
         if (session.remote) {
             if (session.remote->zone_set != portal.zone_set || portal.screen_locked ||
                 (portal.gui.session_lock && portal.gui.session_lock->active())) session.remote->failed = true;
@@ -2344,7 +2337,7 @@ int dispatch_portal(Portal& portal) {
             auto& input = *session.input;
             const auto descriptor = require(dbus::FileDescriptor::duplicate(input.fd));
             if (!portal.bus.reply(input.connect_request, {{"h", descriptor}})) { portal.close_session(i); continue; }
-            close(std::exchange(input.fd, -1)); input.connected = true; input.connect_request = 0; session.deadline.reset();
+            close(std::exchange(input.fd, -1)); input.connected = true; input.connect_request = 0;
         }
         if (session.kind != PortalSession::Kind::screen && session.kind != PortalSession::Kind::remote) continue;
         std::string failure;
@@ -2398,7 +2391,7 @@ int dispatch_portal(Portal& portal) {
             }
             session.request = 0;
             require(portal.bus.unexport(session.request_path, request_interface)); session.request_path.clear();
-            session.phase = PortalSession::Phase::streaming; session.deadline.reset(); portal.changed = true;
+            session.phase = PortalSession::Phase::streaming; portal.changed = true;
         }
     }
     if (portal.background_revision != portal.gui.windows->revision || portal.background_phase != portal.gui.windows->phase) {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "ext-data-control-v1-client.h"
-#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -17,7 +16,6 @@ struct PortalClipboard {
         std::string mime;
         int fd = -1;
         bool announced = false, delivered = false;
-        std::chrono::steady_clock::time_point deadline;
     };
     Portal& portal;
     std::string session;

@@ -74,7 +74,6 @@ struct Connection::State {
     enum class Step { manager, current, list, session, capability };
     struct Action {
         std::uint64_t id = 0, call = 0, object = 0, source = 0;
-        Clock::time_point deadline{};
         std::optional<Inhibitor> inhibitor{};
     };
     struct Lease { Inhibitor info; dbus::FileDescriptor fd; };
@@ -91,7 +90,7 @@ struct Connection::State {
     std::vector<Lease> leases;
     std::uint64_t lookup = 0, read = 0, epoch = 0, read_epoch = 0, last_id = 0, generation = 0;
     unsigned retries = 0;
-    std::optional<Clock::time_point> refresh_at, deadline;
+    std::optional<Clock::time_point> refresh_at;
     bool changed = false;
 
     State() { actions.reserve(operation_limit); results.reserve(operation_limit); leases.reserve(operation_limit); }
@@ -100,13 +99,13 @@ struct Connection::State {
         return ++last_id;
     }
     std::uint64_t call(std::string object, std::string interface, std::string member,
-        Body arguments = {}, std::chrono::milliseconds timeout = 5s, bool interactive = false) {
+        Body arguments = {}, bool interactive = false) {
         return require(bus.call({data.owner, std::move(object), std::move(interface), std::move(member),
-            std::move(arguments), timeout, interactive}));
+            std::move(arguments), interactive}));
     }
     void lookup_owner() {
         lookup = require(bus.call({"org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "GetNameOwner", {text(name)}, 5s}));
+            "org.freedesktop.DBus", "GetNameOwner", {text(name)}}));
     }
     void invalidate() {
         ++epoch;
@@ -117,7 +116,7 @@ struct Connection::State {
     }
     void discard_read() {
         if (read) (void)bus.cancel(std::exchange(read, 0));
-        deadline.reset(); pending = {};
+        pending = {};
     }
     void finish(std::size_t i, ActionOutcome outcome, bool executed, std::string error = {}) {
         const auto& action = actions[i];
@@ -162,8 +161,8 @@ struct Connection::State {
     std::uint64_t submit(Action action, std::string member, Body arguments = {}) {
         if (data.phase != Phase::ready) throw std::runtime_error("logind is not ready");
         if (actions.size() + results.size() >= operation_limit) throw std::runtime_error("logind action limit reached");
-        action.id = allocate_id(); action.deadline = Clock::now() + 30s;
-        action.call = call(path, manager, std::move(member), std::move(arguments), 30s, true);
+        action.id = allocate_id();
+        action.call = call(path, manager, std::move(member), std::move(arguments), true);
         const auto id = action.id;
         actions.push_back(std::move(action));
         return id;
@@ -172,8 +171,8 @@ struct Connection::State {
         if (data.phase != Phase::ready) throw std::runtime_error("logind is not ready");
         if (actions.size() + results.size() >= operation_limit) throw std::runtime_error("logind action limit reached");
         const auto& source = current();
-        Action action{.id = allocate_id(), .object = source.id, .source = source.id, .deadline = Clock::now() + 5s};
-        action.call = call(source.path, session_interface, member, {{"b", value}}, 5s);
+        Action action{.id = allocate_id(), .object = source.id, .source = source.id};
+        action.call = call(source.path, session_interface, member, {{"b", value}});
         const auto id = action.id;
         actions.push_back(std::move(action));
         return id;
@@ -235,7 +234,7 @@ void Connection::State::read_next() {
         pending.phase = Phase::ready; pending.owner = data.owner; pending.revision = data.revision;
         pending.last_sleep = data.last_sleep; pending.last_resume = data.last_resume;
         data = std::move(pending);
-        deadline.reset(); retries = 0; changed = true;
+        retries = 0; changed = true;
         break;
     }
 }
@@ -367,17 +366,13 @@ void Connection::State::event(const dbus::Event& event) {
 
 void Connection::State::advance() {
     const auto now = Clock::now();
-    if (deadline && now >= *deadline) fail_read("Logind synchronization timed out", true);
     if (!read && !lookup && refresh_at && now >= *refresh_at) {
         refresh_at.reset(); read_epoch = epoch;
         if (data.owner.empty()) lookup_owner();
         else {
-            deadline = now + 15s;
             pending = {}; step = Step::manager; read_next();
         }
     }
-    for (std::size_t i = actions.size(); i-- > 0;)
-        if (now >= actions[i].deadline) finish(i, ActionOutcome::failed, true, "Logind operation timed out");
 }
 
 Connection::Connection() : state_(std::make_unique<State>()) {}
@@ -390,7 +385,7 @@ std::vector<ActionResult> Connection::stop() noexcept {
     for (std::size_t i = state.actions.size(); i-- > 0;) state.finish(i, ActionOutcome::cancelled, true);
     state.leases.clear(); state.bus.stop(); state.status = {};
     state.data = {}; state.published.reset(); state.pending = {};
-    state.lookup = state.read = 0; state.refresh_at.reset(); state.deadline.reset(); state.retries = 0;
+    state.lookup = state.read = 0; state.refresh_at.reset(); state.retries = 0;
     state.current_path.clear(); state.changed = false; ++state.generation; ++state.epoch;
     return std::exchange(state.results, {});
 }
@@ -427,8 +422,6 @@ WaitSet Connection::prepare_wait() {
     wait.fd = wait.bus.fd; wait.deadline = wait.bus.deadline;
     const auto due = [&](Clock::time_point at) { if (!wait.deadline || at < *wait.deadline) wait.deadline = at; };
     if (!state.read && !state.lookup && state.refresh_at) due(*state.refresh_at);
-    if (state.deadline) due(*state.deadline);
-    for (const auto& action : state.actions) due(action.deadline);
     if (state.changed || !state.results.empty()) due(Clock::time_point::min());
     return wait;
 }

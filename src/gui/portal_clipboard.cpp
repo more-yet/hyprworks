@@ -74,8 +74,7 @@ const ext_data_control_source_v1_listener source_listener{
             if (clipboard.writes.size() == 16 || clipboard.portal.next_clipboard_serial == UINT32_MAX ||
                 !std::ranges::contains(clipboard.types, mime)) throw std::runtime_error("clipboard transfer unavailable");
             if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) throw std::runtime_error("cannot protect clipboard descriptor");
-            clipboard.writes.push_back({++clipboard.portal.next_clipboard_serial, mime, fd, false, false,
-                dbus::Clock::now() + std::chrono::seconds(10)});
+            clipboard.writes.push_back({++clipboard.portal.next_clipboard_serial, mime, fd});
         } catch (...) { close(fd); clipboard.failed = true; }
     },
     .cancelled = [](void* data, ext_data_control_source_v1* source) {
@@ -118,7 +117,7 @@ void PortalClipboard::publish(std::vector<std::string> formats) {
 void PortalClipboard::prepare(WaitSet& wait) {
     if (changed || failed) wait.include_deadline(dbus::Clock::time_point::min());
     for (const auto& write : writes)
-        wait.include_deadline(write.announced ? write.deadline : dbus::Clock::time_point::min());
+        if (!write.announced) wait.include_deadline(dbus::Clock::time_point::min());
 }
 void PortalClipboard::dispatch() {
     if (changed) {
@@ -130,11 +129,6 @@ void PortalClipboard::dispatch() {
             portal.frontend));
         changed = false;
     }
-    std::erase_if(writes, [](auto& write) {
-        if (dbus::Clock::now() < write.deadline) return false;
-        if (write.fd >= 0) close(write.fd);
-        return true;
-    });
     for (auto& write : writes) if (!write.announced) {
         require(portal.bus.emit(path, interface, "SelectionTransfer",
             {{"o", session}, {"s", write.mime}, {"u", std::uint64_t(write.serial)}}, portal.frontend));
@@ -187,7 +181,7 @@ void Portal::clipboard_method(const dbus::Event& event) {
     } else if (event.member == "SelectionWrite" || event.member == "SelectionWriteDone") {
         const auto serial = std::get<std::uint64_t>(args[1].data);
         const auto write = std::ranges::find(clipboard.writes, serial, &PortalClipboard::Write::serial);
-        if (write == clipboard.writes.end() || !write->announced || dbus::Clock::now() >= write->deadline)
+        if (write == clipboard.writes.end() || !write->announced)
             throw std::runtime_error("clipboard transfer is stale");
         if (event.member == "SelectionWrite") {
             if (write->delivered) throw std::runtime_error("clipboard transfer was already delivered");

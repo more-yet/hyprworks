@@ -128,10 +128,10 @@ std::expected<void, std::string> LaunchJob::start(const LaunchRequest& request) 
         spawn_check(posix_spawnattr_setsigdefault(&attributes, &defaults));
         spawn_check(posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
         reaper_slot_ = host::detail::reserve_child();
-        char* const argv[]{const_cast<char*>(executable.c_str()), nullptr};
+        const auto parent = std::to_string(getpid());
+        char* const argv[]{const_cast<char*>(executable.c_str()), const_cast<char*>(parent.c_str()), nullptr};
         spawn_check(pidfd_spawn(&pidfd_, executable.c_str(), &actions, &attributes, argv, environ));
         channel_ = std::exchange(sockets[0], -1);
-        deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         ++generation_;
         posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);
         close_fd(input); close_fd(sockets[1]);
@@ -149,7 +149,6 @@ LaunchWait LaunchJob::prepare_wait() {
     LaunchWait wait;
     wait.generation = ++generation_;
     wait.fds = {{{channel_, POLLIN, 0}, {pidfd_, POLLIN, 0}}};
-    if (pidfd_ >= 0) wait.deadline = deadline_;
     return wait;
 }
 
@@ -158,7 +157,6 @@ std::optional<ActionResult> LaunchJob::dispatch(const LaunchWait& ready) {
         return {};
     ++generation_;
     try {
-        if (std::chrono::steady_clock::now() >= deadline_) throw std::runtime_error("launch helper timed out");
         if (ready.fds[0].revents || ready.fds[1].revents) {
             for (unsigned turn = 0; turn < 3; ++turn) {
                 std::array<char, sizeof(Packet) + error_limit> buffer{};

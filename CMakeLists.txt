@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.5.2 LANGUAGES C CXX)
+project(hyprworks VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 include(GNUInstallDirs)
@@ -55,6 +55,12 @@ target_compile_options(hyprworks-launch PRIVATE -Wall -Wextra -Wpedantic -Wconve
 set_target_properties(hyprworks-launch PROPERTIES CXX_EXTENSIONS OFF RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:hyprworks>")
 add_dependencies(hyprworks hyprworks-launch)
 
+add_executable(hyprworks-print src/gui/printing_helper.cpp)
+target_compile_features(hyprworks-print PRIVATE cxx_std_23)
+target_link_libraries(hyprworks-print PRIVATE Cups::Cups)
+target_compile_options(hyprworks-print PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+set_target_properties(hyprworks-print PROPERTIES CXX_EXTENSIONS OFF RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:hyprworks>")
+
 set(GUI_PROTOCOLS
     "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml"
     "${WAYLAND_PROTOCOLS_DIR}/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml"
@@ -100,7 +106,11 @@ add_library(hyprworks-lua SHARED
     ${GUI_PROTOCOL_SOURCES})
 add_library(hyprworks::lua ALIAS hyprworks-lua)
 target_link_libraries(hyprworks-lua PUBLIC hyprworks::hyprworks
-    PRIVATE PkgConfig::HYPRWORKS_LUA Cups::Cups Threads::Threads)
+    PRIVATE PkgConfig::HYPRWORKS_LUA Threads::Threads ${CMAKE_DL_LIBS})
+target_compile_definitions(hyprworks-lua PRIVATE
+    HYPRWORKS_PRINT_BUILD_DIRECTORY="$<TARGET_FILE_DIR:hyprworks-lua>"
+    HYPRWORKS_PRINT_HELPER_RELATIVE="${HYPRWORKS_HELPER_FROM_LIBRARY}/hyprworks-print")
+add_dependencies(hyprworks-lua hyprworks-print)
 target_include_directories(hyprworks-lua PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(hyprworks-lua PROPERTIES EXPORT_NAME lua INSTALL_RPATH "$ORIGIN")
 foreach(target IN ITEMS hyprworks hyprworks-lua)
@@ -118,7 +128,7 @@ set_target_properties(hyprworks-cli PROPERTIES OUTPUT_NAME hyprworks INSTALL_RPA
 install(TARGETS hyprworks hyprworks-lua EXPORT hyprworks-targets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(TARGETS hyprworks-cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-install(TARGETS hyprworks-launch RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
+install(TARGETS hyprworks-launch hyprworks-print RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
 install(FILES share/hyprworks.portal DESTINATION "${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals")
 install(FILES share/hyprworks.pam DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}/pam.d" RENAME hyprworks)
 install(DIRECTORY include/hyprworks DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")

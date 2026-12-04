@@ -1,6 +1,5 @@
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -13,7 +12,6 @@
 
 namespace hyprworks::authentication {
 
-using Clock = std::chrono::steady_clock;
 enum class MessageKind { secret, text, information, error };
 struct Message {
     MessageKind kind;
@@ -30,7 +28,6 @@ struct Result {
 };
 struct WaitSet {
     pollfd fd{-1, POLLIN, 0};
-    std::optional<Clock::time_point> deadline;
 private:
     friend class Session;
     std::uint64_t generation = 0;
@@ -45,8 +42,7 @@ public:
     ~Session();
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
-    std::expected<void, std::string> start(std::string_view service,
-        std::chrono::milliseconds timeout = std::chrono::seconds(60));
+    std::expected<void, std::string> start(std::string_view service);
     std::expected<void, std::string> respond(std::uint64_t prompt, std::span<const std::string_view> responses);
     void cancel() noexcept;
     bool busy() const noexcept;

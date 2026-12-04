@@ -56,7 +56,7 @@ bool read_events(WindowCatalog& catalog, short events) {
             if (native::protocol::invalidates_workspaces(line) || std::ranges::find(names, name) != names.end())
                 invalidate(catalog);
             if (line.starts_with("custom>>") && line.substr(8) == catalog.marker) {
-                catalog.subscribed = true; catalog.subscription_deadline.reset();
+                catalog.subscribed = true;
             }
             catalog.event_line.clear();
             remaining.remove_prefix(newline + 1);
@@ -96,7 +96,7 @@ void stop_capture(Capture& capture) {
     if (capture.frame) ext_image_copy_capture_frame_v1_destroy(std::exchange(capture.frame, nullptr));
     if (capture.session) ext_image_copy_capture_session_v1_destroy(std::exchange(capture.session, nullptr));
     release_buffer(capture);
-    capture.next_frame.reset(); capture.deadline.reset();
+    capture.next_frame.reset();
     capture.ready = false; capture.error = nullptr;
 }
 
@@ -344,7 +344,7 @@ const wl_callback_listener sync_listener{
             return;
         }
         catalog.phase = WindowCatalog::Phase::synchronizing;
-        catalog.status_pending = true; catalog.deadline.reset();
+        catalog.status_pending = true;
         catalog.refresh_at = Clock::now();
     },
 };
@@ -364,8 +364,7 @@ void start(WindowCatalog& catalog) {
     catalog.identity_prefix = target->directory + ":" + std::to_string(catalog.generation) + ":";
     catalog.phase = WindowCatalog::Phase::connecting;
     catalog.status_pending = true;
-    catalog.deadline = Clock::now() + std::chrono::seconds(2);
-    catalog.subscription_deadline = catalog.deadline;
+    catalog.marker_attempts = 0;
     static std::atomic<std::uint64_t> subscription_id{0};
     catalog.marker = "hyprworks-windows:" + std::to_string(getpid()) + ":" + std::to_string(++subscription_id);
     const auto connected = native::protocol::connect_socket(catalog.events, target->directory + "/.socket2.sock");
@@ -611,7 +610,6 @@ int open_capture(lua_State* lua, Gui& gui, int options, int callback, ResolveSou
     if (result < 0) { close_capture_binding(*binding); return result; }
     try {
         admit_capture(capture, resolve_source(capture), cursor);
-        capture.deadline = Clock::now() + std::chrono::seconds(2);
         const auto slot = std::ranges::find(gui.capture_bindings, nullptr);
         assert(slot != gui.capture_bindings.end());
         *slot = std::move(binding);
@@ -709,16 +707,11 @@ void start_capture(Capture& capture, const std::string& window, std::uint32_t ou
         source = window_source(capture, *gui.windows, window);
     }
     admit_capture(capture, source, cursor);
-    capture.deadline = Clock::now() + std::chrono::seconds(5);
 }
 
 std::shared_ptr<Image> advance_capture(Capture& capture) {
     if (!capture.session) return {};
     const auto now = Clock::now();
-    if (capture.deadline && now >= *capture.deadline) {
-        capture_error(capture, "initial capture frame timed out", true);
-        return {};
-    }
     try {
         if (std::exchange(capture.ready, false)) {
             if (!capture.constraints || capture.width != capture.buffer_width || capture.height != capture.buffer_height ||
@@ -754,7 +747,6 @@ std::shared_ptr<Image> advance_capture(Capture& capture) {
             cairo_paint(paint.get());
             if (cairo_status(paint.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error("cannot scale captured frame");
             image->publish();
-            capture.deadline.reset();
             capture.next_frame = now + capture.interval;
             return image;
         }
@@ -870,25 +862,22 @@ void close_windows(WindowCatalog& catalog) noexcept {
     if (catalog.events >= 0) close(std::exchange(catalog.events, -1));
     catalog.event_line.clear(); catalog.marker.clear();
     catalog.event_connecting = catalog.events_drained = catalog.subscribed = catalog.marking = false;
-    catalog.subscription_deadline.reset();
     if (catalog.sync) wl_callback_destroy(std::exchange(catalog.sync, nullptr));
     if (catalog.registry) wl_registry_destroy(std::exchange(catalog.registry, nullptr));
     catalog.capture_list_name = catalog.capture_sources_name = 0;
     catalog.protocol_error = nullptr; catalog.error.clear();
     catalog.registered = false;
     catalog.change_pending = catalog.status_pending = false;
-    catalog.records.reset(); catalog.refresh_at.reset(); catalog.deadline.reset();
+    catalog.records.reset(); catalog.refresh_at.reset();
     catalog.closed = true; catalog.phase = WindowCatalog::Phase::stopped; ++catalog.generation;
 }
 
 void prepare_windows(WindowCatalog& catalog, WaitSet& wait) {
     catalog.wait_offset = wait.append({catalog.fd, static_cast<short>(catalog.query == WindowCatalog::Query::reading ? POLLIN : POLLOUT), 0});
     catalog.event_offset = wait.append({catalog.events, static_cast<short>(catalog.event_connecting ? POLLOUT : POLLIN), 0});
-    wait.include_deadline(catalog.subscription_deadline);
     if (catalog.protocol_error || catalog.change_pending || catalog.status_pending ||
         (catalog.query == WindowCatalog::Query::complete && !catalog.sync && catalog.events_drained))
         wait.include_deadline(Clock::time_point::min());
-    wait.include_deadline(catalog.deadline);
     if (catalog.query == WindowCatalog::Query::idle) wait.include_deadline(catalog.refresh_at);
 }
 
@@ -896,15 +885,12 @@ void prepare_captures(Gui& gui, WaitSet& wait) {
     for (auto* capture : gui.captures) if (capture) {
         if (capture->ready || capture->error) wait.include_deadline(Clock::time_point::min());
         if (capture->constraints) wait.include_deadline(capture->next_frame);
-        wait.include_deadline(capture->deadline);
     }
 }
 
 void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
     if (catalog.protocol_error) { fail(catalog, catalog.protocol_error); return; }
     const auto now = Clock::now();
-    if (catalog.deadline && now >= *catalog.deadline) { fail(catalog, "window subscription timed out"); return; }
-    if (catalog.subscription_deadline && now >= *catalog.subscription_deadline) { fail(catalog, "window event subscription timed out"); return; }
     if (catalog.events >= 0) {
         assert(catalog.event_offset < wait.fds.size() && wait.fds[catalog.event_offset].fd == catalog.events);
         try { catalog.events_drained = read_events(catalog, wait.fds[catalog.event_offset].revents); }
@@ -916,7 +902,9 @@ void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
         try {
             if (catalog.marking) {
                 if (catalog.reply != "ok") throw std::runtime_error("window event subscription marker failed");
-                catalog.refresh_at = now + std::chrono::milliseconds(catalog.subscribed ? 0 : 20);
+                if (!catalog.subscribed && catalog.marker_attempts == 16)
+                    throw std::runtime_error("window event stream did not receive the subscription marker");
+                catalog.refresh_at = now;
             } else if (catalog.queried_invalidation == catalog.invalidation) {
                 auto records = snapshot(catalog);
                 if (!catalog.records || records != *catalog.records) {
@@ -926,7 +914,7 @@ void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
                 if (catalog.phase != WindowCatalog::Phase::ready) catalog.status_pending = true;
                 catalog.phase = WindowCatalog::Phase::ready;
             } else catalog.refresh_at = now + std::chrono::milliseconds(16);
-            close_query(catalog); catalog.deadline.reset();
+            close_query(catalog);
         } catch (const std::exception& error) { fail(catalog, error.what()); }
         return;
     }
@@ -934,11 +922,11 @@ void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
         if (!catalog.refresh_at || now < *catalog.refresh_at) return;
         catalog.refresh_at.reset();
         catalog.marking = !catalog.subscribed;
+        if (catalog.marking) ++catalog.marker_attempts;
         catalog.queried_invalidation = catalog.invalidation;
         const auto connected = native::protocol::connect_socket(catalog.fd, catalog.socket_path);
         if (!connected) { fail(catalog, connected.error().message); return; }
         catalog.query = *connected ? WindowCatalog::Query::sending : WindowCatalog::Query::connecting;
-        catalog.deadline = now + std::chrono::seconds(2);
         return;
     }
     assert(catalog.wait_offset < wait.fds.size() && wait.fds[catalog.wait_offset].fd == catalog.fd);

@@ -215,7 +215,9 @@ int menu_restart(lua_State* lua) {
     }
     if (generation != binding.generation) throw std::runtime_error("menu changed while parsing target");
     if (resume_handle(lua, invocation(lua).menus, binding) < 0) return -1;
-    return operation_result(lua, restart_observer(binding, target));
+    const auto result = restart_observer(binding, target);
+    if (binding.generation != generation) binding.activations.clear();
+    return operation_result(lua, result);
 }
 
 int tray_close(lua_State* lua) {
@@ -296,14 +298,17 @@ int menu_event(lua_State* lua) {
 
 int dispatch_menu(lua_State* lua, MenuBinding& binding) {
     const auto generation = binding.generation;
-    const auto activations = std::exchange(binding.activations, {});
     if (deliver_observer(lua, binding, push_action_result) < 0) return -1;
-    for (const auto& activation : activations) {
-        if (dispatch_callback(lua, binding, binding.on_activation, generation, [&](lua_State* lua) {
+    while (binding.on_activation >= 0 && !binding.activations.empty()) {
+        const auto activation = binding.activations.front();
+        const int status = dispatch_callback(lua, binding, binding.on_activation, generation, [&](lua_State* lua) {
             lua_createtable(lua, 0, 2); lua_pushinteger(lua, activation.id); lua_setfield(lua, -2, "id");
             lua_pushinteger(lua, activation.timestamp); lua_setfield(lua, -2, "timestamp");
             return 1;
-        }) < 0) return -1;
+        }, [&] {
+            binding.activations.erase(binding.activations.begin()); return true;
+        });
+        if (status <= 0) return status;
     }
     return 0;
 }

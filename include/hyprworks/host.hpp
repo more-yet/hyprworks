@@ -36,6 +36,7 @@ struct ProcessOptions {
     std::size_t input_limit = 65536;
     bool terminate_on_io_error = true;
     std::string stdin_file, stdout_file, stderr_file;
+    std::optional<int> stdin_fd;
     std::vector<std::pair<std::string, std::string>> environment;
     struct Terminal { unsigned short rows = 24, columns = 80; bool raw = false, echo = true; };
     std::optional<Terminal> terminal;

@@ -70,7 +70,6 @@ struct PortalSession {
     std::optional<dbus::Value> restore_data;
     std::vector<std::string> restore_outputs;
     bool multiple = false;
-    std::optional<dbus::Clock::time_point> deadline;
     std::vector<std::unique_ptr<PortalStream>> streams;
     struct Shortcuts {
         hyprland::shortcuts::ShortcutConnection connection;

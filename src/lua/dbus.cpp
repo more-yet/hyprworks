@@ -250,7 +250,6 @@ int bus_call(lua_State* lua) {
         text_field(lua, 2, "path", call.path);
         text_field(lua, 2, "interface", call.interface);
         text_field(lua, 2, "member", call.member);
-        call.timeout = std::chrono::milliseconds(integer_field(lua, 2, "timeout", std::nullopt, 1, 300000));
         call.interactive = boolean_field(lua, 2, "interactive", false);
         text_field(lua, 2, "signature", signature, 255);
         field(lua, 2, "arguments");
@@ -282,11 +281,9 @@ int bus_export(lua_State* lua) {
     std::vector<dbus::Method> methods;
     std::vector<dbus::Signal> signals;
     std::vector<dbus::Property> properties;
-    std::chrono::milliseconds timeout;
     lua_pushvalue(lua, 2);
     const auto parsed = protected_call(lua, [&](lua_State* lua) {
         text_field(lua, 2, "path", path); text_field(lua, 2, "interface", interface);
-        timeout = std::chrono::milliseconds(integer_field(lua, 2, "timeout", std::nullopt, 1, 300000));
         field(lua, 2, "methods");
         if (!lua_isnil(lua, -1)) luaL_checktype(lua, -1, LUA_TTABLE);
         const auto count = lua_isnil(lua, -1) ? 0 : lua_rawlen(lua, -1);
@@ -334,7 +331,7 @@ int bus_export(lua_State* lua) {
         return 0;
     }, 0, 0, 1);
     if (parsed < 0) return -1;
-    return operation_result(lua, bus_handle(lua).connection.export_interface(path, interface, methods, signals, properties, timeout));
+    return operation_result(lua, bus_handle(lua).connection.export_interface(path, interface, methods, signals, properties));
 }
 
 int bus_request_name(lua_State* lua) {
@@ -356,7 +353,16 @@ int bus_owned_names(lua_State* lua) {
 }
 
 int bus_unexport(lua_State* lua) {
-    return operation_result(lua, bus_handle(lua).connection.unexport(text(lua, 2), text(lua, 3, 255)));
+    const auto path = text(lua, 2), interface = text(lua, 3, 255);
+    auto& binding = bus_handle(lua);
+    const auto result = binding.connection.unexport(path, interface);
+    if (result) {
+        ++binding.generation;
+        std::erase_if(binding.events, [&](const auto& event) {
+            return event.kind == dbus::EventKind::method && event.path == path && event.interface == interface;
+        });
+    }
+    return operation_result(lua, result);
 }
 
 int bus_emit(lua_State* lua) {
@@ -439,8 +445,22 @@ int bus_close(lua_State* lua) {
 
 }
 
+void BusBinding::retain(dbus::Update update) {
+    status_pending |= update.status_changed;
+    if (connection.status().phase == dbus::Phase::failed)
+        std::erase_if(events, [](const auto& event) { return event.kind == dbus::EventKind::method; });
+    if (update.events.empty()) return;
+    for (const auto& retired : update.events) if (retired.kind == dbus::EventKind::retired)
+        std::erase_if(events, [&](const auto& event) { return event.kind == dbus::EventKind::method && event.id == retired.id; });
+    if (update.events.size() > 256 - events.size()) throw std::length_error("D-Bus event queue exceeds 256 entries");
+    std::size_t bytes = 0, descriptors = 0;
+    for (const auto* batch : {&events, &update.events})
+        for (const auto& event : *batch) dbus::count_resources(event, bytes, descriptors);
+    for (auto& event : update.events) events.push_back(std::move(event));
+}
+
 void push_bus_event(lua_State* lua, const dbus::Event& event) {
-    static const char* kinds[] = {"reply", "signal", "method", "expired", "name_acquired", "name_lost", "name_failed", "peer_gone"};
+    static const char* kinds[] = {"reply", "signal", "method", "retired", "name_acquired", "name_lost", "name_failed", "peer_gone"};
     lua_createtable(lua, 0, 9);
     lua_pushstring(lua, kinds[static_cast<unsigned>(event.kind)]); lua_setfield(lua, -2, "kind");
     identifier(lua, event.id); lua_setfield(lua, -2, "id");

@@ -240,7 +240,7 @@ void check_display(Gui& gui) {
     }
 }
 
-void synchronize(Gui& gui) {
+bool synchronize(Gui& gui) {
     bool done = false;
     auto* sync = wl_display_sync(gui.display);
     if (!sync) throw std::runtime_error("cannot synchronize Wayland");
@@ -248,26 +248,37 @@ void synchronize(Gui& gui) {
         .done = [](void* data, wl_callback*, std::uint32_t) { *static_cast<bool*>(data) = true; }
     };
     wl_callback_add_listener(sync, &listener, &done);
-    const auto deadline = Clock::now() + std::chrono::seconds(3);
     try {
         while (!done) {
+            if (read_signals(gui.owner)) throw std::runtime_error("cannot read runtime signal descriptor");
+            if (gui.owner.requests.load(std::memory_order_acquire)) {
+                wl_callback_destroy(sync);
+                return false;
+            }
             wl_display_dispatch_pending(gui.display);
             check_display(gui);
             if (done) break;
-            if (Clock::now() >= deadline) throw std::runtime_error("Wayland initialization timed out");
             if (wl_display_prepare_read(gui.display) < 0) continue;
             gui.read_prepared = true;
-            pollfd fd{wl_display_get_fd(gui.display), POLLIN, 0};
+            std::array<pollfd, 3> fds{{
+                {wl_display_get_fd(gui.display), POLLIN, 0},
+                {gui.owner.wake_fd, POLLIN, 0},
+                {gui.owner.signals ? gui.owner.signals->fd : -1, POLLIN, 0}
+            }};
             if (wl_display_flush(gui.display) < 0) {
-                if (errno == EAGAIN) fd.events |= POLLOUT;
-                else { wl_display_cancel_read(gui.display); gui.read_prepared = false; check_display(gui); }
+                if (errno == EAGAIN) fds[0].events |= POLLOUT;
+                else throw std::runtime_error("cannot flush Wayland initialization");
             }
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-            const int result = poll(&fd, 1, static_cast<int>(std::max<std::int64_t>(remaining, 0)));
-            if (result > 0 && (fd.revents & POLLIN)) wl_display_read_events(gui.display);
+            const int result = poll(fds.data(), fds.size(), -1);
+            if (result > 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) wl_display_read_events(gui.display);
             else wl_display_cancel_read(gui.display);
             gui.read_prepared = false;
             if (result < 0 && errno != EINTR) throw std::runtime_error("poll Wayland initialization failed");
+            if (fds[0].revents & POLLNVAL) throw std::runtime_error("Wayland initialization descriptor closed");
+            if (fds[1].revents) {
+                std::uint64_t value;
+                while (read(gui.owner.wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+            }
             check_display(gui);
         }
     } catch (...) {
@@ -275,6 +286,7 @@ void synchronize(Gui& gui) {
         wl_callback_destroy(sync); throw;
     }
     wl_callback_destroy(sync);
+    return true;
 }
 
 int outputs(lua_State* lua) {
@@ -323,7 +335,7 @@ int on_outputs(lua_State* lua) {
 
 Gui::Gui(InvocationState& state) : owner(state), displays(std::make_unique<Displays>(*this)) {}
 
-void start_gui(InvocationState& state) {
+bool start_gui(InvocationState& state) {
     state.gui = std::make_unique<Gui>(state);
     auto& gui = *state.gui;
     gui.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -341,21 +353,18 @@ void start_gui(InvocationState& state) {
     gui.registry = wl_display_get_registry(gui.display);
     if (!gui.registry) throw std::runtime_error("cannot create Wayland registry");
     wl_registry_add_listener(gui.registry, &registry_listener, &gui);
-    synchronize(gui); synchronize(gui);
+    if (!synchronize(gui) || !synchronize(gui)) return false;
     for (std::size_t i = 0; i < std::size(required_protocols); ++i)
         if (!(gui.protocols & (UINT32_C(1) << i)))
             throw std::runtime_error(std::string("compositor requires ") + required_protocols[i].first +
                 " v" + std::to_string(required_protocols[i].second));
     gui.images.start(state.wake_fd);
     gui.accessibility = std::make_unique<Accessibility>(gui);
+    return true;
 }
 
 void close_gui(Gui& gui) noexcept {
     if (gui.stopping) return;
-    if (gui.session_lock && gui.session_lock->phase == SessionLock::Phase::unlocking) {
-        try { synchronize(gui); }
-        catch (...) { gui.owner.exit_code = 1; }
-    }
     gui.stopping = true;
     gui.accessibility.reset();
     auto& state = gui.owner;
@@ -405,7 +414,10 @@ void close_gui(Gui& gui) noexcept {
     if (gui.shm) wl_shm_destroy(gui.shm);
     if (gui.compositor) wl_compositor_destroy(gui.compositor);
     if (gui.registry) wl_registry_destroy(gui.registry);
-    if (gui.display) wl_display_disconnect(gui.display);
+    if (gui.display) {
+        wl_display_flush(gui.display);
+        wl_display_disconnect(gui.display);
+    }
     gui.display = nullptr;
     if (gui.text_context) g_object_unref(gui.text_context);
     if (gui.fonts) g_object_unref(gui.fonts);
@@ -448,8 +460,8 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
         if (idle && idle->pending) wait.include_deadline(Clock::time_point::min());
     for (const auto& seat : gui.seats) wait.include_deadline(seat->repeat_at);
     for (const auto& surface : gui.surfaces) if (surface) {
-        if (surface->activation)
-            wait.include_deadline(surface->activation->native ? surface->activation->deadline : Clock::time_point::min());
+        if (surface->activation && !surface->activation->native)
+            wait.include_deadline(Clock::time_point::min());
         if (surface->closed || surface->close_pending || (surface->configured && surface->configure_pending) || surface->grab_pending ||
             (surface->mapped && surface->popup_reposition_pending) ||
             (surface->dirty && surface->configured && !surface->frame && !surface->waiting_buffer))

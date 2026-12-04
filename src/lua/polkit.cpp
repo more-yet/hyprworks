@@ -91,21 +91,21 @@ int cancel(lua_State* lua) {
 }
 
 int dispatch_polkit(lua_State* lua, PolkitBinding& binding) {
-    const auto events = std::exchange(binding.events, {});
     const auto generation = binding.generation;
     if (std::exchange(binding.status_pending, false) &&
         dispatch_callback(lua, binding, binding.on_status, generation, [](lua_State*) { return 0; }) < 0) return -1;
-    for (const auto& event : events) {
+    while (!binding.events.empty()) {
         if (binding.closed || binding.generation != generation || invocation(lua).requests.load(std::memory_order_relaxed)) break;
+        const auto event = binding.events.front();
         const auto current = [&] {
             return event.kind == polkit::EventKind::completed || binding.agent.pending(event.id, event.prompt);
         };
-        if (!current()) continue;
-        if (binding.on_event < 0) {
-            if (event.kind == polkit::EventKind::request) (void)binding.agent.cancel(event.id);
+        if (!current()) {
+            binding.events.erase(binding.events.begin());
             continue;
         }
-        if (dispatch_callback(lua, binding, binding.on_event, generation, [&](lua_State* lua) {
+        if (binding.on_event < 0) break;
+        const int status = dispatch_callback(lua, binding, binding.on_event, generation, [&](lua_State* lua) {
             lua_createtable(lua, 0, event.request ? 7 : 5);
             static const char* kinds[] = {"request", "prompt", "info", "error", "completed"};
             lua_pushstring(lua, kinds[static_cast<unsigned>(event.kind)]); lua_setfield(lua, -2, "kind");
@@ -139,7 +139,12 @@ int dispatch_polkit(lua_State* lua, PolkitBinding& binding) {
                 }
             }
             return 1;
-        }, current) < 0) return -1;
+        }, [&] {
+            if (!current()) return false;
+            binding.events.erase(binding.events.begin());
+            return true;
+        });
+        if (status <= 0) return status;
     }
     return 0;
 }

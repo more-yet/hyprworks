@@ -88,7 +88,7 @@ submitted after the first buffer commit.
 Call `surface:activation_token(app_id, callback)` to obtain a token for another
 application. The runtime includes the requesting surface and, during an input
 callback, that event's seat and serial. An empty app ID leaves the target open.
-One request may be pending per surface, with a five-second deadline.
+One request may be pending per surface until completion or closure.
 `callback(token, error)` delivers completion once. Keep the surface open until
 the callback forwards the token; closing the surface cancels delivery.
 
@@ -102,6 +102,18 @@ initial delivery.
 
 Action results stay with their binding until callback admission or `close()`,
 which consumes an outstanding result once.
+
+Service calls, authentication, compositor requests and transfers have no
+runtime-imposed expiry. They end through completion, explicit cancellation,
+resource closure or peer loss. A connected peer that does not respond can keep
+an operation pending; admission limits still apply.
+
+Queued D-Bus, shortcut, notification, Polkit and menu events remain owned until
+callback admission or retirement. An absent callback pauses delivery; installing
+one resumes it. Retained queues allow 256 D-Bus, shortcut or notification events,
+32 Polkit events and 128 menu activations per handle. Retained D-Bus events also
+share a 16 MiB payload budget and a 256-descriptor limit. Exceeding a queue limit
+fails the invocation.
 
 Use native events to update state and timers for debounce, retry and display
 deadlines. Lua callbacks run serially on the invocation thread. Operational
@@ -154,10 +166,9 @@ application activation.
 
 Only one launch or undelivered result is admitted. `cancel(id)` requests
 cancellation; it cannot undo a submitted launch. `close()` returns an outstanding
-result or `nil`. Launches run in the installed private `hyprworks-launch` helper,
-not in an invocation thread. The five-second deadline or cancellation terminates
-only the helper; its reaping does not retain the invocation. The helper has an
-independent ten-second expiry. The parent authorizes submission after helper
+result or `nil`. Launches run in the installed private `hyprworks-launch` helper.
+Cancellation or parent termination ends the helper; its reaping does not retain
+the invocation. The parent authorizes submission after helper
 setup; `may_have_executed` is false before authorization and conservatively true
 afterward. A missing reply or helper exit alone is never acknowledgment.
 
@@ -218,7 +229,7 @@ These methods return an action ID or `nil, error`:
 | `update_profile(profile, settings, flags)` | Replace the complete profile using NetworkManager `Update2` flags |
 | `deactivate(active)`, `forget_network(profile)` | Disconnect or delete a saved profile |
 | `set_bluetooth_powered(adapter, enabled)` | Set adapter power |
-| `discover(adapter [, seconds])` | Acquire a discovery session for 1–300 seconds; default 30 |
+| `discover(adapter)` | Acquire discovery until `stop_discovery`, closure or adapter/service departure |
 | `pair(device)`, `connect_bluetooth(device)`, `disconnect_bluetooth(device)` | Pair or change device connection state |
 | `set_trusted(device, trusted)`, `forget_bluetooth(device)` | Set trust or remove the device |
 
@@ -306,13 +317,12 @@ The application chooses which agent-owned secrets to store in oo7 and honors
 NetworkManager secret flags; Hyprworks does not persist them automatically.
 Do not prompt or unlock a keyring interactively when the request forbids it.
 
-Responses validate before completing once. Interaction completion, cancellation,
-expiry and object or daemon departure retire requests. Interactions last up to two
-minutes; prompts share that deadline. Each connection bounds retained operations
+Responses validate before completing once. Interaction completion, cancellation
+and object or daemon departure retire requests. Each connection bounds retained operations
 and results to 16 and agent requests to eight.
 Save/delete requests are independent; `CancelGetSecrets` retires only matching
 GetSecrets requests. Automatic retirement uses `AgentCanceled`; explicit rejection
-uses `UserCanceled`, so capacity limits or expiry do not masquerade as a user
+uses `UserCanceled`, so capacity limits or resource retirement do not masquerade as a user
 decision. Native request-owned secret strings are wiped on retirement;
 transport copies and strings returned to Lua are not guaranteed to be erased.
 
@@ -328,7 +338,7 @@ libsecret. It works in headless entries using the session D-Bus connection.
 | `on_result(callback)` | Deliver `(keyring, result)` for an admitted operation |
 | `lookup(attributes, options)` | Find a matching secret; noninteractive by default |
 | `store(attributes, secret, label, options)` | Store or replace a matching item |
-| `remove(attributes, options)` | Delete matching unlocked items across collections |
+| `remove(attributes)` | Delete matching unlocked items across collections |
 | `cancel(id)` | Cancel local waiting; cannot undo a remote mutation |
 | `close()` | Retire callbacks and cancel work; return result metadata or `nil` |
 | `restart()` | Reconnect after outstanding native work has drained |
@@ -337,7 +347,7 @@ Operations return an action ID or `nil, error`. Attributes are a nonempty table 
 UTF-8 string keys and values; they are lookup metadata, not secret storage.
 Use application-specific attributes to identify your items.
 
-Options accept `timeout_ms` from 1 to 120000 (default 30000). Lookup accepts
+Lookup options accept
 `unlock` (default `false`). Store accepts `content_type` (default
 `application/octet-stream`) and `collection` (default `default`, a collection
 alias or object path). Store can invoke Secret Service unlocking or collection
@@ -359,7 +369,7 @@ failure or the deletion limit can leave earlier deletions applied.
 One active operation or undelivered result is admitted per handle. The limits are
 32 attributes, 16 KiB aggregate attribute data and 1 MiB secret data. Secret
 Service owner replacement fails the connection; use `restart()` to reconnect.
-Closing returns result metadata. Cancellation and deadlines retire local waiting;
+Closing returns result metadata. Cancellation retires local waiting;
 the handle becomes reusable after native work drains.
 
 Keep secret strings only as long as needed. Lua strings cannot be reliably wiped.
@@ -392,7 +402,7 @@ closes a handle; use `restart()` to reopen a closed connection.
 Action methods return a decimal-string action ID or `nil, error`.
 `restart()` and `cancel()` return `true` or `nil, error`; `refresh()` schedules a
 read. Acknowledgment is not an observed state change: read the next snapshot to
-observe effects. Cancellation, timeout or transport failure cannot undo a request
+observe effects. Cancellation or transport failure cannot undo a request
 already received by the service. Mutations are not replayed after owner replacement.
 Each connection bounds outstanding actions and retained native results to 16.
 
@@ -475,7 +485,7 @@ Both options are optional. Run this GUI entry with `--no-watch`.
 | `lock:on_surface(callback)` | `(lock, surface, output_id)` for each output, including hotplug |
 | `lock:on_prompt(callback)` | `(lock, prompt_id, messages)` for a PAM conversation |
 | `lock:on_result(callback)` | `(lock, result)` for authentication completion |
-| `lock:authenticate(timeout_ms?)` | Begin authentication of the current UID; default 60000, range 1–120000 ms |
+| `lock:authenticate()` | Begin authentication of the current UID |
 | `lock:respond(prompt_id, responses)` | One string per message, in order |
 | `lock:cancel_authentication()` | Cancel local authentication; retain the compositor lock |
 | `lock:unlock()` | Explicit unlock after successful authentication for this lock |
@@ -500,6 +510,14 @@ each message/response at most 4096 bytes. Results have `outcome` (`authenticated
 `denied`, `failed`, `cancelled`) and optional `error`. Install prompt/result callbacks
 before authenticating. Native response copies are wiped; Lua strings cannot be
 reliably wiped.
+
+Authentication has no runtime-imposed timeout. It ends with a PAM result or
+explicit cancellation. Cancellation retires a waiting prompt and revokes unlock
+authorization while keeping the compositor locked. A queued authentication result
+becomes `cancelled` and remains available for delivery. Prompts and results are
+retained until their callbacks are admitted or the locker closes.
+Cancellation cannot interrupt a PAM module already running; another attempt is
+admitted after the worker returns and the previous result has been delivered.
 
 Call `unlock()` after successful authentication. Active locks persist through
 reload requests; shutdown or connection loss leaves the compositor locked.
@@ -546,8 +564,8 @@ The returned decimal-string action ID completes through
 `displays:on_result(function(displays, result) ... end)`, using the standard
 action-result shape. Test success does not apply a configuration. Apply
 acknowledgment is not persistence; the next snapshot reports compositor state.
-At most eight transactions/results are retained, each with a five-second deadline.
-Compositor cancellation, manager removal and timeout retire transactions.
+At most eight transactions/results are retained.
+Completion, compositor cancellation and manager removal retire transactions.
 
 `displays:set_power(output_id, boolean)` uses the numeric ID from `hw.outputs()`.
 It returns admission, not completion. Observe the output's optional `powered`
@@ -604,13 +622,12 @@ Register `bus:on_event(function(bus, event) ... end)` before requesting a name.
   `bus:release_name(name)` completes asynchronously
   with `name_lost`; an operation already pending on that name must complete first.
   Connection closure releases its names.
-- `bus:export {path, interface, timeout, methods, signals, properties}` declares
-  one interface and generates introspection. Supply `timeout` (1–300000 ms) and
-  at least one member:
+- `bus:export {path, interface, methods, signals, properties}` declares
+  one interface and generates introspection. Supply at least one member:
 
   ```lua
   assert(bus:export {
-      path = "/org/example/Service", interface = "org.example.Service", timeout = 30000,
+      path = "/org/example/Service", interface = "org.example.Service",
       methods = {{name = "Stop", input = "o", output = ""}},
       signals = {{name = "Stopped", signature = "o"}},
       properties = {{name = "Version", signature = "u", value = 1, constant = true}},
@@ -628,7 +645,7 @@ Register `bus:on_event(function(bus, event) ... end)` before requesting a name.
   property and publishes `PropertiesChanged`.
 - `bus:unexport(path, interface)` retires that interface's pending requests with
   `UnknownObject`. Request IDs remain unique across connection restarts.
-- `expired` events include the request ID and reason for timeout, removal or
+- `retired` events include the request ID and reason for removal or
   caller disappearance. `peer_gone` identifies departed unique names for session
   cleanup. `bus:cancel(id)` cancels local reply tracking; each exported protocol
   defines remote cancellation.
@@ -640,12 +657,14 @@ properties retain their own duplicates. C++ `FileDescriptor` copies share owners
 
 Connections bound requests, queues, retained properties and message sizes at
 admission. Observe `on_status` for transport failure and release client state.
+Outgoing calls wait for a reply, cancellation or destination-owner loss.
+Incoming requests remain pending until reply, removal or caller disappearance.
 
 ### Fcitx configuration
 
 Fcitx5 exposes `org.fcitx.Fcitx.Controller1` at `/controller` on session-bus
 name `org.fcitx.Fcitx5`. Use `bus:call` with `destination`, `path`, `interface`,
-`member`, `signature`, `arguments` and `timeout` in milliseconds. Replies arrive
+`member`, `signature` and `arguments`. Replies arrive
 as `reply` events with the returned request ID and either `arguments` or `error`.
 Arrays and structs are Lua arrays, dictionaries are tables, and variants are
 `{signature = "...", value = ...}`.
@@ -789,8 +808,7 @@ default behavior.
 
 Frontend replacement retires its requests, sessions, notifications, inhibitors
 and prepared print tokens. Decisions cannot be replayed against a new owner.
-Native request closure and deadlines also retire identities. Up to 16 dialogs
-may be retained; pending portal requests generally expire after three minutes.
+Native request closure also retires identities. Up to 16 dialogs may be retained.
 
 `close()` and Lua `<close>` retire callbacks and cancel outstanding work. Consume
 needed action results before closing. A new backend can open once pending work
@@ -845,7 +863,6 @@ supports up to eight portal sessions, with one source per selection or up to fou
 when `multiple` is enabled. Snapshots publish up to 512 sources within a 2 MiB
 metadata budget.
 Closing, caller departure, source loss and shutdown release sessions and streams.
-Pending requests expire after three minutes; stream startup has a ten-second deadline.
 
 Sessions expose requested `persist_mode` (0, 1 or 2) and optional validated
 `restore_data`. `choose` may grant no greater persistence than requested.
@@ -895,7 +912,7 @@ onto the offered choices; extra fields and selections are ignored.
 
 A decision validates before replying once and retiring the request. Failed
 validation leaves it pending. `Request.Close`, `portal:dismiss(id)`, frontend
-departure and the three-minute deadline retire it.
+departure retire it.
 
 #### FileChooser
 
@@ -968,14 +985,13 @@ Clipboard consent is requested and granted separately on every session.
 Clipboard version 1 serves approved RemoteDesktop sessions and active
 InputCapture sessions through ext-data-control. Native code forwards owner-change
 and transfer signals and passes owned pipe descriptors to the frontend. There
-are at most 64 MIME types and 16 pending writes per session, each expiring after
-ten seconds. Transfer serials are single-use. Transferred descriptors belong
+are at most 64 MIME types and 16 pending writes per session.
+Transfer serials are single-use and retire on completion or session closure. Transferred descriptors belong
 to their recipient.
 
 #### Background, Wallpaper and USB
 
-These requests use `respond` and share dialog cancellation, owner checks and
-deadlines:
+These requests use `respond` and share dialog cancellation and owner checks:
 
 - `background`: `title` is the application's display name. Accepted results
   require `result` (`u`): 0 forbid, 1 allow, 2 allow this instance. Native
@@ -1034,8 +1050,11 @@ with a default action and up to three buttons each.
   provide `settings` and `page-setup`, each a variant with signature `a{sv}` and
   a dictionary of typed values. Submit only during `choosing`, using the current
    request revision. Documents can be up to 256 MiB. Print-to-file publishes a new file
-  atomically. PreparePrint tokens retain the selected native operation, are
-  application-bound and single-use, and expire after five minutes.
+   atomically. PreparePrint tokens retain the selected native operation, are
+   application-bound and single-use, and expire after five minutes.
+   CUPS discovery and submission run in the private `hyprworks-print` helper.
+   Cancellation terminates the helper; a job already submitted to the printer
+   may have executed.
 - Screenshot dialogs (`screenshot`) expose interactive/target hints. Accepted
   decisions provide `image` (`h`), a sealed PNG descriptor from `source:encode`.
   The backend retains the descriptor, copies it asynchronously and returns the
@@ -1049,7 +1068,8 @@ with a default action and up to three buttons each.
 ### Interactive children
 
 `hw.process(argv, options)` starts a child with nonblocking parent-side pipes.
-`timeout` (1 ms–24 h) and `output_limit` (0–16 MiB **per captured stream**) are
+`timeout` (0–24 h in milliseconds; zero disables expiry) and
+`output_limit` (0–16 MiB **per captured stream**) are
 required. Exceeding the output limit retains a bounded tail and marks the result
 truncated while continuing to drain the child.
 `directory` selects the working directory; `env = {KEY = "value"}` overrides
@@ -1084,7 +1104,7 @@ assert(p:close_input())
   master immediately and continues watching
    the child until exit or timeout. `close()` requests cancellation without
    waiting, suppresses callbacks and returns signal success or an error.
-   The runtime retains descriptors and reaps through polling. Invocation shutdown
+    The runtime retains descriptors and reaps on descriptor readiness. Invocation shutdown
    drains background jobs before releasing their input storage and wake descriptor.
 
 Use independent systemd user scopes for desktop applications. Persistent
@@ -1092,7 +1112,7 @@ background work can use a dedicated service entry that owns its child, lock and
 session-bus name. `--no-watch` keeps that invocation running across file edits.
 
 `hw.ready()` announces systemd readiness. `hw.monotonic()` returns monotonic
-seconds for service deadlines.
+seconds for elapsed-time measurements.
 
 ### Clipboard and files
 
@@ -1143,7 +1163,8 @@ There is no automatic reading, history or ownership reclamation. Applications
 choose which non-sensitive offers to read, retain and explicitly republish.
 Before republishing asynchronously collected data, compare the selection revision
 with a fresh snapshot so a newer selection is not overwritten.
-All clipboard reads and writes share 16 transfers with five-second deadlines.
+All clipboard reads and writes share 16 transfers until completion, disconnect
+or invocation closure.
 
 #### Drag-and-drop
 
@@ -1174,10 +1195,10 @@ the same lock path; leave the lock file in place between acquisitions.
 
 ### GnuPG pinentry
 
-`hw.pinentry([timeout_seconds])` opens one invocation-owned pinentry connection
-over stdin/stdout. It requires `--no-watch`; the default timeout is 60 seconds.
-Timeouts range from 0 to 86400, with zero disabling the prompt deadline.
-The client can replace this value with `SETTIMEOUT`. An open connection suppresses
+`hw.pinentry()` opens one invocation-owned pinentry connection
+over stdin/stdout. It requires `--no-watch`. Prompts have no default expiry.
+The client can request expiry with Assuan `SETTIMEOUT` (0–86400 seconds;
+zero disables expiry). An open connection suppresses
 reload, including SIGHUP.
 
 - `pinentry:status()` returns `phase` (`ready`, `finished`, `failed` or `closed`)
@@ -1258,12 +1279,13 @@ when `echo` is false and clear the editor after submission or dismissal.
 `completed` reports authentication; Polkit returns the authorization decision
 to the requesting application.
 
-The agent admits one request at a time, with five seconds for registration
-and five minutes per request including identity selection. Each request runs one
-helper session and forwards its messages without inventing retry prompts or
-automatically starting another attempt.
-`cancel(id)` dismisses it. `close()` releases the registration and callbacks;
-`restart()` registers with the original options.
+The agent admits one request at a time.
+Authentication has no runtime-imposed timeout. Each request runs one helper
+session and forwards its messages without inventing retry prompts or automatically
+starting another attempt. Requests end through helper completion, explicit
+cancellation or authority loss. An absent event callback leaves a live request
+pending. `close()` releases the registration and callbacks; `restart()` registers
+with the original options.
 
 ### Workspace captures
 
@@ -1363,7 +1385,8 @@ PNG and recording operations expose `status()`, `stop()` and `close()`.
 Completion calls `callback(operation, result)` with `success`, `path`, `error`,
 `bytes` and `frames`. Status also includes `phase` and `dropped` frames.
 An invocation admits four media operations. Recording queues two frames, drops
-excess frames, and stops after four hours or fails at 8 GiB.
+excess frames, and fails at 8 GiB. Recording continues until stopped, cancelled
+or its capture source is lost.
 File operations atomically publish a new file; cancellation and failure remove
 the temporary sibling. Encoded descriptors remain valid until their last owner
 closes them.
@@ -1377,6 +1400,10 @@ failure reports that the file was published but durability is uncertain.
 Use `find_package(hyprworks CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
+
+Native `host::ProcessOptions::stdin_fd` borrows an input descriptor through
+`Process::start()`, which duplicates it into the child. It is mutually exclusive
+with `stdin_file` and terminal mode.
 
 An embedder owns `hyprworks::lua::Invocation`, calls `load()` and `run()`, and
 keeps it alive through cross-thread quit/reload requests. Native-only hosts

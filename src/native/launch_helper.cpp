@@ -3,12 +3,15 @@
 #include <gio/gdesktopappinfo.h>
 #include <array>
 #include <cerrno>
+#include <charconv>
+#include <csignal>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -186,8 +189,13 @@ void run() {
 
 }
 
-int main() {
-    alarm(10);
+int main(int argc, char** argv) {
+    if (argc != 2) return 125;
+    pid_t parent;
+    const std::string_view argument(argv[1]);
+    const auto parsed = std::from_chars(argument.data(), argument.data() + argument.size(), parent);
+    if (parsed.ec != std::errc{} || parsed.ptr != argument.data() + argument.size() || parent <= 0 ||
+        prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) return 125;
     if (fcntl(request_fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(reply_fd, F_SETFD, FD_CLOEXEC) < 0) return 125;
     try { run(); }
     catch (const std::exception& error) { finish(Message::failed, error.what()); }

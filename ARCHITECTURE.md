@@ -19,7 +19,7 @@ resource lifetimes and asynchronous work.
 | `share/` | Portal metadata and PAM service |
 
 CMake builds `libhyprworks`, `libhyprworks-lua`, the `hyprworks` executable and
-the private `hyprworks-launch` helper. The native library is independent of Lua.
+the private `hyprworks-launch` and `hyprworks-print` helpers. The native library is independent of Lua.
 All integrations and dependencies are part of the build. The exported CMake
 targets are `hyprworks::hyprworks` and `hyprworks::lua`.
 
@@ -32,8 +32,23 @@ stale readiness.
 
 Native connections expose `prepare_wait()` and `dispatch()`. Lua bindings retain
 their handles and translate native state into snapshots, events and action
-results. Results remain owned until delivery or closure. Callbacks recheck handle
-identity after Lua allocation because finalizers can close resources.
+results. Results and bounded event queues remain owned until callback admission
+or retirement. Retained payloads schedule delivery only when a callback exists.
+Callbacks recheck handle identity after Lua allocation because finalizers can
+close resources.
+
+Service and compositor operations complete, cancel or retire with their owner.
+There are no runtime watchdogs for authentication, synchronization, interaction,
+transfer or recording duration. D-Bus method calls explicitly use an infinite
+library timeout; destination-owner changes retire pending calls.
+Protocol-requested expiry, explicit child-process timeouts, temporary-file/token
+retention, coalescing, frame pacing, keyboard repeat and idle timers retain their
+distinct timing semantics.
+
+Hyprland event subscription confirms a marker before publishing a snapshot.
+Handshake attempts advance only after command replies and are bounded to 16;
+there is no periodic retry timer. Wayland initialization polls the display,
+runtime wake descriptor and signal source together so quit/reload interrupts it.
 
 Input conversion checks the fields an operation consumes. Extra table fields
 are ignored. Optional portal values of an unfamiliar type use the absent-value
@@ -54,7 +69,10 @@ scene identities, focus and actions, with password contents kept private.
 Images are immutable shared sources. A decode thread handles PNG, JPEG, WebP,
 SVG and icon-theme resolution. Capture protocols produce image sources used for
 previews, screenshots, recording and PipeWire streams. FFmpeg encoding, image
-publication and CUPS operations run in bounded background jobs.
+publication run in bounded background jobs. CUPS runs in a private child process;
+the print worker polls its descriptors and a cancellation event. Cancellation
+terminates the helper instead of waiting on blocking CUPS calls. CUPS owns printer
+discovery and transport timing. File output retains atomic publication.
 
 ## Service boundaries
 
@@ -76,6 +94,7 @@ Desktop discovery uses GIO. Launching runs in a short-lived helper process so
 blocking library work does not hold the invocation thread. The parent tracks the
 helper through a pidfd; a shared reaper owns child cleanup. A launch result reports
 submission, while the application owns its subsequent lifetime.
+Both private helpers exit when their parent dies.
 
 ## Secrets and authentication
 
@@ -91,14 +110,21 @@ on the worker context outside the state mutex. Native secret values retain
 libsecret's secure-memory ownership.
 
 PAM conversations run in detached native workers. Prompt IDs associate responses
-with a live conversation; deadlines and cancellation retire authorization.
-Response storage is wiped after use. Account defaults resolve NSS in detached
-jobs. Workers publish results through readiness descriptors and never enter Lua.
-Worker admission remains bounded while dependency calls finish.
+with a live conversation. Authentication ends through PAM completion or explicit
+cancellation; Lua owns prompt presentation and cancellation policy. Response
+storage is wiped after use. Workers publish prompts and results through readiness
+descriptors; bindings retain them until callback admission or retirement.
+Cancellation retires authorization immediately, while native worker resources
+remain owned until PAM returns. Account defaults resolve NSS in detached jobs.
+Workers never enter Lua, and admission remains bounded while dependency calls finish.
+
+Polkit owns authority registration and helper sessions. Authentication ends
+through helper completion, explicit cancellation or authority loss. Lua owns
+identity selection, prompt presentation and explicit cancellation.
 
 Pinentry owns a nonblocking Assuan connection over invocation stdin/stdout.
 One immutable request is active at a time. Response IDs, repetition checks,
-deadlines, framing and disconnect handling belong to native code; Lua supplies
+client-requested expiry, framing and disconnect handling belong to native code; Lua supplies
 the prompt and decision. Native response buffers are bounded and wiped after
 writing or closure. An open pinentry connection blocks reload.
 
@@ -152,3 +178,5 @@ communicate with reloadable UI through D-Bus.
 Shutdown stops admission, retires callbacks, cancels disposable work and drains
 owned jobs through the event loop. Recording finalizes admitted frames. Detached
 PAM, NSS and keyring work retains native state until its dependencies finish.
+Worker completion and process descriptors wake shutdown; draining does not poll
+on a periodic timer.

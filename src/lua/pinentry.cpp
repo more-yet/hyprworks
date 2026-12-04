@@ -18,9 +18,8 @@ int open(lua_State* lua) {
     if (state.closing) throw std::runtime_error("invocation is shutting down");
     if (state.reload_watch.running()) throw std::runtime_error("pinentry requires a persistent --no-watch entry");
     if (!state.pinentry) {
-        const auto timeout = lua_isnoneornil(lua, 1) ? 60 : check_integer(lua, 1);
         auto& binding = state.pinentry.emplace();
-        const auto result = binding.connection.start(STDIN_FILENO, STDOUT_FILENO, std::chrono::seconds(timeout));
+        const auto result = binding.connection.start(STDIN_FILENO, STDOUT_FILENO);
         if (!result) { state.pinentry.reset(); return operation_result(lua, result); }
     }
     return retain_handle(lua, *state.pinentry, metatable);

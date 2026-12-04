@@ -295,6 +295,8 @@ std::expected<void, std::string> Process::start(std::span<const std::string> arg
             environment.push_back(nullptr);
         }
         const auto executable = executable_path(arguments[0], options.directory, search_path);
+        if (options.stdin_fd && (*options.stdin_fd < 0 || !options.stdin_file.empty() || options.terminal))
+            throw std::runtime_error("stdin descriptor requires pipe mode without an input file");
         spawn_check(posix_spawn_file_actions_init(&actions)); have_actions = true;
         spawn_check(posix_spawnattr_init(&attributes)); have_attributes = true;
         if (!options.directory.empty()) spawn_check(posix_spawn_file_actions_addchdir_np(&actions, options.directory.c_str()));
@@ -316,6 +318,10 @@ std::expected<void, std::string> Process::start(std::span<const std::string> arg
             spawn_check(posix_spawn_file_actions_adddup2(&actions, 0, 2));
         } else {
             const auto stream = [&](int (&pipe)[2], const std::string& path, int target) {
+                if (target == STDIN_FILENO && options.stdin_fd) {
+                    spawn_check(posix_spawn_file_actions_adddup2(&actions, *options.stdin_fd, target));
+                    return;
+                }
                 if (!path.empty()) {
                     valid_path(path);
                     spawn_check(posix_spawn_file_actions_addopen(&actions, target, path.c_str(),

@@ -24,15 +24,14 @@ struct Session::State {
     std::condition_variable changed;
     int fd = -1;
     std::string service;
-    Clock::time_point deadline;
     std::optional<Prompt> prompt;
     std::optional<Result> result;
     std::vector<std::string> responses;
     std::uint64_t next_prompt = 0;
-    bool delivered = false, answered = false, cancelled = false, done = false, reserved = true;
+    bool delivered = false, cancelled = false, done = false;
 
-    State(std::string_view service, std::chrono::milliseconds timeout, std::uint64_t previous)
-        : service(service), deadline(Clock::now() + timeout), next_prompt(previous) {
+    State(std::string_view service, std::uint64_t previous)
+        : service(service), next_prompt(previous) {
         if (active_sessions.fetch_add(1) >= 8) {
             active_sessions.fetch_sub(1);
             throw std::runtime_error("authentication session limit reached (8)");
@@ -46,7 +45,7 @@ struct Session::State {
     ~State() {
         wipe();
         if (fd >= 0) ::close(fd);
-        if (reserved) active_sessions.fetch_sub(1);
+        if (!done) active_sessions.fetch_sub(1);
     }
     void wipe() {
         for (auto& response : responses) explicit_bzero(response.data(), response.size());
@@ -56,20 +55,12 @@ struct Session::State {
         const std::uint64_t one = 1;
         while (::write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
     }
-    void retire(Outcome outcome, std::string error = {}) {
-        cancelled = true;
-        prompt.reset();
-        wipe();
-        result = Result{outcome, std::move(error)};
-        changed.notify_all();
-        notify();
-    }
     static int conversation(int count, const pam_message** messages, pam_response** output, void* data) noexcept {
         auto& state = *static_cast<State*>(data);
         if (count < 1 || count > 16) return PAM_CONV_ERR;
         try {
             std::unique_lock lock(state.mutex);
-            if (state.cancelled || Clock::now() >= state.deadline || state.next_prompt == UINT64_MAX) return PAM_CONV_ERR;
+            if (state.cancelled || state.next_prompt == UINT64_MAX) return PAM_CONV_ERR;
             Prompt prompt;
             prompt.id = ++state.next_prompt;
             for (int i = 0; i < count; ++i) {
@@ -86,16 +77,14 @@ struct Session::State {
             }
             state.prompt = std::move(prompt);
             state.delivered = false;
-            state.answered = false;
             state.notify();
-            state.changed.wait_until(lock, state.deadline, [&] { return state.cancelled || state.answered; });
-            if (state.cancelled || !state.answered || Clock::now() >= state.deadline) {
-                state.prompt.reset();
-                state.wipe();
-                return PAM_CONV_ERR;
-            }
+            state.changed.wait(lock, [&] { return state.cancelled || !state.responses.empty(); });
+            if (state.cancelled) return PAM_CONV_ERR;
             auto* replies = static_cast<pam_response*>(std::calloc(static_cast<std::size_t>(count), sizeof(pam_response)));
-            if (!replies) return PAM_BUF_ERR;
+            if (!replies) {
+                state.wipe();
+                return PAM_BUF_ERR;
+            }
             for (int i = 0; i < count; ++i) {
                 if (messages[i]->msg_style != PAM_PROMPT_ECHO_OFF && messages[i]->msg_style != PAM_PROMPT_ECHO_ON) continue;
                 replies[i].resp = strdup(state.responses[static_cast<std::size_t>(i)].c_str());
@@ -109,7 +98,6 @@ struct Session::State {
                     return PAM_BUF_ERR;
                 }
             }
-            state.prompt.reset();
             state.wipe();
             *output = replies;
             return PAM_SUCCESS;
@@ -117,7 +105,7 @@ struct Session::State {
             return PAM_CONV_ERR;
         }
     }
-    void run() {
+    Result run() {
         int status = PAM_SYSTEM_ERR;
         std::vector<char> buffer(65536);
         passwd user{}, *found = nullptr;
@@ -132,33 +120,21 @@ struct Session::State {
             const int ended = pam_end(pam, status);
             if (status == PAM_SUCCESS) status = ended;
         }
-        std::lock_guard lock(mutex);
-        done = true;
-        prompt.reset();
-        wipe();
-        if (!cancelled) {
-            if (Clock::now() >= deadline) result = Result{Outcome::failed, "authentication timed out"};
-            else if (status == PAM_SUCCESS) result = Result{Outcome::authenticated, {}};
-            else if (status == PAM_AUTH_ERR || status == PAM_USER_UNKNOWN || status == PAM_MAXTRIES ||
-                status == PAM_PERM_DENIED || status == PAM_ACCT_EXPIRED || status == PAM_NEW_AUTHTOK_REQD)
-                result = Result{Outcome::denied, "authentication denied"};
-            else result = Result{Outcome::failed, "PAM authentication failed"};
-        }
-        reserved = false;
-        active_sessions.fetch_sub(1);
-        notify();
+        if (status == PAM_SUCCESS) return {Outcome::authenticated, {}};
+        if (status == PAM_AUTH_ERR || status == PAM_USER_UNKNOWN || status == PAM_MAXTRIES ||
+            status == PAM_PERM_DENIED || status == PAM_ACCT_EXPIRED || status == PAM_NEW_AUTHTOK_REQD)
+            return {Outcome::denied, "authentication denied"};
+        return {Outcome::failed, "PAM authentication failed"};
     }
 };
 
 Session::Session() = default;
 Session::~Session() { cancel(); }
 
-std::expected<void, std::string> Session::start(std::string_view service, std::chrono::milliseconds timeout) {
+std::expected<void, std::string> Session::start(std::string_view service) {
     if (service.empty() || service.size() > 128 || service.find_first_not_of(
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string_view::npos)
         return std::unexpected("invalid PAM service name");
-    if (timeout < std::chrono::milliseconds(1) || timeout > std::chrono::minutes(2))
-        return std::unexpected("authentication timeout must be between 1 and 120000 milliseconds");
     if (state_) {
         std::lock_guard lock(state_->mutex);
         if (!state_->done || state_->result) return std::unexpected("authentication is pending or draining");
@@ -166,19 +142,18 @@ std::expected<void, std::string> Session::start(std::string_view service, std::c
     }
     try {
         state_.reset();
-        auto state = std::make_shared<State>(service, timeout, previous_prompt_);
+        auto state = std::make_shared<State>(service, previous_prompt_);
         std::thread([state] {
-            try { state->run(); }
-            catch (...) {
-                std::lock_guard lock(state->mutex);
-                state->done = true;
-                state->prompt.reset();
-                state->wipe();
-                if (!state->cancelled) state->result = Result{Outcome::failed, {}};
-                state->reserved = false;
-                active_sessions.fetch_sub(1);
-                state->notify();
-            }
+            Result result;
+            try { result = state->run(); }
+            catch (...) { result = {Outcome::failed, {}}; }
+            std::lock_guard lock(state->mutex);
+            state->prompt.reset();
+            state->wipe();
+            if (!state->cancelled) state->result = std::move(result);
+            state->done = true;
+            active_sessions.fetch_sub(1);
+            state->notify();
         }).detach();
         state_ = std::move(state);
         ++generation_;
@@ -191,23 +166,33 @@ std::expected<void, std::string> Session::start(std::string_view service, std::c
 std::expected<void, std::string> Session::respond(std::uint64_t id, std::span<const std::string_view> responses) {
     if (!state_) return std::unexpected("authentication is not running");
     std::lock_guard lock(state_->mutex);
-    if (state_->cancelled || !state_->prompt || state_->prompt->id != id || state_->answered ||
-        Clock::now() >= state_->deadline) return std::unexpected("authentication prompt is stale");
+    if (!state_->prompt || state_->prompt->id != id)
+        return std::unexpected("authentication prompt is stale");
     if (responses.size() != state_->prompt->messages.size()) return std::unexpected("one response per PAM message is required");
     for (const auto response : responses)
         if (response.size() > 4096 || response.contains('\0')) return std::unexpected("invalid PAM response");
-    state_->wipe();
-    state_->responses.reserve(responses.size());
-    for (const auto response : responses) state_->responses.emplace_back(response);
-    state_->answered = true;
-    state_->changed.notify_all();
+    try {
+        state_->responses.reserve(responses.size());
+        for (const auto response : responses) state_->responses.emplace_back(response);
+    } catch (const std::exception& error) {
+        state_->wipe();
+        return std::unexpected(error.what());
+    }
+    state_->prompt.reset();
+    state_->changed.notify_one();
     return {};
 }
 
 void Session::cancel() noexcept {
     if (!state_) return;
     std::lock_guard lock(state_->mutex);
-    if (!state_->cancelled && (!state_->done || state_->result)) state_->retire(Outcome::cancelled);
+    if (state_->cancelled || (state_->done && !state_->result)) return;
+    state_->cancelled = true;
+    state_->prompt.reset();
+    state_->wipe();
+    state_->result = Result{Outcome::cancelled, {}};
+    state_->changed.notify_one();
+    state_->notify();
 }
 
 bool Session::busy() const noexcept {
@@ -222,8 +207,6 @@ WaitSet Session::prepare_wait() {
     if (!state_) return wait;
     std::lock_guard lock(state_->mutex);
     wait.fd.fd = state_->fd;
-    if (!state_->done && !state_->cancelled) wait.deadline = state_->deadline;
-    if ((state_->prompt && !state_->delivered) || state_->result) wait.deadline = Clock::time_point::min();
     return wait;
 }
 
@@ -233,8 +216,6 @@ Update Session::dispatch(const WaitSet& wait) {
     std::lock_guard lock(state_->mutex);
     std::uint64_t value;
     while (::read(state_->fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
-    if (!state_->done && !state_->cancelled && Clock::now() >= state_->deadline)
-        state_->retire(Outcome::failed, "authentication timed out");
     Update update;
     if (state_->prompt && !state_->delivered) {
         update.prompt = state_->prompt;

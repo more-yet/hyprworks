@@ -33,10 +33,9 @@ struct Property { std::string name; Value value; bool constant = false; };
 struct Call {
     std::string destination, path, interface, member;
     Body arguments;
-    std::chrono::milliseconds timeout{};
     bool interactive = false;
 };
-enum class EventKind { reply, signal, method, expired, name_acquired, name_lost, name_failed, peer_gone };
+enum class EventKind { reply, signal, method, retired, name_acquired, name_lost, name_failed, peer_gone };
 struct Event {
     EventKind kind = EventKind::reply;
     std::uint64_t id = 0;
@@ -75,7 +74,7 @@ public:
     std::vector<std::string> owned_names() const;
     std::expected<void, std::string> export_interface(const std::string& path, const std::string& interface,
         const std::vector<Method>& methods, const std::vector<Signal>& signals,
-        const std::vector<Property>& properties, std::chrono::milliseconds timeout);
+        const std::vector<Property>& properties);
     std::expected<void, std::string> unexport(const std::string& path, const std::string& interface);
     std::expected<void, std::string> emit(const std::string& path, const std::string& interface,
         const std::string& member, const Body& arguments, const std::string& destination = {});

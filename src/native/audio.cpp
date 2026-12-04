@@ -160,7 +160,7 @@ struct AudioConnection::State {
     std::size_t bytes = 0;
     std::uint64_t generation = 0, last_request = 0;
     std::optional<ActionResult> result;
-    std::optional<Clock::time_point> deadline, refresh_at, command_deadline;
+    std::optional<Clock::time_point> refresh_at;
     std::exception_ptr callback_error;
     struct Identity { Direction direction; std::uint32_t index; std::uint64_t id; };
     std::vector<Identity> identities;
@@ -176,7 +176,7 @@ struct AudioConnection::State {
         }
         loop.collect(true);
         loop.quit = false;
-        deadline.reset(); refresh_at.reset(); command_deadline.reset();
+        refresh_at.reset();
         query_done = false; step = Step::subscribe;
         pending = {};
         identities.clear();
@@ -300,7 +300,6 @@ struct AudioConnection::State {
             return std::ranges::find(devices, value.id, &Device::id) == devices.end();
         });
         status = {Phase::ready, {}};
-        deadline.reset();
     }
 
     std::expected<const Device*, std::string> target(Direction direction, std::uint64_t id) const {
@@ -329,7 +328,6 @@ struct AudioConnection::State {
     std::expected<std::uint64_t, std::string> sent(pa_operation* operation) {
         if (!operation) return std::unexpected(pa_strerror(pa_context_errno(context)));
         command = operation;
-        command_deadline = Clock::now() + std::chrono::seconds(2);
         ++generation;
         return ++last_request;
     }
@@ -351,7 +349,6 @@ std::expected<void, std::string> AudioConnection::start(const std::string& serve
         if (pa_context_connect(state.context, server.empty() ? nullptr : server.c_str(), PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0)
             throw std::runtime_error(pa_strerror(pa_context_errno(state.context)));
         state.status = {Phase::connecting, {}};
-        state.deadline = Clock::now() + std::chrono::seconds(10);
         return {};
     } catch (const std::exception& error) {
         state.disconnect();
@@ -418,10 +415,9 @@ WaitSet AudioConnection::prepare_wait() {
     wait.fds.fill({-1, 0, 0});
     wait.generation = ++state.generation;
     if (state.context) {
-        wait.deadline = state.deadline;
         state.loop.prepare(wait);
-        for (const auto& time : {state.command_deadline, state.step != State::Step::subscribe && !state.query ? state.refresh_at : std::nullopt})
-            if (time && (!wait.deadline || *time < *wait.deadline)) wait.deadline = time;
+        if (state.refresh_at && state.step != State::Step::subscribe && !state.query &&
+            (!wait.deadline || *state.refresh_at < *wait.deadline)) wait.deadline = state.refresh_at;
     }
     return wait;
 }
@@ -441,9 +437,6 @@ Update AudioConnection::dispatch(const WaitSet& ready) {
         if (phase == PA_CONTEXT_FAILED || phase == PA_CONTEXT_TERMINATED)
             throw std::runtime_error(pa_strerror(pa_context_errno(state.context)));
         const auto now = Clock::now();
-        if (state.command && !state.result && now >= *state.command_deadline)
-            throw std::runtime_error("audio request timed out");
-        if (state.deadline && now >= *state.deadline) throw std::runtime_error("audio synchronization timed out");
         if (phase == PA_CONTEXT_READY && state.status.phase == Phase::connecting) {
             state.status = {Phase::synchronizing, {}};
             state.step = State::Step::subscribe;
@@ -469,7 +462,6 @@ Update AudioConnection::dispatch(const WaitSet& ready) {
             state.bytes = 0;
             state.step = State::Step::server;
             state.status = {Phase::synchronizing, {}};
-            state.deadline = now + std::chrono::seconds(10);
             state.send_query();
         }
     } catch (const std::exception& error) {
@@ -479,7 +471,6 @@ Update AudioConnection::dispatch(const WaitSet& ready) {
     }
     if (state.result) {
         release(state.command);
-        state.command_deadline.reset();
     }
     return {before != state.status, revision != (state.snapshot ? state.snapshot->revision : 0), std::exchange(state.result, {})};
 }

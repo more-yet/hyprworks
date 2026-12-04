@@ -15,7 +15,6 @@ namespace hyprworks::pinentry {
 namespace {
 
 constexpr std::size_t line_limit = 1000, secret_limit = 4096;
-using namespace std::chrono_literals;
 
 unsigned number(std::string_view text) {
     unsigned value = 0;
@@ -74,15 +73,14 @@ struct Connection::State {
     std::size_t written = 0, used = 0;
     std::map<std::string, std::string> fields, options;
     std::shared_ptr<const Request> request;
-    std::chrono::seconds timeout{60};
-    std::optional<Clock::time_point> request_deadline, write_deadline;
+    std::chrono::seconds timeout{};
+    std::optional<Clock::time_point> request_deadline;
     std::uint64_t generation = 0, next_id = 0;
     bool changed = false, ending = false;
 
     void clear_output() noexcept {
         explicit_bzero(outgoing.data(), outgoing.size());
         written = used = 0;
-        write_deadline.reset();
     }
     void retire_request() {
         if (request && request->kind == Kind::secret) fields.erase("repeat");
@@ -103,7 +101,6 @@ struct Connection::State {
         if (value.size() > outgoing.size() - used) throw std::runtime_error("pinentry output limit exceeded");
         std::memcpy(outgoing.data() + used, value.data(), value.size());
         used += value.size();
-        if (!write_deadline) write_deadline = Clock::now() + 5s;
     }
     void error(gpg_err_code_t code) {
         append("ERR ");
@@ -223,8 +220,6 @@ struct Connection::State {
                 throw std::system_error(errno, std::generic_category(), "write pinentry response");
             }
         }
-        if (write_deadline && Clock::now() >= *write_deadline)
-            throw std::runtime_error("pinentry client is not reading responses");
         if (input.fd < 0 && request) finish(Phase::finished);
         else if (!used && (ending || (input.fd < 0 && incoming.empty()))) finish(Phase::finished);
         else if (input.fd < 0 && !incoming.empty() && !incoming.contains('\n'))
@@ -246,15 +241,14 @@ void Connection::stop() noexcept {
     ++state.generation;
 }
 
-std::expected<void, std::string> Connection::start(int input, int output, std::chrono::seconds timeout) {
+std::expected<void, std::string> Connection::start(int input, int output) {
     if (state_->status.phase == Phase::ready) return std::unexpected("pinentry connection is already open");
     stop();
     auto& state = *state_;
     try {
-        if (timeout < 0s || timeout > 24h) throw std::runtime_error("pinentry timeout must be between 0 and 86400 seconds");
         if (input == output) throw std::runtime_error("pinentry requires separate input and output descriptors");
         state.input.open(input); state.output.open(output);
-        state.timeout = timeout;
+        state.timeout = {};
         state.append("OK Hyprworks pinentry ready\n");
         state.status.phase = Phase::ready;
         return {};
@@ -294,7 +288,6 @@ WaitSet Connection::prepare_wait() {
     wait.fds[0] = {state.input.fd, static_cast<short>(state.ending ? 0 : POLLIN), 0};
     wait.fds[1] = {state.output.fd, static_cast<short>(state.used ? POLLOUT : 0), 0};
     wait.deadline = state.request_deadline;
-    if (state.write_deadline && (!wait.deadline || *state.write_deadline < *wait.deadline)) wait.deadline = state.write_deadline;
     if (state.changed || (!state.request && !state.used && state.incoming.contains('\n')))
         wait.deadline = Clock::time_point::min();
     return wait;

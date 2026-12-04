@@ -282,7 +282,6 @@ template<bool apply> int configure(lua_State* lua) {
     displays.configurations.reserve(8);
     configuration->result.id = ++displays.next_id;
     configuration->apply = apply;
-    configuration->deadline = Clock::now() + std::chrono::seconds(5);
     configuration->native = zwlr_output_manager_v1_create_configuration(displays.native, *displays.serial);
     if (!configuration->native) throw std::runtime_error("cannot create output configuration");
     static const zwlr_output_configuration_v1_listener listener{
@@ -399,27 +398,24 @@ void attach_output_power(Output& output) {
 void prepare_displays(Displays& displays, WaitSet& wait) {
     if (displays.pending && displays.on_change >= 0) wait.include_deadline(Clock::time_point::min());
     for (const auto& configuration : displays.configurations) {
-        if (!configuration->complete) wait.include_deadline(configuration->deadline);
-        else if (displays.on_result >= 0) wait.include_deadline(Clock::time_point::min());
+        if (configuration->complete && displays.on_result >= 0) wait.include_deadline(Clock::time_point::min());
     }
 }
 int dispatch_displays(Displays& displays) {
     auto* lua = displays.gui.owner.lua;
     if (std::exchange(displays.pending, false) &&
         dispatch_callback(lua, displays, displays.on_change, displays.generation, [](lua_State*) { return 0; }) < 0) return -1;
-    for (auto& configuration : displays.configurations)
-        if (!configuration->complete && Clock::now() >= configuration->deadline) {
-            configuration->finish(ActionOutcome::failed, true);
-            configuration->result.error = "output configuration timed out";
-        }
     for (std::size_t i = 0; i < displays.configurations.size() && displays.on_result >= 0;) {
         if (!displays.configurations[i]->complete) { ++i; continue; }
-        auto configuration = std::move(displays.configurations[i]);
-        displays.configurations.erase(displays.configurations.begin() + static_cast<std::ptrdiff_t>(i));
-        if (dispatch_callback(lua, displays, displays.on_result, displays.generation, [&](lua_State* lua) {
-            push_action_result(lua, configuration->result);
+        const auto result = displays.configurations[i]->result;
+        const int status = dispatch_callback(lua, displays, displays.on_result, displays.generation, [&](lua_State* lua) {
+            push_action_result(lua, result);
             return 1;
-        }) < 0) return -1;
+        }, [&] {
+            displays.configurations.erase(displays.configurations.begin() + static_cast<std::ptrdiff_t>(i));
+            return true;
+        });
+        if (status <= 0) return status;
     }
     return 0;
 }

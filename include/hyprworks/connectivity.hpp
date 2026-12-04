@@ -154,7 +154,7 @@ public:
     std::expected<std::uint64_t, std::string> forget_network(std::uint64_t profile);
     std::expected<std::uint64_t, std::string> set_bluetooth_powered(std::uint64_t adapter, bool enabled);
     std::expected<std::uint64_t, std::string> set_trusted(std::uint64_t device, bool trusted);
-    std::expected<std::uint64_t, std::string> discover(std::uint64_t adapter, std::chrono::seconds duration = std::chrono::seconds(30));
+    std::expected<std::uint64_t, std::string> discover(std::uint64_t adapter);
     std::expected<void, std::string> stop_discovery(std::uint64_t adapter);
     std::expected<std::uint64_t, std::string> pair(std::uint64_t device);
     std::expected<std::uint64_t, std::string> connect_bluetooth(std::uint64_t device);

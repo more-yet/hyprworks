@@ -22,10 +22,6 @@ struct Attribute {
     std::string_view name, value;
 };
 
-struct Options {
-    std::chrono::milliseconds timeout{30000};
-};
-
 class Secret {
 public:
     ~Secret();
@@ -79,11 +75,11 @@ public:
     const Status& status() const noexcept;
     WaitSet prepare_wait();
     Update dispatch(const WaitSet& ready);
-    std::expected<std::uint64_t, std::string> lookup(std::span<const Attribute> attributes, bool unlock = false, const Options& options = {});
+    std::expected<std::uint64_t, std::string> lookup(std::span<const Attribute> attributes, bool unlock = false);
     std::expected<std::uint64_t, std::string> store(std::span<const Attribute> attributes, std::span<const std::byte> secret,
         std::string_view label, std::string_view content_type = "application/octet-stream",
-        std::string_view collection = "default", const Options& options = {});
-    std::expected<std::uint64_t, std::string> remove(std::span<const Attribute> attributes, const Options& options = {});
+        std::string_view collection = "default");
+    std::expected<std::uint64_t, std::string> remove(std::span<const Attribute> attributes);
     std::expected<void, std::string> cancel(std::uint64_t id);
 private:
     struct State;

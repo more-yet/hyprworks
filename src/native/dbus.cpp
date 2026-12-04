@@ -225,6 +225,7 @@ struct Connection::State {
     struct Pending {
         State* state;
         std::uint64_t id;
+        std::string destination;
         sd_bus_slot* slot = nullptr;
         bool done = false;
         ~Pending() { sd_bus_slot_unref(slot); }
@@ -250,7 +251,6 @@ struct Connection::State {
         bool manual_properties = false;
         BodyBudget budget;
         std::vector<sd_bus_vtable> table;
-        std::chrono::milliseconds timeout;
         sd_bus_slot* slot = nullptr;
         ~Export() { sd_bus_slot_unref(slot); }
     };
@@ -265,7 +265,6 @@ struct Connection::State {
         std::uint64_t id;
         Message message;
         std::string output;
-        Clock::time_point deadline;
     };
     sd_bus* bus = nullptr;
     sd_bus_slot* owner_slot = nullptr;
@@ -278,9 +277,7 @@ struct Connection::State {
     std::vector<Incoming> incoming;
     std::vector<Event> events;
     std::uint64_t last_id = 0, generation = 0;
-    std::size_t event_bytes = 0, event_fds = 0;
     std::exception_ptr callback_error;
-    std::optional<Clock::time_point> connect_deadline;
     bool more = false;
 
     Export& export_target(const std::string& path, const std::string& interface) {
@@ -291,14 +288,14 @@ struct Connection::State {
     void retire(std::vector<Incoming>::iterator& request, const char* name, const char* reason, bool send) {
         if (send) check(sd_bus_reply_method_errorf(request->message.get(), name, "%s", reason));
         std::erase_if(events, [&](const Event& event) { return event.kind == EventKind::method && event.id == request->id; });
-        queue({.kind = EventKind::expired, .id = request->id,
+        queue({.kind = EventKind::retired, .id = request->id,
             .sender = sd_bus_message_get_sender(request->message.get()), .error_name = name, .error = reason});
         request = incoming.erase(request);
     }
     auto reply_target(std::uint64_t id) {
         const auto found = std::ranges::find(incoming, id, &Incoming::id);
-        if (found == incoming.end() || Clock::now() >= found->deadline)
-            throw std::runtime_error("unknown or expired D-Bus incoming request");
+        if (found == incoming.end())
+            throw std::runtime_error("unknown D-Bus incoming request");
         return found;
     }
 
@@ -309,36 +306,28 @@ struct Connection::State {
     void queue(Event event, sd_bus_message* message = nullptr) {
         if (events.size() >= 256) throw std::length_error("D-Bus event queue exceeds 256 entries");
         if (event.path.size() > 16384) throw std::length_error("D-Bus path exceeds 16 KiB");
-        std::size_t bytes = event.path.size() + event.interface.size() + event.member.size() +
-            event.sender.size() + event.error.size() + event.error_name.size();
-        std::size_t fds = 0;
         if (message) {
             const char* sender = sd_bus_message_get_sender(message);
             event.sender = sender ? sender : "";
-            bytes += event.sender.size();
             if (const auto* error = sd_bus_message_get_error(message)) {
                 event.error_name = error->name;
                 const char* detail = error->message ? error->message : error->name;
                 event.error.assign(detail, ::strnlen(detail, 16384));
-                bytes += event.error.size() + event.error_name.size();
             } else {
                 BodyBudget budget;
                 while (!check(sd_bus_message_at_end(message, false))) event.arguments.push_back(read_value(message, budget, 0));
-                bytes += budget.bytes + budget.nodes * sizeof(Value);
-                fds = budget.fds;
             }
         }
-        if (bytes > 16 * 1024 * 1024 - event_bytes) throw std::length_error("D-Bus event queue exceeds 16 MiB");
-        if (fds > 256 - event_fds) throw std::length_error("D-Bus event queue exceeds 256 file descriptors");
+        std::size_t bytes = 0, fds = 0;
+        for (const auto& pending : events) count_resources(pending, bytes, fds);
+        count_resources(event, bytes, fds);
         events.push_back(std::move(event));
-        event_bytes += bytes;
-        event_fds += fds;
     }
     void disconnect() noexcept {
         incoming.clear(); pending.clear(); subscriptions.clear(); exports.clear(); names.clear();
         owner_slot = sd_bus_slot_unref(owner_slot);
         properties_slot = sd_bus_slot_unref(properties_slot);
-        bus = sd_bus_close_unref(bus); connect_deadline.reset(); more = false;
+        bus = sd_bus_close_unref(bus); more = false;
     }
     static int name_reply(sd_bus_message* message, void* userdata, sd_bus_error*) noexcept {
         auto& name = *static_cast<Name*>(userdata);
@@ -378,6 +367,13 @@ struct Connection::State {
         try {
             const char *name, *previous, *current;
             require(sd_bus_message_read(message, "sss", &name, &previous, &current));
+            if (previous[0]) for (auto& request : state.pending) {
+                if (request->done || request->destination != name) continue;
+                state.queue({.kind = EventKind::reply, .id = request->id,
+                    .error_name = SD_BUS_ERROR_DISCONNECTED, .error = "D-Bus destination owner changed"});
+                request->slot = sd_bus_slot_unref(request->slot);
+                request->done = true;
+            }
             if (name[0] == ':' && previous[0] && !current[0]) {
                 for (auto it = state.incoming.begin(); it != state.incoming.end();) {
                     if (std::string_view(sd_bus_message_get_sender(it->message.get())) != name) { ++it; continue; }
@@ -551,7 +547,7 @@ struct Connection::State {
             const auto found = std::ranges::find(object.methods, member, &Method::name);
             assert(found != object.methods.end());
             const auto id = state.next_id();
-            state.incoming.push_back({id, Message(sd_bus_message_ref(message), sd_bus_message_unref), found->output, Clock::now() + object.timeout});
+            state.incoming.push_back({id, Message(sd_bus_message_ref(message), sd_bus_message_unref), found->output});
             try {
                 state.queue({.kind = EventKind::method, .id = id, .path = object.path, .interface = object.interface, .member = member}, message);
             } catch (...) {
@@ -580,7 +576,6 @@ std::expected<void, std::string> Connection::start(bool system, const std::strin
             "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
             State::owner_changed, State::owner_match_reply, &state));
         state.status = {Phase::connecting, {}};
-        state.connect_deadline = Clock::now() + std::chrono::seconds(10);
         return {};
     } catch (const std::exception& error) {
         state.disconnect(); state.status = {Phase::failed, error.what()}; return std::unexpected(state.status.error);
@@ -588,7 +583,7 @@ std::expected<void, std::string> Connection::start(bool system, const std::strin
 }
 
 void Connection::stop() noexcept {
-    state_->disconnect(); state_->events.clear(); state_->event_bytes = 0; state_->event_fds = 0;
+    state_->disconnect(); state_->events.clear();
     state_->callback_error = {}; state_->status = {}; ++state_->generation;
 }
 
@@ -597,16 +592,16 @@ std::expected<std::uint64_t, std::string> Connection::call(const Call& call) {
     try {
         outgoing_capacity(state.bus);
         if (state.pending.size() >= 64) throw std::length_error("D-Bus outgoing request limit reached");
-        if (call.timeout.count() < 1 || call.timeout > std::chrono::minutes(5)) throw std::runtime_error("D-Bus timeout must be 1..300000 milliseconds");
         if (call.destination.contains('\0') || call.path.contains('\0') ||
             call.interface.contains('\0') || call.member.contains('\0')) throw std::runtime_error("D-Bus method address contains NUL");
         auto message = dbus::method(state.bus, call.destination.c_str(), call.path.c_str(), call.interface.c_str(), call.member.c_str());
         write_body(message.get(), call.arguments);
         check(sd_bus_message_set_allow_interactive_authorization(message.get(), call.interactive));
         auto pending = std::make_unique<State::Pending>(&state, state.next_id());
+        pending->destination = call.destination;
         const auto id = pending->id;
         check(sd_bus_call_async(state.bus, &pending->slot, message.get(), State::call_reply, pending.get(),
-            static_cast<std::uint64_t>(call.timeout.count()) * 1000));
+            UINT64_MAX));
         state.pending.push_back(std::move(pending)); ++state.generation;
         return id;
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
@@ -681,18 +676,18 @@ std::vector<std::string> Connection::owned_names() const {
 
 std::expected<void, std::string> Connection::export_interface(const std::string& path, const std::string& interface,
         const std::vector<Method>& methods, const std::vector<Signal>& signals,
-        const std::vector<Property>& properties, std::chrono::milliseconds timeout) {
+        const std::vector<Property>& properties) {
     auto& state = *state_;
     try {
         if (!state.bus) throw std::runtime_error("D-Bus connection is stopped");
         if (state.exports.size() >= 128 || methods.size() > 32 || signals.size() > 32 || properties.size() > 32 ||
             (methods.empty() && signals.empty() && properties.empty())) throw std::length_error("D-Bus export limit exceeded");
         if (path.size() > 16384 || path.contains('\0') ||
-            interface.contains('\0') || timeout.count() < 1 || timeout > std::chrono::minutes(5)) throw std::runtime_error("invalid D-Bus export");
+            interface.contains('\0')) throw std::runtime_error("invalid D-Bus export");
         for (const auto& object : state.exports)
             if (object->path == path && object->interface == interface) throw std::runtime_error("D-Bus interface already exported");
         auto object = std::make_unique<State::Export>();
-        object->state = &state; object->path = path; object->interface = interface; object->methods = methods; object->timeout = timeout;
+        object->state = &state; object->path = path; object->interface = interface; object->methods = methods;
         object->signals = signals;
         object->properties.reserve(properties.size());
         for (const auto& property : properties) {
@@ -843,10 +838,7 @@ WaitSet Connection::prepare_wait() {
     auto& state = *state_;
     WaitSet wait; wait.generation = ++state.generation;
     if (!state.bus) return wait;
-    wait.deadline = state.connect_deadline;
     dbus::prepare(state.bus, wait.fd, wait.deadline);
-    for (const auto& request : state.incoming)
-        if (!wait.deadline || request.deadline < *wait.deadline) wait.deadline = request.deadline;
     if (state.more || !state.events.empty()) wait.deadline = Clock::time_point::min();
     return wait;
 }
@@ -864,17 +856,10 @@ Update Connection::dispatch(const WaitSet& ready) {
         for (const auto& name : state.names)
             if (name->finished) name->slot = sd_bus_slot_unref(name->slot);
         std::erase_if(state.names, [](const auto& name) { return name->finished && !name->owned; });
-        const auto now = Clock::now();
-        if (sd_bus_is_ready(state.bus) > 0) { state.status = {Phase::ready, {}}; state.connect_deadline.reset(); }
-        if (state.connect_deadline && now >= *state.connect_deadline) throw std::runtime_error("D-Bus connection timed out");
-        for (auto it = state.incoming.begin(); it != state.incoming.end();) {
-            if (now < it->deadline) { ++it; continue; }
-            state.retire(it, SD_BUS_ERROR_NO_REPLY, "Application response timed out", true);
-        }
+        if (sd_bus_is_ready(state.bus) > 0) state.status = {Phase::ready, {}};
     } catch (const std::exception& error) {
         state.disconnect(); state.status = {Phase::failed, error.what()}; state.events.clear();
     }
-    state.event_bytes = 0; state.event_fds = 0;
     return {before != state.status, std::exchange(state.events, {})};
 }
 

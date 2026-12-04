@@ -99,7 +99,7 @@ struct MediaConnection::State {
     unsigned installed = 0;
     enum class Step { names, owner, root, player } step = Step::names;
     bool more = false;
-    std::optional<Clock::time_point> deadline, refresh_at;
+    std::optional<Clock::time_point> refresh_at;
     Clock::time_point sent_at{};
     std::exception_ptr callback_error;
 
@@ -108,7 +108,7 @@ struct MediaConnection::State {
         owners = sd_bus_slot_unref(owners); properties_slot = sd_bus_slot_unref(properties_slot); seeked = sd_bus_slot_unref(seeked);
         bus = sd_bus_close_unref(bus);
         pending = {}; installed = 0; more = false;
-        deadline.reset(); refresh_at.reset(); callback_error = {};
+        refresh_at.reset(); callback_error = {};
     }
 
     void invalidate() noexcept {
@@ -118,11 +118,9 @@ struct MediaConnection::State {
     void publish() {
         publish_snapshot(snapshot, pending);
         status = {Phase::ready, {}};
-        deadline.reset();
     }
 
     void send() {
-        deadline = Clock::now() + std::chrono::seconds(3);
         auto message = dbus::method(bus, step == Step::names || step == Step::owner ? "org.freedesktop.DBus" : pending.players[player].key.owner.c_str(),
             step == Step::names || step == Step::owner ? "/org/freedesktop/DBus" : path,
             step == Step::names || step == Step::owner ? "org.freedesktop.DBus" : properties,
@@ -130,7 +128,7 @@ struct MediaConnection::State {
         if (step != Step::names) check(sd_bus_message_append(message.get(), "s", step == Step::owner ? pending.players[player].key.name.c_str() :
                                                             step == Step::root ? root_interface : player_interface));
         sent_at = Clock::now();
-        check(sd_bus_call_async(bus, &query, message.get(), reply, this, 2000000));
+        check(sd_bus_call_async(bus, &query, message.get(), reply, this, UINT64_MAX));
     }
 
     void next_player() {
@@ -261,7 +259,7 @@ struct MediaConnection::State {
 
     std::uint64_t send_command(const PlayerKey& player, sd_bus_message* message) {
         command_player = player;
-        check(sd_bus_call_async(bus, &command, message, command_reply, this, 2000000));
+        check(sd_bus_call_async(bus, &command, message, command_reply, this, UINT64_MAX));
         ++generation;
         return ++last_request;
     }
@@ -286,7 +284,6 @@ std::expected<void, std::string> MediaConnection::start(const std::string& addre
     try {
         dbus::open(state.bus, address);
         state.status = {Phase::connecting, {}};
-        state.deadline = Clock::now() + std::chrono::seconds(10);
         check(sd_bus_add_match_async(state.bus, &state.owners,
             "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
             State::owner_changed, State::installed_reply, &state));
@@ -415,7 +412,6 @@ WaitSet MediaConnection::prepare_wait() {
     WaitSet wait;
     wait.generation = ++state.generation;
     if (!state.bus) return wait;
-    wait.deadline = state.deadline;
     dbus::prepare(state.bus, wait.fd, wait.deadline);
     if (state.refresh_at && !state.query && state.installed == 3 && (!wait.deadline || *state.refresh_at < *wait.deadline)) wait.deadline = state.refresh_at;
     if (state.more || state.result) wait.deadline = Clock::time_point::min();
@@ -433,12 +429,10 @@ Update MediaConnection::dispatch(const WaitSet& ready) {
     try {
         state.more = dbus::process(state.bus, state.callback_error);
         const auto now = Clock::now();
-        if (state.deadline && now >= *state.deadline) throw std::runtime_error("MPRIS synchronization timed out");
         if (state.refresh_at && !state.query && state.installed == 3 && now >= *state.refresh_at) {
             state.refresh_at.reset(); state.pending = {}; state.player = state.bytes = 0;
             state.step = State::Step::names;
             state.status = {Phase::synchronizing, {}};
-            if (!state.deadline) state.deadline = now + std::chrono::seconds(10);
             state.send();
         }
     } catch (const std::exception& error) {

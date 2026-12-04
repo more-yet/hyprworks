@@ -393,11 +393,20 @@ int registry_changed(sd_bus_message* message, void* data, sd_bus_error*) noexcep
     try {
         const char *name, *before, *after;
         require(sd_bus_message_read(message, "sss", &name, &before, &after));
-        if (!state.registry.empty() && state.registry != after) {
+        if (*before) {
             state.query = sd_bus_slot_unref(state.query);
             state.embedded = false;
             state.registry.clear(); state.registry_path.clear(); state.notices = {};
         }
+    } catch (...) { state.failure = std::current_exception(); }
+    return 0;
+}
+int address_changed(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
+    auto& state = *static_cast<Accessibility*>(data);
+    try {
+        const char *name, *before, *after;
+        require(sd_bus_message_read(message, "sss", &name, &before, &after));
+        if (*before) throw std::runtime_error("accessibility bus owner changed");
     } catch (...) { state.failure = std::current_exception(); }
     return 0;
 }
@@ -444,6 +453,7 @@ Accessibility::~Accessibility() { stop(); }
 void Accessibility::stop() {
     query = sd_bus_slot_unref(query);
     registry_watch = sd_bus_slot_unref(registry_watch);
+    address_watch = sd_bus_slot_unref(address_watch);
     for (auto* slot : exports) sd_bus_slot_unref(slot);
     exports.clear();
     bus = sd_bus_close_unref(bus); session = sd_bus_close_unref(session);
@@ -452,8 +462,11 @@ void Accessibility::stop() {
 }
 void Accessibility::connect() {
     dbus::open(session, {});
+    check(sd_bus_add_match_async(session, &address_watch,
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.a11y.Bus'",
+        address_changed, nullptr, this));
     auto message = dbus::method(session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress");
-    check(sd_bus_call_async(session, &query, message.get(), address_reply, this, 2000000));
+    check(sd_bus_call_async(session, &query, message.get(), address_reply, this, UINT64_MAX));
     retry.reset();
 }
 void Accessibility::prepare(WaitSet& wait) {
@@ -477,7 +490,7 @@ int Accessibility::dispatch() {
         if (bus && !embedded && !query && sd_bus_is_ready(bus) > 0) {
             auto message = dbus::method(bus, "org.a11y.atspi.Registry", root, "org.a11y.atspi.Socket", "Embed");
             reference(message.get(), *this, {});
-            check(sd_bus_call_async(bus, &query, message.get(), ::hyprworks::lua::embedded, this, 2000000));
+            check(sd_bus_call_async(bus, &query, message.get(), ::hyprworks::lua::embedded, this, UINT64_MAX));
         }
         for (const auto& command : std::exchange(actions, {})) {
             Node node;

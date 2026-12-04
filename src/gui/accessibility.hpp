@@ -28,6 +28,7 @@ struct Accessibility {
     sd_bus *session = nullptr, *bus = nullptr;
     sd_bus_slot* query = nullptr;
     sd_bus_slot* registry_watch = nullptr;
+    sd_bus_slot* address_watch = nullptr;
     std::vector<sd_bus_slot*> exports;
     std::vector<Action> actions;
     std::array<Notice, regular_surface_limit + lock_surface_limit> notices;
