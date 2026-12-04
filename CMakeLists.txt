@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.5.1 LANGUAGES C CXX)
+project(hyprworks VERSION 0.5.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 include(GNUInstallDirs)
@@ -125,7 +125,6 @@ install(DIRECTORY include/hyprworks DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/hyprworks")
 install(DIRECTORY protocols/ DESTINATION "${CMAKE_INSTALL_DATADIR}/hyprworks/protocols")
 install(FILES README.md API.md ARCHITECTURE.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
-install(DIRECTORY examples/ DESTINATION "${CMAKE_INSTALL_DATADIR}/hyprworks/examples")
 install(EXPORT hyprworks-targets NAMESPACE hyprworks:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")
 configure_package_config_file(cmake/hyprworksConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")

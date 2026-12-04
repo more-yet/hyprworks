@@ -37,7 +37,7 @@ sudo cmake --install build
 ```
 
 The installation provides `hyprworks`, C++ libraries and headers, portal metadata,
-the `hyprworks` PAM service and Lua examples under `share/hyprworks/examples`.
+and the `hyprworks` PAM service.
 Packagers can stage installation with `DESTDIR`.
 
 ## Create an application
@@ -172,9 +172,9 @@ leaves the compositor locked, so configure the session's locker recovery.
 
 ### GnuPG pinentry
 
-Copy the installed `pinentry.lua` example into your application directory and
-adapt its appearance. Create an executable launcher such as
-`~/.local/bin/hyprworks-pinentry`:
+Create a `pinentry.lua` entry in your application directory using `hw.pinentry()`.
+Handle requests and render prompts through the [pinentry API](API.md#gnupg-pinentry).
+Create an executable launcher such as `~/.local/bin/hyprworks-pinentry`:
 
 ```sh
 #!/bin/sh
@@ -190,37 +190,20 @@ pinentry-program /home/YOUR_USER/.local/bin/hyprworks-pinentry
 
 Run `gpgconf --reload gpg-agent` after changing the configuration. The launcher
 runs inside the graphical session and needs its Wayland environment. GnuPG's
-arguments are passed to Lua; the example uses the session display. The entry
+arguments are passed to Lua. The entry
 reserves stdin/stdout for the pinentry protocol and writes diagnostics to stderr.
-It handles passphrase entry, repetition, confirmation and `MESSAGE` prompts.
+Handle passphrase entry, repetition, confirmation and `MESSAGE` prompts in Lua.
 GnuPG informational prompts sent as `CONFIRM --one-button` are rejected.
-See the [pinentry API](API.md#gnupg-pinentry) for custom presentation.
 
 ### Input-method settings and script dialogs
 
-Fcitx5 settings are available through `hw.dbus`. The installed `fcitx.lua`
-example edits common global preferences directly through the running engine:
+Fcitx5 settings are available through `hw.dbus`. Use the
+[Fcitx configuration interface](API.md#fcitx-configuration) to edit global
+preferences, groups, input methods and addon settings through the running engine.
 
-```sh
-HYPRWORKS_CONFIG_DIR=/usr/share/hyprworks/examples \
-    hyprworks --no-watch --entry fcitx.lua
-```
-
-Your application can expose groups, input methods and addon settings through the
-same [Fcitx configuration interface](API.md#fcitx-configuration).
-
-For shell callers, `dialog.lua` accepts `message`, `confirm` or `input`, followed
-by a title and message. Input dialogs accept an optional initial value and print
-the accepted text to stdout. Exit codes are 0 for acceptance, 1 for cancellation
-and 2 for invalid arguments or output failure:
-
-```sh
-HYPRWORKS_CONFIG_DIR=/usr/share/hyprworks/examples \
-    hyprworks --no-watch --entry dialog.lua -- confirm "Update" "Install updates?"
-```
-
-Copy these Lua entries into your application to customize their controls and
-presentation.
+Implement script dialogs as Lua entries run with `--no-watch`. Read caller
+arguments from `arg`, render a window, write accepted values to stdout and use
+`hw.quit(code)` to return the application's exit status.
 
 ## Reference
 

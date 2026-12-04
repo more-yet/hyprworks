@@ -673,9 +673,8 @@ options; each option contains name, type, label, default variant and constraints
 Preserve unedited values when submitting a configuration tree. Use the
 `GetConfig` reply's unique `sender` for the corresponding `SetConfig` destination
 so a restarted engine cannot receive edits based on the previous instance.
-Refetch after saving to display the engine's accepted values. The
-[`fcitx.lua` example](examples/fcitx.lua) demonstrates this lifecycle for common
-global preferences. Lua owns editor selection, validation and application policy.
+Refetch after saving to display the engine's accepted values. Lua owns editor
+selection, validation and application policy.
 
 ### Desktop portals
 
@@ -1217,7 +1216,6 @@ The cache-permission option is only a hint and never causes automatic storage.
 Keep stdin/stdout exclusive to the protocol. Native framing buffers are wiped
 after use; Lua strings and scene text retain their ordinary memory lifetimes.
 Clear password controls when retiring a prompt and avoid retaining secret strings.
-[`examples/pinentry.lua`](examples/pinentry.lua) provides a graphical entry.
 The C++ API in [`pinentry.hpp`](include/hyprworks/pinentry.hpp) accepts explicit
 input/output descriptors, duplicates them with close-on-exec, temporarily enables
 nonblocking I/O and restores their flags on closure. Callers keep those descriptor

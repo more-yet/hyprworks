@@ -17,7 +17,6 @@ resource lifetimes and asynchronous work.
 | `src/runner.cpp` | Command-line entry point |
 | `protocols/` | Compositor protocol definitions |
 | `share/` | Portal metadata and PAM service |
-| `examples/` | Lua presentation and integration examples |
 
 CMake builds `libhyprworks`, `libhyprworks-lua`, the `hyprworks` executable and
 the private `hyprworks-launch` helper. The native library is independent of Lua.
