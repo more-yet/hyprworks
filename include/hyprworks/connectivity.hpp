@@ -35,16 +35,8 @@ struct AccessPoint : Object {
     std::uint8_t strength = 0;
     bool operator==(const AccessPoint&) const = default;
 };
-struct WifiSettings {
-    std::string name, ssid, security = "open", password;
-    bool hidden = false, autoconnect = true;
-    std::string eap = "peap", identity, anonymous_identity, domain, inner = "mschapv2";
-    std::string ca_certificate, client_certificate, private_key;
-    bool operator==(const WifiSettings&) const = default;
-};
 struct Profile : Object {
     std::string name, uuid, type;
-    std::optional<WifiSettings> wifi;
     bool operator==(const Profile&) const = default;
 };
 struct ActiveConnection : Object {
@@ -152,9 +144,11 @@ public:
     std::expected<std::uint64_t, std::string> set_networking(bool enabled);
     std::expected<std::uint64_t, std::string> set_wireless(bool enabled);
     std::expected<std::uint64_t, std::string> scan(std::uint64_t device);
+    std::expected<dbus::Value, std::string> profile_settings(std::uint64_t profile) const;
     std::expected<std::uint64_t, std::string> activate(std::uint64_t device, std::uint64_t profile, std::uint64_t access_point = 0);
-    std::expected<std::uint64_t, std::string> connect_wifi(std::uint64_t device, const WifiSettings& settings, std::uint64_t access_point = 0);
-    std::expected<std::uint64_t, std::string> update_wifi(std::uint64_t profile, const WifiSettings& settings);
+    std::expected<std::uint64_t, std::string> add_and_activate(std::uint64_t device, const dbus::Value& settings,
+        const dbus::Value& options, std::uint64_t access_point = 0);
+    std::expected<std::uint64_t, std::string> update_profile(std::uint64_t profile, const dbus::Value& settings, std::uint32_t flags);
     std::expected<std::uint64_t, std::string> deactivate(std::uint64_t active);
     std::expected<std::uint64_t, std::string> forget_network(std::uint64_t profile);
     std::expected<std::uint64_t, std::string> set_bluetooth_powered(std::uint64_t adapter, bool enabled);

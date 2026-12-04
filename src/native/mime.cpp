@@ -47,7 +47,7 @@ MimeJob::MimeJob(std::span<const std::string_view> paths, int wake) {
             throw std::runtime_error("MIME path budget exceeded");
         results_.push_back({std::string(path), {}, {}, false});
     }
-    worker_ = std::thread([this, wake] {
+    thread_ = std::thread([this, wake] {
         for (auto& result : results_) {
             if (cancelled_) break;
             try { detect(result); }
@@ -59,10 +59,10 @@ MimeJob::MimeJob(std::span<const std::string_view> paths, int wake) {
     });
 }
 
-MimeJob::~MimeJob() { cancel(); if (worker_.joinable()) worker_.join(); }
+MimeJob::~MimeJob() { cancel(); if (thread_.joinable()) thread_.join(); }
 std::vector<ContentType> MimeJob::take_results() {
-    assert(done() && worker_.joinable());
-    worker_.join();
+    assert(done() && thread_.joinable());
+    thread_.join();
     return std::move(results_);
 }
 

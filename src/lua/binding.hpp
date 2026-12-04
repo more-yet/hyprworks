@@ -73,7 +73,6 @@ inline bool replace_callback(lua_State* lua, int argument, int& reference, const
 
 inline bool callback_matches(lua_State* lua, int current, int original, int arguments) {
     if (current != original) return false;
-    // A finalizer can unregister a function and reuse its registry slot.
     lua_rawgeti(lua, LUA_REGISTRYINDEX, current);
     const bool same = lua_rawequal(lua, -1, -2 - arguments);
     lua_pop(lua, 1);
@@ -210,7 +209,6 @@ int call_function(lua_State* lua) {
     return (*static_cast<Function*>(lua_touserdata(lua, 1)))(lua);
 }
 
-// Lua longjmp skips C++ destructors: keep owning locals in the caller, borrowed by Function.
 template<typename Function>
 int protected_call(lua_State* lua, Function function, int results,
                    int error_handler = 0, int extra_arguments = 0) {

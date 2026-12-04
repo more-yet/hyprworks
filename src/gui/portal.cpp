@@ -21,7 +21,6 @@ using dbus::Body;
 using Clock = dbus::Clock;
 constexpr char backend[] = "org.freedesktop.impl.portal.desktop.hyprworks";
 constexpr char frontend_name[] = "org.freedesktop.portal.Desktop";
-constexpr char ui_name[] = "org.hyprworks.PortalUI";
 constexpr char path[] = "/org/freedesktop/portal/desktop";
 constexpr char screencast[] = "org.freedesktop.impl.portal.ScreenCast";
 constexpr char settings[] = "org.freedesktop.impl.portal.Settings";
@@ -40,9 +39,11 @@ constexpr char printing[] = "org.freedesktop.impl.portal.Print";
 constexpr char screenshot[] = "org.freedesktop.impl.portal.Screenshot";
 constexpr std::string_view appearance_namespace = "org.freedesktop.appearance";
 constexpr std::array appearance_keys{"color-scheme", "accent-color", "contrast", "reduced-motion"};
+constexpr std::array lockdown_keys{"disable-printing", "disable-save-to-disk", "disable-application-handlers",
+    "disable-location", "disable-camera", "disable-microphone", "disable-sound-output"};
 constexpr char session_interface[] = "org.freedesktop.impl.portal.Session";
 constexpr char request_interface[] = "org.freedesktop.impl.portal.Request";
-constexpr char control[] = "org.hyprworks.Portal";
+constexpr char portal_type[] = "hyprworks.portal";
 constexpr auto request_timeout = std::chrono::minutes(3);
 constexpr std::size_t stream_limit = 256 * 1024 * 1024;
 
@@ -85,6 +86,9 @@ const std::string& dialog_text(const Value& value, std::size_t& bytes, std::size
     const auto& result = string(value);
     if (result.size() > limit || result.size() > 65536 - bytes)
         throw std::runtime_error("portal dialog text exceeds its budget");
+    if (value.signature != "ay" && (result.contains('\0') ||
+        !g_utf8_validate(result.data(), static_cast<gssize>(result.size()), nullptr)))
+        throw std::runtime_error("portal text must be valid UTF-8 without NUL");
     bytes += result.size();
     return result;
 }
@@ -506,29 +510,81 @@ const pw_stream_events stream_events = [] {
     return events;
 }();
 
+PortalAppearance read_appearance(lua_State* lua, int index) {
+    index = lua_absindex(lua, index);
+    luaL_checktype(lua, index, LUA_TTABLE);
+    PortalAppearance result;
+    result.color_scheme = static_cast<std::uint32_t>(integer_field(lua, index, "color_scheme", {}, 0, 2));
+    result.contrast = static_cast<std::uint32_t>(integer_field(lua, index, "contrast", {}, 0, 1));
+    result.reduced_motion = static_cast<std::uint32_t>(integer_field(lua, index, "reduced_motion", {}, 0, 1));
+    field(lua, index, "accent");
+    luaL_checktype(lua, -1, LUA_TTABLE);
+    if (lua_rawlen(lua, -1) != 3) throw std::runtime_error("accent requires three channels");
+    for (std::size_t i = 0; i < 3; ++i) {
+        lua_rawgeti(lua, -1, static_cast<lua_Integer>(i + 1));
+        result.accent[i] = check_number(lua, -1);
+        lua_pop(lua, 1);
+    }
+    lua_pop(lua, 1);
+    if (result.accent != std::array<double, 3>{-1, -1, -1} &&
+        !std::ranges::all_of(result.accent, [](double value) { return value >= 0 && value <= 1; }))
+        throw std::runtime_error("accent channels must be between zero and one, or all minus one");
+    return result;
+}
+
+PortalLockdown read_lockdown(lua_State* lua, int index) {
+    luaL_checktype(lua, index, LUA_TTABLE);
+    return {boolean_field(lua, index, "disable_printing", {}),
+        boolean_field(lua, index, "disable_save_to_disk", {}),
+        boolean_field(lua, index, "disable_application_handlers", {}),
+        boolean_field(lua, index, "disable_location", {}),
+        boolean_field(lua, index, "disable_camera", {}),
+        boolean_field(lua, index, "disable_microphone", {}),
+        boolean_field(lua, index, "disable_sound_output", {})};
+}
+
+PortalHandle& portal_handle(lua_State* lua, bool allow_closed = false) {
+    auto* handle = static_cast<std::shared_ptr<PortalHandle>*>(luaL_testudata(lua, 1, portal_type));
+    if (!handle || !*handle) throw std::runtime_error("portal handle expected");
+    if (invocation(lua).closing) throw std::runtime_error("invocation is shutting down");
+    if ((*handle)->closed && !allow_closed) throw std::runtime_error("portal is closed");
+    return **handle;
+}
+
 int open_portal(lua_State* lua) {
-    int fps = 30;
-    if (!lua_isnoneornil(lua, 1)) {
-        luaL_checktype(lua, 1, LUA_TTABLE);
-        fps = static_cast<int>(integer_field(lua, 1, "max_fps", 30, 1, 60));
-    }
+    luaL_checktype(lua, 1, LUA_TTABLE);
     auto& gui = gui_state(lua);
+    if (gui.portal && gui.portal->handle->closed && gui.portal->stopped()) gui.portal.reset();
     if (gui.portal) throw std::runtime_error("portal is already running");
+    int fps = 30;
     std::string directory;
-    if (!lua_isnoneornil(lua, 1)) {
-        lua_pushvalue(lua, 1);
-        if (protected_call(lua, [&](lua_State* lua) {
-            text_field(lua, 2, "screenshot_directory", directory, 4000);
-            return 0;
-        }, 0, 0, 1) < 0) return -1;
-    }
+    PortalAppearance appearance;
+    PortalLockdown restrictions{};
+    lua_pushvalue(lua, 1);
+    if (protected_call(lua, [&](lua_State* lua) {
+        fps = static_cast<int>(integer_field(lua, 2, "max_fps", 30, 1, 60));
+        text_field(lua, 2, "screenshot_directory", directory, 4000);
+        field(lua, 2, "appearance"); appearance = read_appearance(lua, -1); lua_pop(lua, 1);
+        field(lua, 2, "lockdown"); restrictions = read_lockdown(lua, -1); lua_pop(lua, 1);
+        return 0;
+    }, 0, 0, 1) < 0) return -1;
     if (directory.empty()) {
         const auto* runtime = std::getenv("XDG_RUNTIME_DIR");
         if (!runtime) throw std::runtime_error("portal requires XDG_RUNTIME_DIR");
         directory = std::string(runtime) + "/hyprworks-screenshots";
     }
-    gui.portal = std::make_unique<Portal>(gui, fps, std::move(directory));
-    lua_pushboolean(lua, true); return 1;
+    if (gui.portal) throw std::runtime_error("portal changed while opening");
+    gui.portal = std::make_unique<Portal>(gui, fps, std::move(directory), appearance, restrictions);
+    auto handle = gui.portal->handle;
+    const auto result = protected_call(lua, [&](lua_State* lua) {
+        auto* value = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<PortalHandle>), 0)) std::shared_ptr<PortalHandle>();
+        luaL_setmetatable(lua, portal_type);
+        *value = handle;
+        lua_pushvalue(lua, -1); handle->handle = luaL_ref(lua, LUA_REGISTRYINDEX);
+        return 1;
+    }, 1);
+    if (result < 0) gui.portal.reset();
+    return result;
 }
 
 }
@@ -536,6 +592,10 @@ int open_portal(lua_State* lua) {
 Body PortalAppearance::values() const {
     return {number(color_scheme), {"(ddd)", Body{{"d", accent[0]}, {"d", accent[1]}, {"d", accent[2]}}},
         number(contrast), number(reduced_motion)};
+}
+
+std::array<bool, 7> PortalLockdown::values() const {
+    return {printing, save_to_disk, application_handlers, location, camera, microphone, sound_output};
 }
 
 PortalInput::PortalInput(Portal& owner, std::string path, std::uint32_t capabilities)
@@ -592,7 +652,7 @@ PortalNotification::PortalNotification(const dbus::Event& event) {
 Value PortalNotification::snapshot() const {
     Body buttons;
     for (std::size_t i = 0; i < actions.size(); ++i) buttons.push_back(dictionary({
-        {"id", number(i)}, {"label", text(actions[i].label)}, {"action", text(actions[i].id)}}));
+        {"id", number(i + 1)}, {"label", text(actions[i].label)}, {"action", text(actions[i].id)}}));
     auto value = dictionary({{"id", number(token, "t")}, {"kind", text("notification")}, {"app_id", text(app)},
         {"notification_id", text(id)}, {"title", text(title)}, {"body", text(body)}, {"priority", text(priority)},
         {"actions", {"aa{sv}", std::move(buttons)}}});
@@ -816,7 +876,7 @@ Value PortalDialog::snapshot() const {
     static const char* kinds[] = {"application", "access", "files", "account", "launcher", "print", "screenshot", "color"};
     auto result = dictionary({{"id", number(token, "t")}, {"revision", number(revision, "t")},
         {"kind", text(kinds[static_cast<unsigned>(kind)])},
-        {"app_id", text(app)}, {"parent_window", text(parent)}, {"options", std::move(options)}});
+        {"app_id", text(app)}, {"request_path", text(path)}, {"parent_window", text(parent)}, {"options", std::move(options)}});
     auto& values = std::get<Body>(result.data);
     if (kind == Kind::application) {
         Body offered;
@@ -834,7 +894,7 @@ Value PortalDialog::results(const Value& input) const {
         const auto* color = option(input, "color", "(ddd)");
         if (!color || !std::ranges::all_of(items(*color), [](const auto& channel) {
             const auto value = std::get<double>(channel.data);
-            return value >= 0 && value <= 1;
+            return std::isfinite(value) && value >= 0 && value <= 1;
         })) throw std::runtime_error("color requires RGB channels between zero and one");
         return dictionary({{"color", *color}});
     }
@@ -948,11 +1008,12 @@ PortalStream::~PortalStream() {
     owner.stream_bytes -= reserved;
 }
 
-Portal::Portal(Gui& gui, int fps, std::string directory) : gui(gui), fps(fps), screenshots(std::move(directory)) {
+Portal::Portal(Gui& gui, int fps, std::string directory, PortalAppearance appearance, PortalLockdown restrictions)
+    : gui(gui), fps(fps), screenshots(std::move(directory)), appearance(appearance), restrictions(restrictions) {
     sessions.reserve(8);
     dialogs.reserve(16);
     inhibitors.reserve(16);
-    notifications.reserve(32); activations.reserve(16);
+    notifications.reserve(32); activations.reserve(16); results.reserve(16); failures.reserve(32);
     ssize_t count;
     do { count = getrandom(&next_token, sizeof(next_token), 0); } while (count < 0 && errno == EINTR);
     if (count != sizeof(next_token)) throw std::runtime_error("cannot allocate portal identity namespace");
@@ -994,11 +1055,11 @@ Portal::Portal(Gui& gui, int fps, std::string directory) : gui(gui), fps(fps), s
     require(bus.export_interface(path, launcher,
         {{"PrepareInstall", "osssva{sv}", "ua{sv}"}, {"RequestInstallToken", "sa{sv}", "u"}}, {},
         {{"version", number(1), true}, {"SupportedLauncherTypes", number(3), true}}, request_timeout));
-    std::vector<dbus::Property> restrictions;
-    for (const auto* key : {"disable-printing", "disable-save-to-disk", "disable-application-handlers",
-        "disable-location", "disable-camera", "disable-microphone", "disable-sound-output"})
-        restrictions.push_back({key, {"b", false}, true});
-    require(bus.export_interface(path, lockdown, {}, {}, restrictions, std::chrono::seconds(5)));
+    std::vector<dbus::Property> properties;
+    const auto values = restrictions.values();
+    for (std::size_t i = 0; i < lockdown_keys.size(); ++i)
+        properties.push_back({lockdown_keys[i], {"b", values[i]}, false});
+    require(bus.export_interface(path, lockdown, {}, {}, properties, std::chrono::seconds(5)));
     require(bus.export_interface(path, notification,
         {{"AddNotification", "ssa{sv}", ""}, {"RemoveNotification", "ss", ""}}, {{"ActionInvoked", "sssav"}},
         {{"version", number(1), true}}, std::chrono::seconds(5)));
@@ -1010,16 +1071,9 @@ Portal::Portal(Gui& gui, int fps, std::string directory) : gui(gui), fps(fps), s
     require(bus.export_interface(path, screenshot,
         {{"Screenshot", "ossa{sv}", "ua{sv}"}, {"PickColor", "ossa{sv}", "ua{sv}"}}, {},
         {{"version", number(3), true}, {"AvailableTargets", number(0), false}}, request_timeout));
-    require(bus.export_interface(path, control,
-        {{"Attach", "u(ddd)uu", "taa{sv}aa{sv}aa{sv}"}, {"Snapshot", "", "taa{sv}aa{sv}aa{sv}"},
-         {"Choose", "ttas", ""}, {"Close", "t", ""}, {"Respond", "ttua{sv}", ""}, {"NotificationAction", "tus", ""}},
-        {{"Changed", ""}, {"Failed", "ts"}}, {}, request_timeout));
-    for (const auto* name : {frontend_name, ui_name}) {
-        require(bus.subscribe(std::string("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='") + name + "'"));
-        const auto id = require(bus.call({"org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "GetNameOwner", {text(name)}, std::chrono::seconds(5)}));
-        (name == frontend_name ? frontend_query : ui_query) = id;
-    }
+    require(bus.subscribe(std::string("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='") + frontend_name + "'"));
+    frontend_query = require(bus.call({"org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "GetNameOwner", {text(frontend_name)}, std::chrono::seconds(5)}));
     start_windows(gui);
     emails.reserve(4);
     print_jobs.reserve(4); print_tokens.reserve(16);
@@ -1028,10 +1082,11 @@ Portal::Portal(Gui& gui, int fps, std::string directory) : gui(gui), fps(fps), s
         g_main_context_unref(launch_context); launch_context = nullptr;
         throw std::runtime_error("cannot acquire portal launch context");
     }
+    handle->portal = this;
 }
 
 Portal::~Portal() {
-    for (auto& job : print_jobs) job->cancelled = true;
+    stop();
     print_jobs.clear();
     for (auto& email : emails) g_cancellable_cancel(email->cancel);
     if (launch_context) {
@@ -1042,12 +1097,32 @@ Portal::~Portal() {
         g_main_context_pop_thread_default(launch_context);
         g_main_context_release(launch_context); g_main_context_unref(launch_context);
     }
-    sessions.clear();
-    login.stop();
-    bus.stop();
     if (core) { spa_hook_remove(&core_listener); pw_core_disconnect(core); }
     if (context) pw_context_destroy(context);
     if (loop) { pw_loop_leave(loop); pw_loop_destroy(loop); }
+}
+
+void Portal::stop() {
+    if (handle->closed) return;
+    handle->closed = true;
+    handle->portal = nullptr;
+    ++handle->generation;
+    unref(gui.owner.lua, handle->on_change); unref(gui.owner.lua, handle->handle);
+    while (!sessions.empty()) close_session(0, 1);
+    while (!dialogs.empty()) (void)close_dialog(0, 1);
+    while (!inhibitors.empty()) close_inhibitor(0);
+    for (auto& item : emails) close_email(*item);
+    for (auto& job : print_jobs) job->cancelled = true;
+    for (auto& job : screenshots.jobs) job->cancelled = true;
+    notifications.clear(); activations.clear(); results.clear(); print_tokens.clear();
+    login.stop();
+    bus.stop();
+}
+
+bool Portal::stopped() const {
+    return std::ranges::all_of(emails, [](const auto& email) { return email->done; }) &&
+        std::ranges::all_of(print_jobs, [](const auto& job) { return job->done.load(std::memory_order_acquire); }) &&
+        std::ranges::all_of(screenshots.jobs, [](const auto& job) { return job->done.load(std::memory_order_acquire); });
 }
 
 void Portal::close_email(PortalEmail& email) {
@@ -1071,8 +1146,10 @@ void Portal::close_inhibitor(std::size_t index) {
 
 void Portal::close_session(std::size_t index, std::uint32_t code, std::string_view error) {
     auto& session = sessions[index];
-    if (!error.empty() && attached)
-        (void)bus.emit(path, control, "Failed", {number(session.token, "t"), text(std::string(error))}, ui_owner);
+    if (!error.empty()) {
+        if (failures.size() == 32) failures.erase(failures.begin());
+        failures.push_back({session.token, std::string(error)});
+    }
     if (session.request) (void)bus.reply(session.request, response(code));
     if (!session.request_path.empty()) (void)bus.unexport(session.request_path, request_interface);
     (void)bus.emit(session.path, session_interface, "Closed", {}, frontend);
@@ -1097,7 +1174,6 @@ void Portal::refresh_sources() {
     std::size_t text_bytes = 0;
     const auto add = [&](PortalSource source) {
         const auto bytes = source.id.size() + source.title.size() + source.app_id.size();
-        // Reserve room for all dialogs and sessions in the shared D-Bus snapshot.
         if (next.size() == 512 || bytes > 2 * 1024 * 1024 - text_bytes) return;
         text_bytes += bytes;
         next.push_back(std::move(source));
@@ -1137,28 +1213,28 @@ Body Portal::snapshot() const {
                 session.kind == PortalSession::Kind::shortcuts ? "shortcuts" :
                 session.kind == PortalSession::Kind::input ? "input" : "monitor")},
             {"revision", number(1, "t")}, {"capabilities", number(session.types)},
+            {"session_path", text(session.path)}, {"request_path", text(session.request_path)},
             {"parent_window", text(session.parent)}, {"phase", text(phases[static_cast<unsigned>(session.phase)])},
             {"types", number(session.types)}, {"multiple", {"b", session.multiple}}}));
     }
     for (const auto& source : sources)
         offered.push_back(dictionary({{"id", text(source.id)}, {"title", text(source.title)},
-            {"app_id", text(source.app_id)}, {"type", number(source.type)}}));
+            {"app_id", text(source.app_id)}, {"type", number(source.type)},
+            {"output", number(source.output)}, {"window", text(source.window)},
+            {"x", {"i", std::int64_t(source.x)}}, {"y", {"i", std::int64_t(source.y)}},
+            {"width", {"i", std::int64_t(source.width)}}, {"height", {"i", std::int64_t(source.height)}}}));
     for (const auto& dialog : dialogs) pending.push_back(dialog.snapshot());
     for (const auto& inhibitor : inhibitors) pending.push_back(dictionary({
         {"id", number(inhibitor.token, "t")}, {"kind", text("inhibitor")}, {"app_id", text(inhibitor.app)},
-        {"reason", text(inhibitor.reason)}, {"flags", number(inhibitor.flags)}, {"acquired", {"b", inhibitor.acquired}}}));
+        {"request_path", text(inhibitor.path)}, {"reason", text(inhibitor.reason)},
+        {"flags", number(inhibitor.flags)}, {"acquired", {"b", inhibitor.acquired}}}));
     for (const auto& notification : notifications) pending.push_back(notification.snapshot());
     return {number(revision, "t"), {"aa{sv}", std::move(requests)},
         {"aa{sv}", std::move(offered)}, {"aa{sv}", std::move(pending)}};
 }
 
 void Portal::method(const dbus::Event& event) {
-    if (event.interface == control) {
-        if (event.sender != ui_owner) throw std::runtime_error("caller does not own the portal UI name");
-        control_method(event);
-        return;
-    }
-    if (event.sender != frontend) throw std::runtime_error("caller does not own the desktop portal name");
+    if (frontend.empty() || event.sender != frontend) throw std::runtime_error("caller does not own the desktop portal name");
     if (event.interface == settings) settings_method(event);
     else if (event.interface == global_shortcuts) shortcuts_method(event);
     else if (event.interface == input_capture) input_method(event);
@@ -1194,68 +1270,63 @@ void Portal::method(const dbus::Event& event) {
     } else screencast_method(event);
 }
 
-void Portal::control_method(const dbus::Event& event) {
-    const auto& args = event.arguments;
-    if (event.member == "Attach") {
-        PortalAppearance next;
-        next.color_scheme = static_cast<std::uint32_t>(integer(args[0]));
-        next.contrast = static_cast<std::uint32_t>(integer(args[2]));
-        next.reduced_motion = static_cast<std::uint32_t>(integer(args[3]));
-        for (std::size_t i = 0; i < next.accent.size(); ++i)
-            next.accent[i] = std::get<double>(items(args[1])[i].data);
-        if (next.color_scheme > 2 || next.contrast > 1 || next.reduced_motion > 1 ||
-            (next.accent != std::array<double, 3>{-1, -1, -1} &&
-             !std::ranges::all_of(next.accent, [](double value) { return value >= 0 && value <= 1; })))
-            throw std::runtime_error("invalid portal appearance values");
-        const std::array changes{next.color_scheme != appearance.color_scheme, next.accent != appearance.accent,
-            next.contrast != appearance.contrast, next.reduced_motion != appearance.reduced_motion};
-        require(bus.reply(event.id, snapshot()));
-        appearance = next;
-        attached = true;
-        for (unsigned i = 0; i < changes.size(); ++i)
-            if (changes[i]) appearance_changed |= 1U << i;
+void Portal::set_appearance(const PortalAppearance& next) {
+    if (next.color_scheme > 2 || next.contrast > 1 || next.reduced_motion > 1 ||
+        (next.accent != std::array<double, 3>{-1, -1, -1} &&
+         !std::ranges::all_of(next.accent, [](double value) { return value >= 0 && value <= 1; })))
+        throw std::runtime_error("invalid portal appearance values");
+    const std::array changes{next.color_scheme != appearance.color_scheme, next.accent != appearance.accent,
+        next.contrast != appearance.contrast, next.reduced_motion != appearance.reduced_motion};
+    appearance = next;
+    for (unsigned i = 0; i < changes.size(); ++i)
+        if (changes[i]) appearance_changed |= 1U << i;
+    changed |= appearance_changed != 0;
+}
+
+void Portal::set_lockdown(const PortalLockdown& next) {
+    const auto values = next.values();
+    const std::array fields{&restrictions.printing, &restrictions.save_to_disk, &restrictions.application_handlers,
+        &restrictions.location, &restrictions.camera, &restrictions.microphone, &restrictions.sound_output};
+    for (std::size_t i = 0; i < lockdown_keys.size(); ++i) {
+        if (*fields[i] == values[i]) continue;
+        require(bus.set_property(path, lockdown, lockdown_keys[i], {"b", values[i]}));
+        *fields[i] = values[i];
+        changed = true;
+    }
+}
+
+void Portal::dismiss(std::uint64_t token) {
+    const auto notification = std::ranges::find(notifications, token, &PortalNotification::token);
+    if (notification != notifications.end()) {
+        notifications.erase(notification); changed = true; return;
+    }
+    const auto inhibitor = std::ranges::find(inhibitors, token, &PortalInhibitor::token);
+    if (inhibitor != inhibitors.end()) {
+        close_inhibitor(static_cast<std::size_t>(inhibitor - inhibitors.begin()));
         return;
     }
-    if (!attached) throw std::runtime_error("UI must attach first");
-    if (event.member == "Snapshot") { require(bus.reply(event.id, snapshot())); return; }
-    if (event.member == "Respond") { respond(event); return; }
-    if (event.member == "NotificationAction") { notification_action(event); return; }
-    const auto token = integer(args[0]);
-    if (event.member == "Close") {
-        const auto notification = std::ranges::find(notifications, token, &PortalNotification::token);
-        if (notification != notifications.end()) {
-            require(bus.reply(event.id, {})); notifications.erase(notification); changed = true; return;
-        }
-        const auto inhibitor = std::ranges::find(inhibitors, token, &PortalInhibitor::token);
-        if (inhibitor != inhibitors.end()) {
-            require(bus.reply(event.id, {}));
-            close_inhibitor(static_cast<std::size_t>(inhibitor - inhibitors.begin()));
-            return;
-        }
-        const auto dialog = std::ranges::find(dialogs, token, &PortalDialog::token);
-        if (dialog != dialogs.end()) {
-            require(bus.reply(event.id, {}));
-            (void)close_dialog(static_cast<std::size_t>(dialog - dialogs.begin()), 1);
-            return;
-        }
+    const auto dialog = std::ranges::find(dialogs, token, &PortalDialog::token);
+    if (dialog != dialogs.end()) {
+        require(close_dialog(static_cast<std::size_t>(dialog - dialogs.begin()), 1));
+        return;
     }
     const auto found = std::ranges::find(sessions, token, &PortalSession::token);
     if (found == sessions.end()) throw std::runtime_error("portal request is no longer active");
+    close_session(static_cast<std::size_t>(found - sessions.begin()), 1);
+}
+
+void Portal::choose(std::uint64_t token, std::uint64_t source_revision, const std::vector<std::string>& selected) {
+    const auto found = std::ranges::find(sessions, token, &PortalSession::token);
+    if (found == sessions.end()) throw std::runtime_error("portal request is no longer active");
     auto& session = *found;
-    if (event.member == "Close") {
-        require(bus.reply(event.id, {}));
-        close_session(static_cast<std::size_t>(found - sessions.begin()), 1);
-        return;
-    }
     if (session.kind != PortalSession::Kind::screen ||
-        session.phase != PortalSession::Phase::choosing || integer(args[1]) != revision)
+        session.phase != PortalSession::Phase::choosing || source_revision != revision)
         throw std::runtime_error("selection is stale; refresh the source list");
-    const auto& selected = items(args[2]);
     if (selected.empty() || selected.size() > (session.multiple ? 4U : 1U))
         throw std::runtime_error("select one source, or up to four when multiple sources are allowed");
     std::vector<const PortalSource*> chosen;
     for (const auto& choice : selected) {
-        const auto source = std::ranges::find(sources, string(choice), &PortalSource::id);
+        const auto source = std::ranges::find(sources, choice, &PortalSource::id);
         if (source == sources.end() || !(session.types & source->type)) throw std::runtime_error("source is unavailable");
         if (!std::ranges::contains(chosen, &*source)) chosen.push_back(&*source);
     }
@@ -1263,7 +1334,6 @@ void Portal::control_method(const dbus::Event& event) {
     std::vector<std::unique_ptr<PortalStream>> streams;
     for (const auto* source : chosen)
         streams.push_back(std::make_unique<PortalStream>(*this, *source, session.cursor == 2));
-    require(bus.reply(event.id, {}));
     session.streams = std::move(streams); session.phase = PortalSession::Phase::starting;
     session.deadline = Clock::now() + std::chrono::seconds(10); changed = true;
 }
@@ -1320,14 +1390,14 @@ void Portal::dialog_method(const dbus::Event& event) {
     changed = true;
 }
 
-void Portal::respond(const dbus::Event& event) {
-    const auto& args = event.arguments;
-    const auto session = std::ranges::find(sessions, integer(args[0]), &PortalSession::token);
+void Portal::respond(std::uint64_t token, std::uint64_t decision_revision, std::uint32_t code, const Value& input) {
+    if (code > 2) throw std::runtime_error("invalid portal response code");
+    const auto session = std::ranges::find(sessions, token, &PortalSession::token);
     if (session != sessions.end() && session->kind == PortalSession::Kind::input) {
-        if (session->phase != PortalSession::Phase::choosing || integer(args[1]) != 1 || integer(args[2]) > 2)
+        if (session->phase != PortalSession::Phase::choosing || decision_revision != 1)
             throw std::runtime_error("input capture decision is stale");
-        if (integer(args[2]) != 0) {
-            close_session(static_cast<std::size_t>(session - sessions.begin()), static_cast<std::uint32_t>(integer(args[2])));
+        if (code != 0) {
+            close_session(static_cast<std::size_t>(session - sessions.begin()), code);
         } else {
             auto input = std::make_unique<PortalInput>(*this, session->path, session->types);
             require(bus.reply(session->request, {number(0), dictionary({{"capabilities", number(session->types)}})}));
@@ -1335,30 +1405,26 @@ void Portal::respond(const dbus::Event& event) {
             require(bus.unexport(session->request_path, request_interface)); session->request_path.clear();
             session->phase = PortalSession::Phase::streaming; session->deadline.reset(); changed = true;
         }
-        require(bus.reply(event.id, {}));
         return;
     }
-    const auto found = std::ranges::find(dialogs, integer(args[0]), &PortalDialog::token);
+    const auto found = std::ranges::find(dialogs, token, &PortalDialog::token);
     if (found == dialogs.end()) throw std::runtime_error("portal dialog is no longer active");
-    if (integer(args[1]) != found->revision) throw std::runtime_error("portal dialog response is stale");
-    const auto code = integer(args[2]);
-    if (code > 2) throw std::runtime_error("invalid portal response code");
+    if (decision_revision != found->revision) throw std::runtime_error("portal dialog response is stale");
     if (code == 0 && found->print) {
-        print_decision(*found, args[3]); require(bus.reply(event.id, {})); return;
+        print_decision(*found, input); return;
     }
     if (code == 0 && found->kind == PortalDialog::Kind::screenshot) {
-        const auto* image = option(args[3], "image", "h");
+        if (lookup_option(found->details, "saving")) throw std::runtime_error("screenshot decision is no longer pending");
+        const auto* image = option(input, "image", "h");
         if (!image) throw std::runtime_error("screenshot decision requires an image descriptor");
         screenshots.admit(found->token, std::get<dbus::FileDescriptor>(image->data), gui.owner.wake_fd);
         ++found->revision;
         add_field(std::get<Body>(found->details.data), "saving", {"b", true});
         changed = true;
-        require(bus.reply(event.id, {}));
         return;
     }
-    auto results = code == 0 ? found->results(args[3]) : dictionary({});
-    require(close_dialog(static_cast<std::size_t>(found - dialogs.begin()), static_cast<std::uint32_t>(code), std::move(results)));
-    require(bus.reply(event.id, {}));
+    auto results = code == 0 ? found->results(input) : dictionary({});
+    require(close_dialog(static_cast<std::size_t>(found - dialogs.begin()), code, std::move(results)));
 }
 
 PortalSession& Portal::create_session(const std::string& session_path, const std::string& app, PortalSession::Kind kind) {
@@ -1464,18 +1530,20 @@ void Portal::notification_method(const dbus::Event& event) {
     changed = true;
 }
 
-void Portal::notification_action(const dbus::Event& event) {
-    const auto& args = event.arguments;
-    const auto found = std::ranges::find(notifications, integer(args[0]), &PortalNotification::token);
-    if (found == notifications.end() || integer(args[1]) >= found->actions.size())
+std::uint64_t Portal::notification_action(std::uint64_t notification_token, std::size_t index, std::string token) {
+    const auto found = std::ranges::find(notifications, notification_token, &PortalNotification::token);
+    if (found == notifications.end() || index >= found->actions.size())
         throw std::runtime_error("notification action is stale");
-    std::size_t bytes = 0;
-    const auto& token = dialog_text(args[2], bytes, 4096);
+    if (token.size() > 4096 || token.contains('\0') ||
+        !g_utf8_validate(token.data(), static_cast<gssize>(token.size()), nullptr))
+        throw std::runtime_error("invalid activation token");
+    if (activations.size() + results.size() >= 16 || next_token == UINT64_MAX)
+        throw std::runtime_error("notification activation limit reached; consume completed results");
+    const auto id = ++next_token;
     auto platform = dictionary({});
     if (!token.empty()) add_field(std::get<Body>(platform.data), "activation-token", text(token));
-    const auto& action = found->actions[integer(args[1])];
+    const auto& action = found->actions[index];
     if (action.id.starts_with("app.")) {
-        if (activations.size() == 16) throw std::runtime_error("notification activation limit reached");
         std::string app_path = "/" + found->app;
         for (auto& character : app_path) {
             if (character == '.') character = '/';
@@ -1483,14 +1551,16 @@ void Portal::notification_action(const dbus::Event& event) {
         }
         const auto call = require(bus.call({found->app, app_path, "org.freedesktop.Application", "ActivateAction",
             {text(action.id.substr(4)), {"av", action.parameter}, std::move(platform)}, std::chrono::seconds(5)}));
-        activations.push_back({call, event.id});
+        activations.push_back({call, id});
     } else {
         auto parameters = action.parameter;
         parameters.push_back({"v", Body{std::move(platform)}});
         require(bus.emit(path, notification, "ActionInvoked",
             {text(found->app), text(found->id), text(action.id), {"av", std::move(parameters)}}, frontend));
-        require(bus.reply(event.id, {}));
+        results.push_back({id, ActionOutcome::acknowledged, false, {}});
     }
+    changed = true;
+    return id;
 }
 
 void Portal::email_method(const dbus::Event& event) {
@@ -1501,6 +1571,12 @@ void Portal::email_method(const dbus::Event& event) {
     if (!pending->path.starts_with("/org/freedesktop/portal/desktop/request/"))
         throw std::runtime_error("invalid mail request identity");
     const auto& options = event.arguments.back();
+    const auto* attachments = option(options, "attachments", "as");
+    const auto* attachment_fds = option(options, "attachment_fds", "ah");
+    if ((attachments && !items(*attachments).empty()) || (attachment_fds && !items(*attachment_fds).empty())) {
+        require(bus.error(event.id, "org.freedesktop.portal.Error.NotSupported", "Email attachments are not supported"));
+        return;
+    }
     pending->uri = "mailto:";
     const auto escape = [](const std::string& value) {
         std::unique_ptr<char, decltype(&g_free)> encoded(g_uri_escape_string(value.c_str(), nullptr, false), g_free);
@@ -1518,14 +1594,12 @@ void Portal::email_method(const dbus::Event& event) {
     }
     pending->uri += "?subject=" + escape(dialog_option(options, "subject", bytes));
     pending->uri += "&body=" + escape(dialog_option(options, "body", bytes));
-    for (const auto* name : {"cc", "bcc", "attachments"}) {
+    for (const auto* name : {"cc", "bcc"}) {
         const auto* values = option(options, name, "as");
         if (!values) continue;
         if (items(*values).size() > 64) throw std::runtime_error("mail parameter list limit reached");
         for (const auto& value : items(*values)) {
-            const bool attachment = std::string_view(name) == "attachments";
-            pending->uri += "&" + std::string(attachment ? "attachment" : name) + "=" +
-                escape(attachment ? file_uri(value, bytes) : dialog_text(value, bytes));
+            pending->uri += "&" + std::string(name) + "=" + escape(dialog_text(value, bytes));
         }
     }
     const auto token = dialog_option(options, "activation_token", bytes);
@@ -1766,7 +1840,6 @@ void Portal::screencast_method(const dbus::Event& event) {
 }
 
 void prepare_portal(Portal& portal, WaitSet& wait) {
-    wait.due(portal.screenshots.deadline());
     g_main_context_prepare(portal.launch_context, &portal.context_priority);
     int timeout = -1;
     portal.context_count = g_main_context_query(portal.launch_context, portal.context_priority, &timeout,
@@ -1777,24 +1850,28 @@ void prepare_portal(Portal& portal, WaitSet& wait) {
         const auto& fd = portal.context_fds[static_cast<std::size_t>(i)];
         wait.append({fd.fd, static_cast<short>(fd.events), 0});
     }
-    if (timeout >= 0) wait.due(Clock::now() + std::chrono::milliseconds(timeout));
+    if (timeout >= 0) wait.include_deadline(Clock::now() + std::chrono::milliseconds(timeout));
+    if (portal.handle->closed) {
+        if (portal.stopped()) wait.include_deadline(Clock::time_point::min());
+        return;
+    }
+    wait.include_deadline(portal.screenshots.deadline());
     portal.bus_wait = portal.bus.prepare_wait();
     portal.bus_offset = wait.append(portal.bus_wait.fd);
-    wait.due(portal.bus_wait.deadline);
+    wait.include_deadline(portal.bus_wait.deadline);
     portal.login_wait = portal.login.prepare_wait();
-    portal.login_offset = wait.fds.size();
-    for (const auto& fd : portal.login_wait.fds) wait.append(fd);
-    wait.due(portal.login_wait.deadline);
+    portal.login_offset = wait.append(portal.login_wait.fd);
+    wait.include_deadline(portal.login_wait.deadline);
     if (portal.loop) wait.append({pw_loop_get_fd(portal.loop), POLLIN, 0});
     for (auto& session : portal.sessions) {
-        wait.due(session.deadline);
+        wait.include_deadline(session.deadline);
         if (session.shortcuts) {
             session.shortcuts->wait = session.shortcuts->connection.prepare_wait();
-            wait.due(session.shortcuts->wait.deadline);
+            wait.include_deadline(session.shortcuts->wait.deadline);
         }
-        for (const auto& stream : session.streams) wait.due(stream->next_process);
+        for (const auto& stream : session.streams) wait.include_deadline(stream->next_process);
     }
-    if (portal.changed || portal.appearance_changed) wait.due(Clock::time_point::min());
+    if (portal.changed || portal.appearance_changed || portal.handle->pending) wait.include_deadline(Clock::time_point::min());
 }
 
 void read_portal(Portal& portal, const WaitSet& wait) {
@@ -1806,6 +1883,7 @@ void read_portal(Portal& portal, const WaitSet& wait) {
     if (g_main_context_check(portal.launch_context, portal.context_priority, portal.context_fds.data(), portal.context_count))
         g_main_context_dispatch(portal.launch_context);
     g_main_context_pop_thread_default(portal.launch_context);
+    if (portal.handle->closed) return;
     std::erase_if(portal.emails, [&](const auto& email) {
         if (!email->done) return false;
         if (email->request) {
@@ -1814,8 +1892,7 @@ void read_portal(Portal& portal, const WaitSet& wait) {
         }
         return true;
     });
-    for (std::size_t i = 0; i < portal.login_wait.fds.size(); ++i)
-        portal.login_wait.fds[i].revents = wait.fds[portal.login_offset + i].revents;
+    portal.login_wait.fd.revents = wait.fds[portal.login_offset].revents;
     const auto login_update = portal.login.dispatch(portal.login_wait);
     for (const auto& result : login_update.results) {
         const auto found = std::ranges::find(portal.inhibitors, result.id, &PortalInhibitor::action);
@@ -1840,16 +1917,18 @@ void read_portal(Portal& portal, const WaitSet& wait) {
         for (std::size_t i = portal.inhibitors.size(); i-- > 0;) {
             const auto& inhibitor = portal.inhibitors[i];
             if (inhibitor.action && inhibitor.acquired && (!snapshot ||
-                std::ranges::find(snapshot->inhibitors, inhibitor.action, &session::Inhibitor::id) == snapshot->inhibitors.end()))
+                std::ranges::find(snapshot->inhibitors, inhibitor.action, &logind::Inhibitor::id) == snapshot->inhibitors.end()))
                 portal.close_inhibitor(i);
         }
         bool locked = false;
         std::uint32_t state = 1;
         if (snapshot) {
-            const auto& login = snapshot->login;
+            const auto& login = *snapshot;
             state = login.preparing_shutdown ? 3U : 1U;
-            const auto current = std::ranges::find(login.sessions, login.current, &session::Session::id);
-            if (current != login.sessions.end()) locked = current->locked;
+            if (login.current) {
+                const auto current = std::ranges::find(login.sessions, *login.current, &logind::Session::id);
+                if (current != login.sessions.end()) locked = current->locked;
+            }
         }
         portal.monitor_dirty |= portal.screen_locked != locked || portal.session_state != state;
         portal.screen_locked = locked; portal.session_state = state;
@@ -1884,24 +1963,25 @@ void read_portal(Portal& portal, const WaitSet& wait) {
     }
     for (const auto& event : update.events) {
         switch (event.kind) {
+            case dbus::EventKind::name_acquired:
+                portal.changed = true;
+                break;
             case dbus::EventKind::name_failed:
             case dbus::EventKind::name_lost:
                 throw std::runtime_error("portal backend name is unavailable");
             case dbus::EventKind::reply: {
                 const auto activation = std::ranges::find(portal.activations, event.id, &Portal::Activation::call);
                 if (activation != portal.activations.end()) {
-                    if (event.error.empty()) (void)portal.bus.reply(activation->request, {});
-                    else (void)portal.bus.error(activation->request, "org.freedesktop.portal.Error.Failed", event.error);
-                    portal.activations.erase(activation); break;
+                    portal.results.push_back({activation->id, event.error.empty() ? ActionOutcome::acknowledged : ActionOutcome::failed,
+                        !event.error.empty(), event.error});
+                    portal.activations.erase(activation); portal.changed = true; break;
                 }
-                for (const bool frontend : {true, false}) {
-                    auto& query = frontend ? portal.frontend_query : portal.ui_query;
-                    if (!query || event.id != query) continue;
-                    query = 0;
+                if (portal.frontend_query && event.id == portal.frontend_query) {
+                    portal.frontend_query = 0;
                     if (event.error.empty()) {
                         if (event.arguments.size() != 1 || event.arguments[0].signature != "s")
                             throw std::runtime_error("invalid portal owner reply");
-                        (frontend ? portal.frontend : portal.ui_owner) = string(event.arguments[0]);
+                        portal.frontend = string(event.arguments[0]);
                     } else if (event.error_name != "org.freedesktop.DBus.Error.NameHasNoOwner")
                         throw std::runtime_error(event.error);
                 }
@@ -1918,23 +1998,16 @@ void read_portal(Portal& portal, const WaitSet& wait) {
                     portal.notifications.clear(); portal.changed = true;
                     for (auto& email : portal.emails) portal.close_email(*email);
                     portal.print_tokens.clear();
-                    portal.frontend = string(event.arguments[2]);
-                } else if (string(event.arguments[0]) == ui_name) {
-                    if (portal.ui_query) (void)portal.bus.cancel(std::exchange(portal.ui_query, 0));
-                    portal.ui_owner = string(event.arguments[2]); portal.attached = false;
                     for (const auto& activation : portal.activations) {
                         (void)portal.bus.cancel(activation.call);
-                        (void)portal.bus.error(activation.request, "org.freedesktop.portal.Error.Cancelled", "Portal UI changed");
+                        portal.results.push_back({activation.id, ActionOutcome::cancelled, true, "Portal frontend changed"});
                     }
                     portal.activations.clear();
+                    portal.frontend = string(event.arguments[2]);
                 }
                 break;
             case dbus::EventKind::expired:
                 for (auto& email : portal.emails) if (email->request == event.id) portal.close_email(*email);
-                std::erase_if(portal.activations, [&](const auto& activation) {
-                    if (activation.request != event.id) return false;
-                    (void)portal.bus.cancel(activation.call); return true;
-                });
                 for (std::size_t i = portal.sessions.size(); i-- > 0;)
                     if (portal.sessions[i].request == event.id ||
                         (portal.sessions[i].input && portal.sessions[i].input->connect_request == event.id)) portal.close_session(i);
@@ -1952,7 +2025,8 @@ void read_portal(Portal& portal, const WaitSet& wait) {
     }
 }
 
-void dispatch_portal(Portal& portal) {
+int dispatch_portal(Portal& portal) {
+    if (portal.handle->closed) return 0;
     if (portal.pipewire_failed) throw std::runtime_error("PipeWire connection failed");
     {
         auto& store = portal.screenshots;
@@ -2056,11 +2130,200 @@ void dispatch_portal(Portal& portal) {
             session.phase = PortalSession::Phase::streaming; session.deadline.reset(); portal.changed = true;
         }
     }
-    if (std::exchange(portal.changed, false) && portal.attached)
-        require(portal.bus.emit(path, control, "Changed", {}, portal.ui_owner));
+    portal.handle->pending |= std::exchange(portal.changed, false);
+    auto handle = portal.handle;
+    if (!std::exchange(handle->pending, false)) return 0;
+    return dispatch_callback(portal.gui.owner.lua, *handle, handle->on_change, handle->generation,
+        [](lua_State*) { return 0; });
+}
+
+namespace {
+
+void push_portal_value(lua_State* lua, const Value& value) {
+    if (!lua_checkstack(lua, 8)) throw std::runtime_error("cannot grow Lua stack");
+    if (value.signature == "t") { identifier(lua, integer(value)); return; }
+    if (value.signature == "v") { push_portal_value(lua, items(value).front()); return; }
+    if (value.signature == "a{sv}") {
+        lua_createtable(lua, 0, static_cast<int>(items(value).size()));
+        for (const auto& entry : items(value)) {
+            const auto& pair = items(entry);
+            const auto& key = string(pair[0]);
+            const auto& content = items(pair[1]).front();
+            if (key == "options" || key == "icon") push_bus_value(lua, content);
+            else push_portal_value(lua, content);
+            lua_setfield(lua, -2, key.c_str());
+        }
+        return;
+    }
+    if (value.signature == "aa{sv}") {
+        lua_createtable(lua, static_cast<int>(items(value).size()), 0);
+        lua_Integer index = 1;
+        for (const auto& entry : items(value)) {
+            push_portal_value(lua, entry);
+            lua_rawseti(lua, -2, index++);
+        }
+        return;
+    }
+    push_bus_value(lua, value);
+}
+
+int portal_snapshot(lua_State* lua) {
+    const auto& portal = *portal_handle(lua).portal;
+    const auto values = portal.snapshot();
+    const auto appearance = portal.appearance;
+    const auto restrictions = portal.restrictions.values();
+    const auto failures = portal.failures;
+    const auto results = portal.results;
+    const auto pending = portal.activations.size();
+    const bool ready = std::ranges::contains(portal.bus.owned_names(), backend);
+    return protected_call(lua, [&](lua_State* lua) {
+        lua_createtable(lua, 0, 9);
+        lua_pushboolean(lua, ready); lua_setfield(lua, -2, "ready");
+        static const char* names[] = {"source_revision", "sessions", "sources", "requests"};
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            push_portal_value(lua, values[i]); lua_setfield(lua, -2, names[i]);
+        }
+        lua_createtable(lua, 0, 4);
+        lua_pushinteger(lua, appearance.color_scheme); lua_setfield(lua, -2, "color_scheme");
+        lua_pushinteger(lua, appearance.contrast); lua_setfield(lua, -2, "contrast");
+        lua_pushinteger(lua, appearance.reduced_motion); lua_setfield(lua, -2, "reduced_motion");
+        lua_createtable(lua, 3, 0);
+        for (std::size_t i = 0; i < 3; ++i) {
+            lua_pushnumber(lua, appearance.accent[i]); lua_rawseti(lua, -2, static_cast<lua_Integer>(i + 1));
+        }
+        lua_setfield(lua, -2, "accent"); lua_setfield(lua, -2, "appearance");
+        lua_createtable(lua, 0, 7);
+        static const char* keys[] = {"disable_printing", "disable_save_to_disk", "disable_application_handlers",
+            "disable_location", "disable_camera", "disable_microphone", "disable_sound_output"};
+        for (std::size_t i = 0; i < restrictions.size(); ++i) {
+            lua_pushboolean(lua, restrictions[i]); lua_setfield(lua, -2, keys[i]);
+        }
+        lua_setfield(lua, -2, "lockdown");
+        lua_createtable(lua, static_cast<int>(failures.size()), 0);
+        for (std::size_t i = 0; i < failures.size(); ++i) {
+            lua_createtable(lua, 0, 2);
+            identifier(lua, failures[i].id); lua_setfield(lua, -2, "id");
+            string_field(lua, "error", failures[i].error);
+            lua_rawseti(lua, -2, static_cast<lua_Integer>(i + 1));
+        }
+        lua_setfield(lua, -2, "failures");
+        lua_createtable(lua, static_cast<int>(results.size()), 0);
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            push_action_result(lua, results[i]); lua_rawseti(lua, -2, static_cast<lua_Integer>(i + 1));
+        }
+        lua_setfield(lua, -2, "results");
+        lua_pushinteger(lua, static_cast<lua_Integer>(pending)); lua_setfield(lua, -2, "pending_actions");
+        return 1;
+    }, 1);
+}
+
+int portal_on_change(lua_State* lua) {
+    auto& handle = portal_handle(lua);
+    handle.pending = replace_callback(lua, 2, handle.on_change, handle.closed);
+    return 0;
+}
+
+int portal_choose(lua_State* lua) {
+    const auto token = check_uint64(lua, 2, 1), revision = check_uint64(lua, 3);
+    std::vector<std::string> sources;
+    lua_pushvalue(lua, 4);
+    if (protected_call(lua, [&](lua_State* lua) {
+        luaL_checktype(lua, 2, LUA_TTABLE);
+        const auto size = lua_rawlen(lua, 2);
+        if (!size || size > 4) throw std::runtime_error("expected one to four sources");
+        for (std::size_t i = 0; i < size; ++i) {
+            lua_rawgeti(lua, 2, static_cast<lua_Integer>(i + 1));
+            const auto source = check_view(lua, -1);
+            if (source.size() > 1024 || source.contains('\0')) throw std::runtime_error("invalid source identity");
+            sources.emplace_back(source); lua_pop(lua, 1);
+        }
+        return 0;
+    }, 0, 0, 1) < 0) return -1;
+    portal_handle(lua).portal->choose(token, revision, sources);
+    lua_pushboolean(lua, true); return 1;
+}
+
+int portal_respond(lua_State* lua) {
+    const auto token = check_uint64(lua, 2, 1), revision = check_uint64(lua, 3, 1);
+    const auto code = check_integer(lua, 4);
+    if (code < 0 || code > 2) throw std::runtime_error("invalid portal response code");
+    auto results = dictionary({});
+    if (!lua_isnoneornil(lua, 5)) {
+        lua_pushvalue(lua, 5);
+        if (protected_call(lua, [&](lua_State* lua) {
+            read_bus_value(lua, 2, "a{sv}", results); return 0;
+        }, 0, 0, 1) < 0) return -1;
+    }
+    portal_handle(lua).portal->respond(token, revision, static_cast<std::uint32_t>(code), results);
+    lua_pushboolean(lua, true); return 1;
+}
+
+int portal_dismiss(lua_State* lua) {
+    const auto token = check_uint64(lua, 2, 1);
+    portal_handle(lua).portal->dismiss(token);
+    lua_pushboolean(lua, true); return 1;
+}
+
+int portal_appearance(lua_State* lua) {
+    const auto appearance = read_appearance(lua, 2);
+    portal_handle(lua).portal->set_appearance(appearance);
+    lua_pushboolean(lua, true); return 1;
+}
+
+int portal_lockdown(lua_State* lua) {
+    const auto restrictions = read_lockdown(lua, 2);
+    portal_handle(lua).portal->set_lockdown(restrictions);
+    lua_pushboolean(lua, true); return 1;
+}
+
+int portal_notification_action(lua_State* lua) {
+    const auto token = check_uint64(lua, 2, 1);
+    const auto index = check_integer(lua, 3);
+    if (index < 1 || index > 4) throw std::runtime_error("invalid notification action index");
+    const auto activation_token = lua_isnoneornil(lua, 4) ? std::string_view{} : check_view(lua, 4);
+    const auto id = portal_handle(lua).portal->notification_action(token, static_cast<std::size_t>(index - 1),
+        std::string(activation_token));
+    identifier(lua, id);
+    return 1;
+}
+
+int portal_take_results(lua_State* lua) {
+    auto& handle = portal_handle(lua);
+    const auto results = handle.portal->results;
+    const auto status = protected_call(lua, [&](lua_State* lua) {
+        lua_createtable(lua, static_cast<int>(results.size()), 0);
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            push_action_result(lua, results[i]); lua_rawseti(lua, -2, static_cast<lua_Integer>(i + 1));
+        }
+        return 1;
+    }, 1);
+    if (status >= 0 && !handle.closed) std::erase_if(handle.portal->results, [&](const auto& result) {
+        return std::ranges::find(results, result.id, &ActionResult::id) != results.end();
+    });
+    return status;
+}
+
+int portal_close(lua_State* lua) {
+    auto& handle = portal_handle(lua, true);
+    if (!handle.closed) handle.portal->stop();
+    return 0;
+}
+
 }
 
 void register_portal(lua_State* lua) {
+    static const luaL_Reg methods[] = {
+        {"snapshot", guarded<portal_snapshot>}, {"on_change", guarded<portal_on_change>},
+        {"choose", guarded<portal_choose>}, {"respond", guarded<portal_respond>},
+        {"dismiss", guarded<portal_dismiss>}, {"appearance", guarded<portal_appearance>},
+        {"lockdown", guarded<portal_lockdown>}, {"notification_action", guarded<portal_notification_action>},
+        {"take_results", guarded<portal_take_results>}, {"close", guarded<portal_close>}, {nullptr, nullptr}
+    };
+    luaL_newmetatable(lua, portal_type);
+    userdata_methods(lua, methods);
+    lua_pushcfunction(lua, release_userdata<PortalHandle>); lua_setfield(lua, -2, "__gc");
+    lua_pushcfunction(lua, guarded<portal_close>); lua_setfield(lua, -2, "__close");
+    lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<open_portal>); lua_setfield(lua, -2, "portal");
 }
 

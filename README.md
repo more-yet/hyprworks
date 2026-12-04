@@ -1,43 +1,63 @@
 # Hyprworks
 
-A C++ runtime for building Hyprland desktop shells in Lua.
+A native runtime for building your own Hyprland desktop in Lua.
 
-Lua defines the desktop, theme and interaction policy. Hyprworks provides native
-services, windows, input, rendering and asynchronous work in a shared event loop.
+Create bars, docks, launchers, settings windows and desktop services. Lua defines
+the layout, appearance and behavior; Hyprworks provides rendering, input and
+connections to the operating system.
 
-[API guide](API.md) · [Target architecture](architecture.md)
+## What you can build with it
 
-## Build and run
+- **Desktop UI:** windows, layer-shell panels, popups, text, images, buttons,
+  inputs, scrolling, keyboard focus and AT-SPI2 accessibility.
+- **Compositor tools:** workspace and window observers, global shortcuts,
+  previews and focus control.
+- **System controls:** audio, networking, Bluetooth, power, brightness and
+  login-session actions.
+- **Desktop services:** notifications, tray menus, media controls, application
+  discovery, clipboard transfers and Polkit authentication.
+- **Capture and sharing:** screenshots, recordings, PipeWire streams and an
+  `xdg-desktop-portal` backend with Lua-driven dialogs.
+- **Application infrastructure:** timers, asynchronous processes, file watching,
+  atomic file updates and D-Bus clients and services.
 
-Use a C++23 compiler, CMake, Ninja and pkg-config. Dependencies and feature
-options are listed in [CMakeLists.txt](CMakeLists.txt).
+## Requirements
+
+Use Linux with systemd, D-Bus and a current Hyprland session. GUI startup checks
+the required Wayland protocols.
+
+Building requires a C++23 compiler, CMake 4.5+, pkg-config and these development
+libraries:
+
+- Lua, json-c, libsystemd, GIO, libpulse and polkit-agent
+- Wayland client, scanner and protocols; xkbcommon
+- Cairo, Pango, Fontconfig, libpng, librsvg, libturbojpeg and libwebp
+- AT-SPI2, PipeWire, FFmpeg with libx264 encoding, and CUPS
+
+[CMakeLists.txt](CMakeLists.txt) specifies minimum versions. All integrations are
+built together. Runtime integrations use NetworkManager, BlueZ, UPower,
+power-profiles-daemon, logind, Polkit, PulseAudio-compatible audio, PipeWire, CUPS
+and the AT-SPI2 bus. Portal integration uses `xdg-desktop-portal`.
+
+## Build and install
 
 ```sh
-build="$HOME/tmp/hyprworks"
-cmake -S . -B "$build" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Debug -DHYPRWORKS_BUILD_TESTS=ON
-cmake --build "$build"
-ctest --test-dir "$build" --output-on-failure
-HYPRWORKS_CONFIG_DIR=/path/to/shell "$build/hyprworks"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+sudo cmake --install build
 ```
 
-`HYPRWORKS_BUILD_GUI=OFF` builds a headless runtime;
-`HYPRWORKS_BUILD_LUA=OFF` builds the native library.
-Desktop integrations have individual `HYPRWORKS_BUILD_<FEATURE>` options.
-GUI builds require Wayland protocols 1.50 or newer. The compositor must provide
-`wl_compositor` v6 and `xdg_wm_base` v6; input seats require `wl_seat` v8.
+Set `CMAKE_INSTALL_PREFIX` when configuring to choose an installation directory.
+The installation includes the `hyprworks` executable, C++ libraries and headers,
+and portal metadata.
 
-## Author a shell
+## Create your desktop
 
-Keep entries, dialogs, preferences and themes in your configuration directory.
-Set `HYPRWORKS_CONFIG_DIR` to its absolute path. Hyprworks loads `main.lua`;
-`--entry FILE` selects another entry. Modules resolve relative to the entry,
-and local file edits reload the invocation.
-
-For example, a simple clock bar:
+Create a directory for your Lua files and save this as `main.lua`:
 
 ```lua
 local hw = require("hyprworks")
+
 local bar = assert(hw.layer {
     edge = "top", layer = "top", keyboard = "none",
     width = 0, height = 32, exclusive = true,
@@ -55,62 +75,24 @@ end))
 assert(hw.on_clock_change(function() minute:start(0) end))
 ```
 
-The [API guide](API.md) covers elements, native observers, D-Bus services,
-processes, clipboard, authentication and capture.
-
-## Desktop services
-
-Install with `cmake --install "$build"` using your chosen
-`CMAKE_INSTALL_PREFIX`. Packages can stage the install with `DESTDIR`.
-GUI builds install services for the enabled features:
-
-| Service | Configuration entry |
-|---|---|
-| `hyprworks.service` | `main.lua` |
-| `hyprworks-polkit.service` | `polkit-agent.lua` |
-| `hyprworks-portal.service` | `portal-service.lua` |
-
-These belong to `graphical-session.target` and read `HYPRWORKS_CONFIG_DIR`
-from the user manager. The packaged environment generator defaults it to
-`$XDG_CONFIG_HOME/hyprworks` when `XDG_CONFIG_HOME` is absolute.
-After providing the entries, enable the services you use:
+Run it inside Hyprland with an absolute configuration path:
 
 ```sh
-systemctl --user daemon-reload
-systemctl --user enable --now hyprworks.service hyprworks-polkit.service hyprworks-portal.service
+HYPRWORKS_CONFIG_DIR="$HOME/my-desktop" hyprworks
 ```
 
-### Portals
+Modules resolve from your configuration directory. Local Lua edits reload the
+application automatically. Use `--entry FILE` for another entry point,
+`--no-watch` to disable source watching, and `--headless` for services that do
+not need Wayland.
 
-Hyprworks provides capture, file and application selection, printing, shortcuts,
-input capture and desktop-service portals. The shell supplies appearance, dialogs
-and decisions through the backend control API. The backend retains requests and
-resources across shell reloads. [hyprworks.portal](share/hyprworks.portal) lists
-the implemented interfaces.
+Your Lua code chooses the process layout, theme, preferences and service
+lifetimes. Work that must survive UI reloads belongs in a separate persistent
+process; D-Bus connects it to your UI.
 
-Start it from `portal-service.lua`:
+## Learn more
 
-```lua
-assert(require("hyprworks").portal {max_fps = 30})
-```
-
-Select it in your desktop's `xdg-desktop-portal` configuration:
-
-```ini
-[preferred]
-default=hyprworks;
-```
-
-Restart `xdg-desktop-portal.service` after changing routes.
-See the [portal API](API.md#desktop-portals) for shell integration.
-
-## Development
-
-CTest covers resource lifetimes, transaction integrity, reentrant callbacks and
-bounded work. [tests/](tests/) owns the test targets and live Wayland/portal fixtures.
-Run live fixtures in a Hyprland session; [Verification](architecture.md#verification)
-describes the lifecycle contracts and fixture entry points.
-
-For C++ embedding, link `hyprworks::hyprworks` or `hyprworks::lua` through CMake.
-Package version requests and shared-library SONAMEs identify an exact release.
-See [Embedding](API.md#embedding) for the host lifecycle.
+- [API guide](API.md): UI elements, native services, portals and asynchronous work.
+- [Runtime architecture](architecture.md): ownership, execution and shutdown.
+- [C++ embedding](API.md#embedding): use `hyprworks::hyprworks` or
+  `hyprworks::lua` from CMake.

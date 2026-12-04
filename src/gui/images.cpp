@@ -58,7 +58,6 @@ void premultiply(Image& image, const unsigned char* source) {
             const auto high_alpha = _mm_shufflehi_epi16(_mm_shufflelo_epi16(high, _MM_SHUFFLE(3, 3, 3, 3)), _MM_SHUFFLE(3, 3, 3, 3));
             low = _mm_add_epi16(_mm_mullo_epi16(low, low_alpha), rounding);
             high = _mm_add_epi16(_mm_mullo_epi16(high, high_alpha), rounding);
-            // Exact rounded /255 for products in 0..65025; intermediates fit in 16 bits.
             low = _mm_srli_epi16(_mm_add_epi16(low, _mm_srli_epi16(low, 8)), 8);
             high = _mm_srli_epi16(_mm_add_epi16(high, _mm_srli_epi16(high, 8)), 8);
             const auto scaled = _mm_packus_epi16(low, high);
@@ -287,14 +286,15 @@ bool Images::submit(const std::shared_ptr<Image>& image) {
 }
 
 void Images::start(int wake) {
-    decode_thread = std::thread([this, wake] {
+    stopped = false;
+    try { decode_thread = std::thread([this, wake] {
         std::optional<IconTheme> icon_cache;
         for (;;) {
             std::shared_ptr<Image> image;
             {
                 std::unique_lock lock(mutex);
                 changed.wait(lock, [&] { return stopping || !queue.empty(); });
-                if (stopping) return;
+                if (stopping) break;
                 image = std::move(queue.front()); queue.pop_front();
             }
             if (image.use_count() > 1) {
@@ -307,16 +307,23 @@ void Images::start(int wake) {
             const std::uint64_t value = 1;
             while (::write(wake, &value, sizeof(value)) < 0 && errno == EINTR) {}
         }
-    });
+        stopped.store(true, std::memory_order_release);
+        const std::uint64_t value = 1;
+        while (::write(wake, &value, sizeof(value)) < 0 && errno == EINTR) {}
+    }); } catch (...) { stopped = true; throw; }
 }
 
-void Images::stop() {
+void Images::request_stop() {
     {
         std::lock_guard lock(mutex);
         stopping = true;
         queue.clear();
     }
     changed.notify_one();
+}
+
+void Images::stop() {
+    request_stop();
     if (decode_thread.joinable()) decode_thread.join();
 }
 

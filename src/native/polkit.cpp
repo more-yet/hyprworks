@@ -20,18 +20,17 @@ constexpr char cancelled_error[] = "org.freedesktop.PolicyKit1.Error.Cancelled";
 using dbus::check;
 using dbus::require;
 
-// Suppress libpolkit's synchronous SIGPIPE without consuming an already-pending signal.
-struct PipeSignals {
+struct ScopedSigpipeBlock {
     sigset_t mask{}, previous{};
     bool pending = false;
-    PipeSignals() {
+    ScopedSigpipeBlock() {
         sigemptyset(&mask); sigaddset(&mask, SIGPIPE);
         const int error = pthread_sigmask(SIG_BLOCK, &mask, &previous);
         if (error) throw std::system_error(error, std::generic_category(), "block helper SIGPIPE");
         sigset_t signals{};
         sigpending(&signals); pending = sigismember(&signals, SIGPIPE);
     }
-    ~PipeSignals() {
+    ~ScopedSigpipeBlock() {
         if (!pending) {
             const timespec timeout{};
             while (sigtimedwait(&mask, nullptr, &timeout) < 0 && errno == EINTR) {}
@@ -57,7 +56,6 @@ struct Agent::State {
     std::optional<Clock::time_point> deadline;
     std::uint64_t generation = 0, last_id = 0, last_prompt = 0, prompt = 0;
     std::uint32_t uid = 0;
-    unsigned attempts = 0;
     bool more = false, status_pending = false, session_done = false, authorized = false;
     std::exception_ptr callback_error;
 
@@ -131,8 +129,7 @@ struct Agent::State {
             auto& state = *static_cast<State*>(data);
             state.session_done = true; state.authorized = authorized; state.prompt = 0;
         }), this);
-        ++attempts;
-        const PipeSignals signals;
+        const ScopedSigpipeBlock signals;
         g_main_context_push_thread_default(context);
         polkit_agent_session_initiate(session);
         g_main_context_pop_thread_default(context);
@@ -239,7 +236,7 @@ struct Agent::State {
             request->id = ++state.last_id;
             state.events.push_back({.kind = EventKind::request, .id = request->id, .request = request, .text = {}});
             state.request = std::move(request); state.cookie = std::move(cookie);
-            state.call.reset(sd_bus_message_ref(message)); state.attempts = 0;
+            state.call.reset(sd_bus_message_ref(message));
             state.deadline = Clock::now() + std::chrono::minutes(5);
             return 1;
         } catch (const std::exception& exception) { return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "%s", exception.what()); }
@@ -352,13 +349,7 @@ Update Agent::dispatch(const WaitSet& ready) {
             if (!state.request) throw std::runtime_error("Polkit registration timed out");
             state.message(EventKind::error, "Authentication timed out");
             state.finish(false, true);
-        } else if (state.session_done) {
-            if (state.authorized || state.attempts == 3) state.finish(state.authorized, false);
-            else {
-                state.message(EventKind::error, "Authentication failed. Please try again.");
-                state.initiate();
-            }
-        }
+        } else if (state.session_done) state.finish(state.authorized, false);
     } catch (const std::exception& error) { state.fail(error.what()); }
     return {std::exchange(state.status_pending, false), std::exchange(state.events, {})};
 }
@@ -381,7 +372,7 @@ std::expected<void, std::string> Agent::respond(std::uint64_t id, std::uint64_t 
     if (response.size() > 4095 || response.find_first_of(std::string_view("\0\r\n", 3)) != std::string_view::npos)
         return std::unexpected("authentication response exceeds 4095 bytes or contains NUL/newline");
     try {
-        const PipeSignals signals;
+        const ScopedSigpipeBlock signals;
         char text[4096];
         if (!response.empty()) std::memcpy(text, response.data(), response.size());
         text[response.size()] = '\0';

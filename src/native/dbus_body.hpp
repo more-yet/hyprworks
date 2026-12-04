@@ -9,7 +9,7 @@ namespace hyprworks::dbus {
 std::string_view take_type(std::string_view& signature);
 
 struct BodyBudget {
-    static constexpr std::size_t max_nodes = 65536, max_bytes = 8 * 1024 * 1024;
+    static constexpr std::size_t max_nodes = 262144, max_bytes = 8 * 1024 * 1024;
     std::size_t nodes = 0, bytes = 0, fds = 0;
 
     void node(unsigned depth) {

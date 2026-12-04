@@ -3,40 +3,20 @@
 #include <hyprworks/lua.hpp>
 #include <hyprworks/hyprland/workspaces.hpp>
 #include <hyprworks/host.hpp>
-#ifdef HYPRWORKS_HAS_DBUS
 #include <hyprworks/dbus.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_CONNECTIVITY
 #include <hyprworks/connectivity.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_SESSION
-#include <hyprworks/session.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_DESKTOP
+#include <hyprworks/logind.hpp>
+#include <hyprworks/power_profiles.hpp>
+#include <hyprworks/brightness.hpp>
 #include <hyprworks/desktop.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_SHORTCUTS
 #include <hyprworks/hyprland/shortcuts.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_TRAY
 #include <hyprworks/tray.hpp>
 #include <hyprworks/dbusmenu.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_NOTIFICATIONS
 #include <hyprworks/notifications.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_MPRIS
 #include <hyprworks/mpris.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_AUDIO
 #include <hyprworks/audio.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_UPOWER
 #include <hyprworks/upower.hpp>
-#endif
-#ifdef HYPRWORKS_HAS_POLKIT
 #include <hyprworks/polkit.hpp>
-#endif
 
 #include "../lua/binding.hpp"
 #include <atomic>
@@ -45,9 +25,10 @@
 
 namespace hyprworks::lua {
 
-#ifdef HYPRWORKS_HAS_DBUS
 void push_descriptor(lua_State* lua, const dbus::FileDescriptor& fd);
-#endif
+dbus::FileDescriptor& read_descriptor(lua_State* lua, int index);
+void read_bus_value(lua_State* lua, int index, std::string_view signature, dbus::Value& value);
+void push_bus_value(lua_State* lua, const dbus::Value& value);
 
 namespace native = hyprworks::hyprland;
 struct Gui;
@@ -55,7 +36,7 @@ struct WaitSet {
     using Clock = std::chrono::steady_clock;
     std::vector<pollfd> fds;
     std::optional<Clock::time_point> deadline;
-    void due(std::optional<Clock::time_point> at) {
+    void include_deadline(std::optional<Clock::time_point> at) {
         if (at && (!deadline || at < deadline)) deadline = at;
     }
     std::size_t append(pollfd fd) {
@@ -70,14 +51,12 @@ auto& vacant_slot(std::vector<std::shared_ptr<T>>& active) {
     const auto slot = std::ranges::find(active, nullptr);
     if (slot != active.end()) return *slot;
     if (active.size() == T::limit) throw std::runtime_error("active handle limit reached (" + std::to_string(T::limit) + ")");
-    // The slot stays at this address across Lua allocation and reentrant opens.
     if (active.empty()) active.reserve(T::limit);
     return active.emplace_back();
 }
 
 template<class T>
 int release_userdata(lua_State* lua) {
-    // A finalizer can resurrect the userdata after its owner is released.
     lua_pushnil(lua); lua_setmetatable(lua, 1);
     std::destroy_at(static_cast<std::shared_ptr<T>*>(lua_touserdata(lua, 1)));
     return 0;
@@ -143,13 +122,14 @@ struct ProcessBinding {
     host::ProcessWait wait;
     std::size_t offset = 0;
     int handle = LUA_NOREF, on_exit = LUA_NOREF, on_output = LUA_NOREF, on_drain = LUA_NOREF;
-    std::array<std::size_t, 2> delivered{};
-    bool drained = false;
+    std::array<std::uint64_t, 2> delivered{};
+    bool drain_pending = false;
     bool output_pending() const {
-        return on_output >= 0 && (delivered[0] < process.output(false).size() || delivered[1] < process.output(true).size());
+        return on_output >= 0 && (delivered[0] < process.output_offset(false) + process.output(false).size() ||
+            delivered[1] < process.output_offset(true) + process.output(true).size());
     }
     std::uint64_t generation = 0;
-    bool pending = false, closed = false;
+    bool exit_pending = false, closed = false;
 };
 
 struct WatchBinding {
@@ -162,7 +142,6 @@ struct WatchBinding {
     bool closed = false;
 };
 
-#ifdef HYPRWORKS_HAS_DESKTOP
 struct MimeBinding {
     desktop::MimeJob job;
     int handle = LUA_NOREF, callback = LUA_NOREF;
@@ -175,15 +154,17 @@ struct DesktopBinding {
     desktop::DesktopEntries entries;
     desktop::WaitSet wait;
     std::size_t offset = 0;
-    bool pending() const { return status_pending || change_pending; }
-    void retain(desktop::Update update) { status_pending |= update.status_changed; change_pending |= update.snapshot_changed; }
-    int handle = LUA_NOREF, on_status = LUA_NOREF, on_change = LUA_NOREF;
+    bool pending() const { return status_pending || change_pending || (on_result >= 0 && !results.empty()); }
+    void retain(desktop::Update update) {
+        status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
+        if (update.result) results.push_back(std::move(*update.result));
+    }
+    std::vector<ActionResult> results;
+    int handle = LUA_NOREF, on_status = LUA_NOREF, on_change = LUA_NOREF, on_result = LUA_NOREF;
     std::uint64_t generation = 0;
     bool closed = false, status_pending = false, change_pending = false;
 };
-#endif
 
-#ifdef HYPRWORKS_HAS_SHORTCUTS
 namespace shortcuts = hyprworks::hyprland::shortcuts;
 struct ShortcutBinding {
     shortcuts::ShortcutConnection connection;
@@ -198,7 +179,6 @@ struct ShortcutBinding {
     std::uint64_t generation = 0;
     bool closed = false, status_pending = false;
 };
-#endif
 
 struct WorkspaceBinding {
     static constexpr std::size_t limit = 32;
@@ -218,7 +198,6 @@ struct WorkspaceBinding {
     std::optional<native::SwitchResult> result;
 };
 
-#ifdef HYPRWORKS_HAS_TRAY
 struct TrayBinding {
     tray::TrayConnection connection;
     tray::WaitSet wait;
@@ -250,9 +229,7 @@ struct MenuBinding {
     std::optional<ActionResult> result;
     std::vector<dbusmenu::Activation> activations;
 };
-#endif
 
-#ifdef HYPRWORKS_HAS_NOTIFICATIONS
 struct NotificationBinding {
     notifications::NotificationServer server;
     notifications::WaitSet wait;
@@ -265,9 +242,7 @@ struct NotificationBinding {
     std::uint64_t generation = 0;
     std::vector<notifications::Event> events;
 };
-#endif
 
-#ifdef HYPRWORKS_HAS_MPRIS
 struct MediaBinding {
     mpris::MediaConnection connection;
     mpris::WaitSet wait;
@@ -282,9 +257,7 @@ struct MediaBinding {
     std::uint64_t generation = 0;
     std::optional<ActionResult> result;
 };
-#endif
 
-#ifdef HYPRWORKS_HAS_AUDIO
 struct AudioBinding {
     audio::AudioConnection connection;
     audio::WaitSet wait;
@@ -299,9 +272,7 @@ struct AudioBinding {
     std::uint64_t generation = 0;
     std::optional<ActionResult> result;
 };
-#endif
 
-#ifdef HYPRWORKS_HAS_UPOWER
 struct PowerBinding {
     upower::PowerConnection connection;
     upower::WaitSet wait;
@@ -312,9 +283,7 @@ struct PowerBinding {
     std::uint64_t generation = 0;
     bool closed = false, change_pending = false, status_pending = false;
 };
-#endif
 
-#ifdef HYPRWORKS_HAS_CONNECTIVITY
 struct ConnectivityBinding {
     connectivity::Connection connection;
     connectivity::WaitSet wait;
@@ -329,9 +298,7 @@ struct ConnectivityBinding {
     std::uint64_t generation = 0;
     bool closed = false, change_pending = false, status_pending = false;
 };
-#endif
 
-#ifdef HYPRWORKS_HAS_POLKIT
 struct PolkitBinding {
     polkit::Agent agent;
     polkit::Options options;
@@ -344,15 +311,13 @@ struct PolkitBinding {
     std::uint64_t generation = 0;
     bool closed = false, status_pending = false;
 };
-#endif
 
-#ifdef HYPRWORKS_HAS_SESSION
-struct SessionBinding {
-    session::Connection connection;
-    session::WaitSet wait;
+struct LogindBinding {
+    logind::Connection connection;
+    logind::WaitSet wait;
     std::size_t offset = 0;
     bool pending() const { return status_pending || change_pending || (on_result >= 0 && !results.empty()); }
-    void retain(session::Update update) {
+    void retain(logind::Update update) {
         status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
         for (auto& result : update.results) results.push_back(std::move(result));
     }
@@ -361,9 +326,37 @@ struct SessionBinding {
     std::uint64_t generation = 0;
     bool closed = false, change_pending = false, status_pending = false;
 };
-#endif
 
-#ifdef HYPRWORKS_HAS_DBUS
+struct PowerProfilesBinding {
+    power_profiles::Connection connection;
+    power_profiles::WaitSet wait;
+    std::size_t offset = 0;
+    bool pending() const { return status_pending || change_pending || (on_result >= 0 && !results.empty()); }
+    void retain(power_profiles::Update update) {
+        status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
+        for (auto& result : update.results) results.push_back(std::move(result));
+    }
+    std::vector<ActionResult> results;
+    int handle = LUA_NOREF, on_change = LUA_NOREF, on_status = LUA_NOREF, on_result = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false, change_pending = false, status_pending = false;
+};
+
+struct BrightnessBinding {
+    brightness::Connection connection;
+    brightness::WaitSet wait;
+    std::size_t offset = 0;
+    bool pending() const { return status_pending || change_pending || (on_result >= 0 && !results.empty()); }
+    void retain(brightness::Update update) {
+        status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
+        for (auto& result : update.results) results.push_back(std::move(result));
+    }
+    std::vector<ActionResult> results;
+    int handle = LUA_NOREF, on_change = LUA_NOREF, on_status = LUA_NOREF, on_result = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false, change_pending = false, status_pending = false;
+};
+
 struct BusBinding {
     static constexpr std::size_t limit = 8;
     dbus::Connection connection;
@@ -376,7 +369,6 @@ struct BusBinding {
     std::uint64_t generation = 0;
     bool closed = false, status_pending = true;
 };
-#endif
 
 struct InvocationState {
     InvocationState();
@@ -399,46 +391,24 @@ struct InvocationState {
     std::vector<std::shared_ptr<TimerBinding>> timers;
     std::vector<std::shared_ptr<ProcessBinding>> processes;
     std::vector<std::shared_ptr<WatchBinding>> watches;
-#ifdef HYPRWORKS_HAS_DBUS
     std::vector<std::shared_ptr<BusBinding>> buses;
-#endif
     host::FileWatch reload_watch;
     std::optional<host::Clock::time_point> reload_at;
-#ifdef HYPRWORKS_HAS_DESKTOP
     std::optional<DesktopBinding> desktop;
     std::array<std::shared_ptr<MimeBinding>, 4> mime_jobs;
-#endif
-#ifdef HYPRWORKS_HAS_SHORTCUTS
     std::optional<ShortcutBinding> shortcuts;
-#endif
-#ifdef HYPRWORKS_HAS_TRAY
     std::optional<TrayBinding> tray;
     std::vector<std::shared_ptr<MenuBinding>> menus;
-#endif
-#ifdef HYPRWORKS_HAS_NOTIFICATIONS
     std::optional<NotificationBinding> notifications;
-#endif
-#ifdef HYPRWORKS_HAS_MPRIS
     std::optional<MediaBinding> media;
-#endif
-#ifdef HYPRWORKS_HAS_AUDIO
     std::optional<AudioBinding> audio;
-#endif
-#ifdef HYPRWORKS_HAS_UPOWER
     std::optional<PowerBinding> power;
-#endif
-#ifdef HYPRWORKS_HAS_CONNECTIVITY
     std::optional<ConnectivityBinding> connectivity;
-#endif
-#ifdef HYPRWORKS_HAS_SESSION
-    std::optional<SessionBinding> session;
-#endif
-#ifdef HYPRWORKS_HAS_GUI
+    std::optional<LogindBinding> logind;
+    std::optional<PowerProfilesBinding> power_profiles;
+    std::optional<BrightnessBinding> brightness;
     std::unique_ptr<Gui> gui;
-#endif
-#ifdef HYPRWORKS_HAS_POLKIT
     std::optional<PolkitBinding> polkit;
-#endif
 };
 
 inline InvocationState& invocation(lua_State* lua) {
@@ -458,7 +428,6 @@ int dispatch_callback(lua_State* lua, Binding& binding, const int& callback,
     const int result = protected_call(lua, [&](lua_State* lua) {
         lua_rawgeti(lua, LUA_REGISTRYINDEX, binding.handle);
         const int count = arguments(lua);
-        // Argument allocation can run finalizers that replace or close this binding.
         if (binding.closed || binding.generation != generation || state.requests.load(std::memory_order_relaxed) ||
             !callback_matches(lua, callback, reference, count + 1)) return 0;
         if constexpr (!std::is_same_v<Admit, std::nullptr_t>)
@@ -497,7 +466,6 @@ int deliver_observer(lua_State* lua, Binding& binding, Push push_result = nullpt
     if constexpr (requires { binding.result; }) {
         if (binding.result && !binding.closed && binding.generation == generation && !invocation(lua).requests.load()) {
             if (binding.on_result < 0) { binding.result.reset(); return 0; }
-            // Allocation can run close(); retain the result until callback admission.
             const auto result = binding.result;
             if (dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
                 push_result(lua, *result); return 1;
@@ -546,53 +514,33 @@ int dispatch_workspaces(lua_State* lua, InvocationState& state);
 void register_host(lua_State* lua);
 int dispatch_utilities(lua_State* lua, InvocationState& state);
 void read_clock_change(InvocationState& state);
-#ifdef HYPRWORKS_HAS_POLKIT
 void register_polkit(lua_State* lua);
 int dispatch_polkit(lua_State* lua, PolkitBinding& binding);
-#endif
-#ifdef HYPRWORKS_HAS_DBUS
 void register_dbus(lua_State* lua);
 void push_bus_event(lua_State* lua, const dbus::Event& event);
-#endif
 
-#ifdef HYPRWORKS_HAS_UPOWER
 void register_upower(lua_State* lua);
-#endif
-#ifdef HYPRWORKS_HAS_CONNECTIVITY
 void register_connectivity(lua_State* lua);
 int dispatch_connectivity(lua_State* lua, ConnectivityBinding& binding);
-#endif
-#ifdef HYPRWORKS_HAS_SESSION
-void register_session(lua_State* lua);
-#endif
+void register_logind(lua_State* lua);
+void register_power_profiles(lua_State* lua);
+void register_brightness(lua_State* lua);
 
-#ifdef HYPRWORKS_HAS_AUDIO
 void register_audio(lua_State* lua);
-#endif
 
-#ifdef HYPRWORKS_HAS_MPRIS
 void register_mpris(lua_State* lua);
-#endif
 
-#ifdef HYPRWORKS_HAS_NOTIFICATIONS
 void register_notifications(lua_State* lua);
 void push_notification_event(lua_State* lua, const notifications::Event& event);
-#endif
 
-#ifdef HYPRWORKS_HAS_TRAY
 void register_tray(lua_State* lua);
 int dispatch_menu(lua_State* lua, MenuBinding& binding);
-#endif
 
-#ifdef HYPRWORKS_HAS_DESKTOP
 void register_desktop(lua_State* lua);
 int dispatch_mime(lua_State* lua, InvocationState& state);
 void close_mime(lua_State* lua, MimeBinding& binding);
-#endif
 
-#ifdef HYPRWORKS_HAS_SHORTCUTS
 void register_shortcuts(lua_State* lua);
 void push_shortcut_event(lua_State* lua, const shortcuts::Event& event);
-#endif
 
 }

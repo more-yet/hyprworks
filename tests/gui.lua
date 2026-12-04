@@ -38,14 +38,12 @@ hw.timer(50, function(timer)
     if cycles == 1 then
         popup = assert(hw.popup {parent = window, x = 10, y = 10, width = 80, height = 40})
         assert(popup:set_content {kind = "text", font = "Sans 12", color = "#ffffff", text = "Popup"})
-        if hw.capabilities().layer_shell then
-            layer = assert(hw.layer {width = 0, height = 24, edge = "top", layer = "top", keyboard = "none"})
-            assert(layer:set_content {kind = "text", font = "Sans 12", color = "#ffffff", text = "Lifecycle check"})
-        end
+        layer = assert(hw.layer {width = 0, height = 24, edge = "top", layer = "top", keyboard = "none"})
+        assert(layer:set_content {kind = "text", font = "Sans 12", color = "#ffffff", text = "Lifecycle check"})
     elseif cycles == 2 then
         assert(window:close())
         assert(popup:state().closed)
-        if layer then layer:close() end
+        layer:close()
         image:close()
     elseif cycles < 45 then
         local transient = assert(hw.window {width = 16, height = 16})

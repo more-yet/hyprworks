@@ -1,5 +1,6 @@
 #pragma once
 
+#include <hyprworks/action.hpp>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -37,13 +38,16 @@ struct Status {
     std::string error;
 };
 struct WaitSet {
-    pollfd fd{-1, 0, 0};
+    std::vector<pollfd> fds;
     std::optional<Clock::time_point> deadline;
 private:
     friend class DesktopEntries;
     std::uint64_t generation = 0;
 };
-struct Update { bool status_changed = false, snapshot_changed = false; };
+struct Update {
+    bool status_changed = false, snapshot_changed = false;
+    std::optional<ActionResult> result;
+};
 
 struct ContentType {
     std::string path, mime, error;
@@ -52,7 +56,6 @@ struct ContentType {
 
 class MimeJob {
 public:
-    // The caller's nonblocking eventfd must outlive the worker.
     MimeJob(std::span<const std::string_view> paths, int wake);
     ~MimeJob();
     MimeJob(const MimeJob&) = delete;
@@ -63,7 +66,7 @@ public:
 private:
     std::vector<ContentType> results_;
     std::atomic<bool> cancelled_{false}, done_{false};
-    std::thread worker_;
+    std::thread thread_;
 };
 
 class DesktopEntries {
@@ -73,16 +76,18 @@ public:
     DesktopEntries(const DesktopEntries&) = delete;
     DesktopEntries& operator=(const DesktopEntries&) = delete;
     std::expected<void, std::string> start();
-    void stop() noexcept;
+    std::optional<ActionResult> stop() noexcept;
+    bool draining() const noexcept;
     void refresh();
     WaitSet prepare_wait();
     Update dispatch(const WaitSet& ready);
     const Status& status() const noexcept;
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
-    std::expected<void, std::string> launch(std::string_view id, std::span<const std::string_view> uris = {}, std::string_view action = {});
+    std::expected<std::uint64_t, std::string> launch(std::string_view id, std::span<const std::string_view> uris = {}, std::string_view action = {});
+    std::expected<void, std::string> cancel(std::uint64_t action);
 private:
     struct State;
-    std::unique_ptr<State> state_;
+    std::shared_ptr<State> state_;
 };
 
 }

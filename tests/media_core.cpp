@@ -1,7 +1,5 @@
 #include "../src/gui/media.hpp"
-#ifdef HYPRWORKS_HAS_PORTAL
 #include "../src/gui/screenshots.hpp"
-#endif
 #include <hyprworks/host.hpp>
 #include <cassert>
 #include <filesystem>
@@ -48,7 +46,6 @@ int main() {
     }
     try { (void)image->crop(63, 0, 2, 1); assert(false); }
     catch (const std::runtime_error&) {}
-#ifdef HYPRWORKS_HAS_PORTAL
     dbus::FileDescriptor encoded;
     {
         MediaJob encoding(MediaJob::Kind::encoded_png, {}, wake, 0, image);
@@ -102,8 +99,6 @@ int main() {
     }
     for (const auto& entry : std::filesystem::directory_iterator(storage))
         assert(entry.path().filename() == ".lock");
-#endif
-#ifdef HYPRWORKS_HAS_RECORDING
     {
         MediaJob recording(MediaJob::Kind::video, root + "/recording.mkv", wake, 30);
         assert(recording.submit(image));
@@ -119,7 +114,6 @@ int main() {
         wait(cancelled);
         assert(!cancelled.error.empty() && !std::filesystem::exists(root + "/cancelled.mkv"));
     }
-#endif
     image.reset();
     assert(images.bytes == 0);
     close(wake);

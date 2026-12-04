@@ -304,10 +304,7 @@ const wl_surface_listener surface_listener{
         for (const auto& output : surface.gui->outputs) if (output->native == native) std::erase(surface.outputs, output->id);
         surface.configure_pending = true;
     },
-    .preferred_buffer_scale = [](void* data, wl_surface*, int scale) {
-        auto& surface = *static_cast<Surface*>(data);
-        if (!surface.fractional) set_scale(surface, scale);
-    },
+    .preferred_buffer_scale = [](void*, wl_surface*, int) {},
     .preferred_buffer_transform = [](void*, wl_surface*, std::uint32_t) {},
 };
 const wp_fractional_scale_v1_listener scale_listener{
@@ -1001,9 +998,9 @@ int create_surface(lua_State* lua) {
         }
         if constexpr (role == SurfaceRole::window) {
             text_field(lua, 2, "title", title, 256);
-            if (gui.importer) text_field(lua, 2, "parent_window", parent_window, 4096);
-            if (gui.activation) text_field(lua, 2, "activation_token", surface->activation_token);
-            if (gui.dialogs) modal = boolean_field(lua, 2, "modal", false);
+            text_field(lua, 2, "parent_window", parent_window, 4096);
+            text_field(lua, 2, "activation_token", surface->activation_token);
+            modal = boolean_field(lua, 2, "modal", false);
         }
         if constexpr (role != SurfaceRole::popup) text_field(lua, 2, "app_id", app_id, 256);
         if constexpr (role == SurfaceRole::layer) text_field(lua, 2, "output", output, 256);
@@ -1042,7 +1039,6 @@ int create_surface(lua_State* lua) {
     auto slot = std::ranges::find_if(gui.surfaces, [](const auto& item) { return !item; });
     if (slot == gui.surfaces.end()) throw std::runtime_error("surface limit reached (32); closed surfaces retire at the next loop turn");
     Surface* parent = nullptr;
-    if constexpr (role == SurfaceRole::layer) if (!gui.layers) throw std::runtime_error("layer-shell v4 is unavailable");
     if constexpr (role == SurfaceRole::popup) {
         parent = find_surface(gui, surface->parent);
         if (!parent || !parent->configured) throw std::runtime_error("popup parent must be configured");
@@ -1073,15 +1069,11 @@ int create_surface(lua_State* lua) {
     surface->native = wl_compositor_create_surface(gui.compositor);
     if (!surface->native) throw std::runtime_error("cannot create Wayland surface");
     wl_surface_add_listener(surface->native, &surface_listener, surface.get());
-    if (gui.viewporter) {
-        surface->viewport = wp_viewporter_get_viewport(gui.viewporter, surface->native);
-        if (!surface->viewport) throw std::runtime_error("cannot create viewport");
-    }
-    if (gui.fractions && surface->viewport) {
-        surface->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(gui.fractions, surface->native);
-        if (!surface->fractional) throw std::runtime_error("cannot create fractional scale");
-        wp_fractional_scale_v1_add_listener(surface->fractional, &scale_listener, surface.get());
-    }
+    surface->viewport = wp_viewporter_get_viewport(gui.viewporter, surface->native);
+    if (!surface->viewport) throw std::runtime_error("cannot create viewport");
+    surface->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(gui.fractions, surface->native);
+    if (!surface->fractional) throw std::runtime_error("cannot create fractional scale");
+    wp_fractional_scale_v1_add_listener(surface->fractional, &scale_listener, surface.get());
     if constexpr (role == SurfaceRole::layer) {
         surface->layer = zwlr_layer_shell_v1_get_layer_surface(gui.layers, surface->native, native_output, static_cast<std::uint32_t>(layer), app_id.c_str());
         if (!surface->layer) throw std::runtime_error("cannot create layer surface");
@@ -1101,13 +1093,13 @@ int create_surface(lua_State* lua) {
             if (!surface->toplevel) throw std::runtime_error("cannot create toplevel");
             xdg_toplevel_add_listener(surface->toplevel, &toplevel_listener, surface.get());
             xdg_toplevel_set_title(surface->toplevel, title.c_str()); xdg_toplevel_set_app_id(surface->toplevel, app_id.c_str());
-            if (gui.importer && parent_window.starts_with("wayland:")) {
+            if (parent_window.starts_with("wayland:")) {
                 surface->imported_parent = zxdg_importer_v2_import_toplevel(gui.importer, parent_window.c_str() + 8);
                 if (!surface->imported_parent) throw std::runtime_error("cannot import parent window");
                 zxdg_imported_v2_add_listener(surface->imported_parent, &imported_listener, surface.get());
                 zxdg_imported_v2_set_parent_of(surface->imported_parent, surface->native);
             }
-            if (gui.dialogs && modal) {
+            if (modal) {
                 surface->dialog = xdg_wm_dialog_v1_get_xdg_dialog(gui.dialogs, surface->toplevel);
                 if (!surface->dialog) throw std::runtime_error("cannot create modal window hint");
                 xdg_dialog_v1_set_modal(surface->dialog);
@@ -1143,7 +1135,7 @@ int activate(lua_State* lua) {
         throw std::runtime_error("invalid activation token");
     auto& surface = live_surface(gui, identity);
     if (surface.close_pending) throw std::runtime_error("surface is closing");
-    if (!surface.toplevel || !gui.activation) throw std::runtime_error("window activation is unavailable");
+    if (!surface.toplevel) throw std::runtime_error("activation requires a toplevel window");
     if (surface.mapped) xdg_activation_v1_activate(gui.activation, token, surface.native);
     else surface.activation_token.assign(token, size);
     lua_pushboolean(lua, true); return 1;
@@ -1163,7 +1155,6 @@ int request_activation(lua_State* lua) {
     }, 0, 0, 1) < 0) return -1;
     auto& surface = live_surface(gui, identity);
     if (surface.close_pending) throw std::runtime_error("surface is closing");
-    if (!gui.activation) throw std::runtime_error("activation tokens are unavailable");
     if (surface.activation) throw std::runtime_error("surface already has a pending activation token");
     request->native = xdg_activation_v1_get_activation_token(gui.activation);
     if (!request->native) throw std::runtime_error("cannot create activation token");
@@ -1247,7 +1238,7 @@ int grab_focus(lua_State* lua) {
     auto& surface = live_surface(gui, identity);
     if (surface.parent) throw std::runtime_error("focus grabs belong to the root surface");
     if (surface.close_pending) throw std::runtime_error("surface is closing");
-    if (!gui.focus_grabs || !surface.configured) throw std::runtime_error("focus grab requires a configured surface and compositor support");
+    if (!surface.configured) throw std::runtime_error("focus grab requires a configured surface");
     if (!surface.grab) {
         for (const auto& member : gui.surfaces)
             if (member && member->parent && member->popup_grab_seat &&
@@ -1339,7 +1330,6 @@ void initialize_popup(Surface& surface) {
     if (!surface.parent || surface.popup || surface.closed || surface.close_pending) return;
     auto& gui = *surface.gui;
     auto* parent = find_surface(gui, surface.parent);
-    // Hyprland announces nested popup roles only after the parent's mapping commit.
     if (!parent || parent->close_pending || !parent->mapped) return;
     auto* position = popup_positioner(*parent, surface.popup_placement);
     surface.popup = xdg_surface_get_popup(surface.xdg, parent->xdg, position);

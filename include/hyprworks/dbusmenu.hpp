@@ -32,7 +32,6 @@ struct Snapshot {
     std::uint32_t remote_revision = 0, version = 0;
     std::string text_direction = "ltr", status = "normal";
     std::vector<std::string> icon_theme_paths;
-    /// Preorder records use parent item IDs; the root ID is zero.
     std::vector<Item> items;
     bool operator==(const Snapshot&) const = default;
 };

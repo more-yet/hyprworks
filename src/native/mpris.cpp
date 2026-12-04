@@ -122,6 +122,7 @@ struct MediaConnection::State {
     }
 
     void send() {
+        deadline = Clock::now() + std::chrono::seconds(3);
         auto message = dbus::method(bus, step == Step::names || step == Step::owner ? "org.freedesktop.DBus" : pending.players[player].key.owner.c_str(),
             step == Step::names || step == Step::owner ? "/org/freedesktop/DBus" : path,
             step == Step::names || step == Step::owner ? "org.freedesktop.DBus" : properties,
@@ -133,6 +134,7 @@ struct MediaConnection::State {
     }
 
     void next_player() {
+        bytes = 0;
         if (++player == pending.players.size()) publish();
         else { step = Step::owner; send(); }
     }
@@ -157,7 +159,7 @@ struct MediaConnection::State {
                 check(sd_bus_message_exit_container(message));
                 std::ranges::sort(state.pending.players, {}, [](const Player& p) { return p.key.name; });
                 if (state.pending.players.empty()) state.publish();
-                else { state.step = Step::owner; state.send(); }
+                else { state.bytes = 0; state.step = Step::owner; state.send(); }
                 return 0;
             }
             auto& player = state.pending.players[state.player];
@@ -173,7 +175,11 @@ struct MediaConnection::State {
             } else {
                 try {
                     read_properties(message, player, state.step == Step::root, state.bytes);
+                    if (state.bytes > 65536) throw std::runtime_error("MPRIS player text exceeds 64 KiB");
                 } catch (const std::exception& error) {
+                    auto key = std::move(player.key);
+                    player = {};
+                    player.key = std::move(key);
                     player.error = error.what();
                     state.next_player();
                     return 0;

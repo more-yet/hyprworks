@@ -6,16 +6,18 @@
 
 namespace hyprworks::lua {
 
+std::uint64_t sealed_png_size(const dbus::FileDescriptor& input);
+
 struct ScreenshotStore {
     using Clock = std::chrono::steady_clock;
     static constexpr auto lifetime = std::chrono::minutes(5);
     static constexpr std::uint64_t byte_limit = 256 * 1024 * 1024;
-    static constexpr std::size_t file_limit = 32, worker_limit = 4;
+    static constexpr std::size_t file_limit = 32, job_limit = 4;
     struct Job {
         std::uint64_t token, bytes;
         std::string path, uri, error;
         std::atomic<bool> cancelled{false}, done{false};
-        std::thread worker;
+        std::thread thread;
         Job(std::uint64_t token, std::uint64_t bytes, std::string path, dbus::FileDescriptor input, int wake);
         ~Job();
     };
@@ -37,7 +39,7 @@ struct ScreenshotStore {
     std::optional<Clock::time_point> deadline() const;
 private:
     std::string directory_;
-    int lock_ = -1;
+    int lock_fd_ = -1;
     std::vector<File> files_;
     std::uint64_t bytes_ = 0;
 };

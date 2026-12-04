@@ -120,7 +120,6 @@ int main() {
             script(closing ? "assert(result_deliveries == 0)" : "assert(result_deliveries == 1); result_owner:close()");
             script("collectgarbage('restart')");
         }
-#ifdef HYPRWORKS_HAS_CONNECTIVITY
         state.connectivity.emplace();
         lua_getglobal(state.lua, "hw"); register_connectivity(state.lua); lua_pop(state.lua, 1);
         script("connectivity = hw.connectivity()");
@@ -142,7 +141,6 @@ int main() {
         assert(dispatch_connectivity(state.lua, *state.connectivity) == 0);
         assert(state.connectivity->closed && state.connectivity->results.empty());
         script("assert(connectivity_deliveries == 1 and #connectivity:close() == 0)");
-#endif
         state.closing = true;
         lua_close(state.lua); state.lua = nullptr;
     }
@@ -272,7 +270,28 @@ int main() {
         assert(process.result()->outcome == hyprworks::host::ProcessOutcome::exited);
         assert(process.result()->stdout_text == "ready");
     }
-#ifdef HYPRWORKS_HAS_DESKTOP
+    {
+        hyprworks::host::Process process;
+        const std::string arguments[]{"/bin/sh", "-c",
+            "exec 0<&- 1>&- 2>&-; sleep 0.05; exit 23"};
+        hyprworks::host::ProcessOptions options;
+        options.timeout = std::chrono::seconds(3); options.output_limit = 16;
+        options.terminal = hyprworks::host::ProcessOptions::Terminal{24, 80, false, false};
+        options.terminate_on_io_error = false;
+        assert(process.start(arguments, options));
+        const auto deadline = hyprworks::host::Clock::now() + std::chrono::seconds(3);
+        bool retained = false;
+        while (process.running()) {
+            assert(hyprworks::host::Clock::now() < deadline);
+            auto current = process.prepare_wait();
+            retained |= current.fds[0].fd < 0 && current.fds[2].fd >= 0;
+            assert(poll(current.fds.data(), current.fds.size(), 100) >= 0);
+            process.dispatch(current);
+        }
+        assert(retained);
+        assert(process.result()->outcome == hyprworks::host::ProcessOutcome::exited);
+        assert(process.result()->exit_code == 23 && process.result()->signal == 0);
+    }
     const auto fifo = path + ".fifo";
     assert(mkfifo(fifo.c_str(), 0600) == 0);
     config(R"(
@@ -297,7 +316,6 @@ int main() {
     }
     unsetenv("HYPRWORKS_MIME_TEST");
     unlink(fifo.c_str());
-#endif
     close(pipe[0]); close(pipe[1]); close(script); unlink(path.c_str());
     std::cout << "Invocation core: finalizer reentrancy, result ownership, interruption, saturated wake pipe, termination precedence, cross-thread requests, callback failure and stale readiness passed\n";
 }

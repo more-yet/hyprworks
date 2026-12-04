@@ -57,7 +57,6 @@ public:
 
     std::expected<void, std::string> start(const std::string& app_id, std::span<const Shortcut> shortcuts,
                                            const std::string& display = {});
-    // Stop before releasing display; wake must not throw or reenter the connection.
     std::expected<void, std::string> attach(wl_display* display, const std::string& app_id, std::span<const Shortcut> shortcuts,
                                            std::function<void()> wake);
     void stop() noexcept;

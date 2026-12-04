@@ -1,18 +1,23 @@
 #include "../runtime/invocation.hpp"
 #include "../native/dbus_body.hpp"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace hyprworks::lua {
 namespace {
 
 constexpr char metatable[] = "hyprworks.dbus";
 constexpr char fd_metatable[] = "hyprworks.dbus.fd";
+constexpr std::size_t sealed_limit = 8 * 1024 * 1024;
 
-dbus::FileDescriptor& descriptor(lua_State* lua, int index) {
+}
+
+dbus::FileDescriptor& read_descriptor(lua_State* lua, int index) {
     auto* fd = static_cast<dbus::FileDescriptor*>(luaL_testudata(lua, index, fd_metatable));
     if (!fd) throw std::runtime_error("owned D-Bus file descriptor expected");
     return *fd;
-}
-
 }
 
 void push_descriptor(lua_State* lua, const dbus::FileDescriptor& fd) {
@@ -23,13 +28,53 @@ void push_descriptor(lua_State* lua, const dbus::FileDescriptor& fd) {
 
 namespace {
 
-int fd_close(lua_State* lua) { descriptor(lua, 1) = {}; return 0; }
+int fd_close(lua_State* lua) { read_descriptor(lua, 1) = {}; return 0; }
 int fd_gc(lua_State* lua) {
-    auto& fd = descriptor(lua, 1);
+    auto& fd = read_descriptor(lua, 1);
     lua_pushnil(lua); lua_setmetatable(lua, 1);
     std::destroy_at(&fd); return 0;
 }
-int fd_number(lua_State* lua) { lua_pushinteger(lua, descriptor(lua, 1).get()); return 1; }
+int fd_number(lua_State* lua) { lua_pushinteger(lua, read_descriptor(lua, 1).get()); return 1; }
+int fd_read(lua_State* lua) {
+    const int fd = read_descriptor(lua, 1).get();
+    const auto limit = check_integer(lua, 2);
+    if (limit < 0 || static_cast<std::uint64_t>(limit) > sealed_limit) throw std::runtime_error("descriptor read limit exceeds 8 MiB");
+    struct stat status{};
+    constexpr int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
+    const int actual = fcntl(fd, F_GET_SEALS);
+    if (fstat(fd, &status) < 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
+        status.st_size > limit || actual < 0 || (actual & seals) != seals)
+        throw std::runtime_error("expected bounded sealed bytes");
+    std::string bytes(static_cast<std::size_t>(status.st_size), '\0');
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const auto count = pread(fd, bytes.data() + offset, bytes.size() - offset, static_cast<off_t>(offset));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) throw std::runtime_error("cannot read sealed bytes");
+        offset += static_cast<std::size_t>(count);
+    }
+    return protected_call(lua, [&](lua_State* lua) { lua_pushlstring(lua, bytes.data(), bytes.size()); return 1; }, 1);
+}
+int sealed_bytes(lua_State* lua) {
+    std::size_t size;
+    const char* bytes = check_string(lua, 1, &size);
+    if (size > sealed_limit) throw std::runtime_error("sealed bytes exceed 8 MiB");
+    const int raw = memfd_create("hyprworks-bytes", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (raw < 0) throw std::runtime_error("cannot create sealed bytes");
+    const auto fd = dbus::FileDescriptor::duplicate(raw);
+    close(raw);
+    if (!fd) throw std::runtime_error(fd.error());
+    std::size_t offset = 0;
+    while (offset < size) {
+        const auto count = pwrite(fd->get(), bytes + offset, size - offset, static_cast<off_t>(offset));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) throw std::runtime_error("cannot write sealed bytes");
+        offset += static_cast<std::size_t>(count);
+    }
+    if (fcntl(fd->get(), F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
+        throw std::runtime_error("cannot seal bytes");
+    return protected_call(lua, [&](lua_State* lua) { push_descriptor(lua, *fd); return 1; }, 1);
+}
 int fd_duplicate(lua_State* lua) {
     const auto number = luaL_checkinteger(lua, 1);
     if (number < 0 || number > INT_MAX) return luaL_error(lua, "invalid file descriptor");
@@ -68,7 +113,7 @@ void read_value(lua_State* lua, int index, dbus::Value& value, dbus::BodyBudget&
         value.data = std::string(data, size);
     } else if (type == 'h') {
         budget.descriptor();
-        value.data = descriptor(lua, index);
+        value.data = read_descriptor(lua, index);
     } else if (type == 'b') {
         if (lua_type(lua, index) != LUA_TBOOLEAN) throw std::runtime_error("expected D-Bus boolean");
         value.data = lua_toboolean(lua, index) != 0;
@@ -408,9 +453,24 @@ void push_bus_event(lua_State* lua, const dbus::Event& event) {
     lua_setfield(lua, -2, "arguments");
 }
 
+void read_bus_value(lua_State* lua, int index, std::string_view signature, dbus::Value& value) {
+    auto remaining = signature;
+    dbus::take_type(remaining);
+    if (!remaining.empty()) throw std::runtime_error("expected one complete D-Bus type");
+    value = {std::string(signature), false};
+    dbus::BodyBudget budget;
+    read_value(lua, index, value, budget, 0);
+}
+
+void push_bus_value(lua_State* lua, const dbus::Value& value) {
+    push_value(lua, value);
+}
+
 void register_dbus(lua_State* lua) {
+    lua_pushcfunction(lua, guarded<sealed_bytes>); lua_setfield(lua, -2, "sealed_bytes");
     luaL_newmetatable(lua, fd_metatable);
-    const luaL_Reg fd_methods[] = {{"close", guarded<fd_close>}, {"fileno", guarded<fd_number>}, {nullptr, nullptr}};
+    const luaL_Reg fd_methods[] = {{"close", guarded<fd_close>}, {"fileno", guarded<fd_number>},
+        {"read", guarded<fd_read>}, {nullptr, nullptr}};
     userdata_methods(lua, fd_methods);
     lua_pushcfunction(lua, guarded<fd_gc>); lua_setfield(lua, -2, "__gc");
     lua_pushcfunction(lua, guarded<fd_close>); lua_setfield(lua, -2, "__close");

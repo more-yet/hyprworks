@@ -14,7 +14,6 @@
 namespace hyprworks::audio {
 namespace {
 
-// Delay slot reuse until prepare so libpulse callbacks retain in-flight readiness.
 struct PulseLoop {
     struct Event {
         enum class Kind { unused, io, timer, defer } kind = Kind::unused;
@@ -163,6 +162,9 @@ struct AudioConnection::State {
     std::optional<ActionResult> result;
     std::optional<Clock::time_point> deadline, refresh_at, command_deadline;
     std::exception_ptr callback_error;
+    struct Identity { Direction direction; std::uint32_t index; std::uint64_t id; };
+    std::vector<Identity> identities;
+    std::uint64_t next_device = 0, topology = 0, query_topology = 0;
 
     void disconnect() noexcept {
         release(query);
@@ -177,6 +179,7 @@ struct AudioConnection::State {
         deadline.reset(); refresh_at.reset(); command_deadline.reset();
         query_done = false; step = Step::subscribe;
         pending = {};
+        identities.clear();
         callback_error = {};
     }
 
@@ -201,6 +204,16 @@ struct AudioConnection::State {
             !pa_cvolume_valid(&info.volume) || info.channel_map.channels != info.volume.channels)
             throw std::runtime_error("invalid audio device or channel map");
         Device device;
+        const auto direction = step == Step::outputs ? Direction::output : Direction::input;
+        auto identity = std::ranges::find_if(identities, [&](const auto& value) {
+            return value.direction == direction && value.index == info.index;
+        });
+        if (identity == identities.end()) {
+            if (identities.size() == 128 || next_device == UINT64_MAX) throw std::runtime_error("audio identity capacity reached");
+            identities.push_back({direction, info.index, ++next_device});
+            identity = std::prev(identities.end());
+        }
+        device.id = identity->id;
         device.name = text(info.name); device.description = text(info.description);
         device.icon_name = text(pa_proplist_gets(info.proplist, PA_PROP_DEVICE_ICON_NAME));
         device.index = info.index;
@@ -218,8 +231,16 @@ struct AudioConnection::State {
         devices.push_back(std::move(device));
     }
 
-    static void changed(pa_context*, pa_subscription_event_type_t, std::uint32_t, void* data) noexcept {
-        static_cast<State*>(data)->invalidate();
+    static void changed(pa_context*, pa_subscription_event_type_t event, std::uint32_t index, void* data) noexcept {
+        auto& state = *static_cast<State*>(data);
+        const auto facility = event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+        if ((facility == PA_SUBSCRIPTION_EVENT_SINK || facility == PA_SUBSCRIPTION_EVENT_SOURCE) &&
+            (event & PA_SUBSCRIPTION_EVENT_TYPE_MASK) != PA_SUBSCRIPTION_EVENT_CHANGE) {
+            const auto direction = facility == PA_SUBSCRIPTION_EVENT_SINK ? Direction::output : Direction::input;
+            std::erase_if(state.identities, [&](const auto& value) { return value.direction == direction && value.index == index; });
+            ++state.topology;
+        }
+        state.invalidate();
     }
 
     static void subscribed_reply(pa_context* context, int success, void* data) noexcept {
@@ -267,25 +288,32 @@ struct AudioConnection::State {
     }
 
     void publish() {
+        if (topology != query_topology) { refresh_at = Clock::now(); return; }
         for (auto* devices : {&pending.outputs, &pending.inputs}) {
             std::ranges::sort(*devices, {}, &Device::name);
             const auto duplicates = std::ranges::unique(*devices, {}, &Device::name);
             devices->erase(duplicates.begin(), duplicates.end());
         }
         publish_snapshot(snapshot, pending);
+        std::erase_if(identities, [&](const auto& value) {
+            const auto& devices = value.direction == Direction::output ? snapshot->outputs : snapshot->inputs;
+            return std::ranges::find(devices, value.id, &Device::id) == devices.end();
+        });
         status = {Phase::ready, {}};
         deadline.reset();
     }
 
-    std::expected<const Device*, std::string> target(Direction direction, std::string_view name) const {
+    std::expected<const Device*, std::string> target(Direction direction, std::uint64_t id) const {
         if (status.phase != Phase::ready && !(status.phase == Phase::synchronizing && snapshot))
             return std::unexpected("audio connection is not ready");
         if (command || result) return std::unexpected("an audio request is already outstanding");
         if (last_request == UINT64_MAX) return std::unexpected("audio request identifiers exhausted");
         if (direction != Direction::output && direction != Direction::input) return std::unexpected("invalid audio direction");
         const auto& devices = direction == Direction::output ? snapshot->outputs : snapshot->inputs;
-        const auto found = std::ranges::find(devices, name, &Device::name);
+        const auto found = std::ranges::find(devices, id, &Device::id);
         if (found == devices.end()) return std::unexpected("audio device is not in the published snapshot");
+        if (std::ranges::none_of(identities, [&](const auto& value) { return value.id == id; }))
+            return std::unexpected("audio device identity is retired");
         return &*found;
     }
 
@@ -349,9 +377,9 @@ std::expected<void, std::string> AudioConnection::refresh() {
     return {};
 }
 
-std::expected<std::uint64_t, std::string> AudioConnection::set_volume(Direction direction, std::string_view name, std::span<const double> volumes) {
+std::expected<std::uint64_t, std::string> AudioConnection::set_volume(Direction direction, std::uint64_t id, std::span<const double> volumes) {
     auto& state = *state_;
-    const auto device = state.target(direction, name);
+    const auto device = state.target(direction, id);
     if (!device) return std::unexpected(device.error());
     if (volumes.size() != (*device)->channels.size()) return std::unexpected("volume count must match the device channels");
     pa_cvolume volume{};
@@ -362,22 +390,22 @@ std::expected<std::uint64_t, std::string> AudioConnection::set_volume(Direction 
         volume.values[i] = static_cast<pa_volume_t>(std::round(volumes[i] * PA_VOLUME_NORM));
     }
     return state.sent(direction == Direction::output ?
-        pa_context_set_sink_volume_by_name(state.context, (*device)->name.c_str(), &volume, State::command_reply, &state) :
-        pa_context_set_source_volume_by_name(state.context, (*device)->name.c_str(), &volume, State::command_reply, &state));
+        pa_context_set_sink_volume_by_index(state.context, (*device)->index, &volume, State::command_reply, &state) :
+        pa_context_set_source_volume_by_index(state.context, (*device)->index, &volume, State::command_reply, &state));
 }
 
-std::expected<std::uint64_t, std::string> AudioConnection::set_mute(Direction direction, std::string_view name, bool mute) {
+std::expected<std::uint64_t, std::string> AudioConnection::set_mute(Direction direction, std::uint64_t id, bool mute) {
     auto& state = *state_;
-    const auto device = state.target(direction, name);
+    const auto device = state.target(direction, id);
     if (!device) return std::unexpected(device.error());
     return state.sent(direction == Direction::output ?
-        pa_context_set_sink_mute_by_name(state.context, (*device)->name.c_str(), mute, State::command_reply, &state) :
-        pa_context_set_source_mute_by_name(state.context, (*device)->name.c_str(), mute, State::command_reply, &state));
+        pa_context_set_sink_mute_by_index(state.context, (*device)->index, mute, State::command_reply, &state) :
+        pa_context_set_source_mute_by_index(state.context, (*device)->index, mute, State::command_reply, &state));
 }
 
-std::expected<std::uint64_t, std::string> AudioConnection::set_default(Direction direction, std::string_view name) {
+std::expected<std::uint64_t, std::string> AudioConnection::set_default(Direction direction, std::uint64_t id) {
     auto& state = *state_;
-    const auto device = state.target(direction, name);
+    const auto device = state.target(direction, id);
     if (!device) return std::unexpected(device.error());
     return state.sent(direction == Direction::output ?
         pa_context_set_default_sink(state.context, (*device)->name.c_str(), State::command_reply, &state) :
@@ -437,6 +465,7 @@ Update AudioConnection::dispatch(const WaitSet& ready) {
         if (state.refresh_at && state.step != State::Step::subscribe && !state.query && now >= *state.refresh_at) {
             state.refresh_at.reset();
             state.pending = {};
+            state.query_topology = state.topology;
             state.bytes = 0;
             state.step = State::Step::server;
             state.status = {Phase::synchronizing, {}};

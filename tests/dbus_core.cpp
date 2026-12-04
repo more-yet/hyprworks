@@ -111,7 +111,6 @@ int main() {
     };
     const auto subscription = client.bus.subscribe("type='signal',path='/org/hyprworks/Core'");
     assert(subscription);
-    // The round trip also orders match installation before publication.
     const auto initial = call(client, path, "org.freedesktop.DBus.Properties", "Get",
         {{"s", interface}, {"s", std::string("State")}});
     until(peers, [&] { return has(client, EventKind::reply, initial); });

@@ -31,7 +31,7 @@ struct PrintJob {
     std::string error;
     std::atomic<bool> cancelled{false}, done{false};
     std::chrono::steady_clock::time_point deadline;
-    std::thread worker;
+    std::thread thread;
     PrintJob(std::uint64_t token, int wake, Options options);
     ~PrintJob();
     void check() const;

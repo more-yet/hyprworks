@@ -53,15 +53,6 @@ void push_service(lua_State* lua, const connectivity::ServiceStatus& status) {
     string_field(lua, "owner", status.owner); string_field(lua, "error", status.error);
     bool_field(lua, "agent", status.agent);
 }
-void push_wifi(lua_State* lua, const connectivity::WifiSettings& wifi) {
-    lua_createtable(lua, 0, 13);
-    for (const auto& [name, value] : {std::pair{"name", &wifi.name}, {"ssid", &wifi.ssid}, {"security", &wifi.security},
-        {"eap", &wifi.eap}, {"identity", &wifi.identity}, {"anonymous_identity", &wifi.anonymous_identity},
-        {"domain", &wifi.domain}, {"inner", &wifi.inner}, {"ca_certificate", &wifi.ca_certificate},
-        {"client_certificate", &wifi.client_certificate}, {"private_key", &wifi.private_key}})
-        string_field(lua, name, *value);
-    bool_field(lua, "hidden", wifi.hidden); bool_field(lua, "autoconnect", wifi.autoconnect);
-}
 void push_network(lua_State* lua, const connectivity::Network& network) {
     lua_createtable(lua, 0, 14); push_service(lua, network.status);
     bool_field(lua, "enabled", network.enabled); bool_field(lua, "wireless", network.wireless);
@@ -89,9 +80,8 @@ void push_network(lua_State* lua, const connectivity::Network& network) {
     lua_setfield(lua, -2, "access_points");
     lua_createtable(lua, static_cast<int>(network.profiles.size()), 0); index = 1;
     for (const auto& profile : network.profiles) {
-        push_object(lua, profile, 4); string_field(lua, "name", profile.name);
+        push_object(lua, profile, 3); string_field(lua, "name", profile.name);
         string_field(lua, "uuid", profile.uuid); string_field(lua, "type", profile.type);
-        if (profile.wifi) { push_wifi(lua, *profile.wifi); lua_setfield(lua, -2, "wifi"); }
         lua_rawseti(lua, -2, index++);
     }
     lua_setfield(lua, -2, "profiles");
@@ -244,38 +234,50 @@ int activate(lua_State* lua) {
     const auto ap = lua_isnoneornil(lua, 4) ? 0 : check_uint64(lua, 4, 1);
     return action(lua, [&](auto& connection) { return connection.activate(device, profile, ap); });
 }
-void read_wifi(lua_State* lua, int index, connectivity::WifiSettings& wifi) {
-    for (const auto& [key, value] : {std::pair{"name", &wifi.name}, {"ssid", &wifi.ssid}, {"security", &wifi.security},
-        {"password", &wifi.password}, {"eap", &wifi.eap}, {"identity", &wifi.identity}, {"anonymous_identity", &wifi.anonymous_identity},
-        {"domain", &wifi.domain}, {"inner", &wifi.inner}, {"ca_certificate", &wifi.ca_certificate},
-        {"client_certificate", &wifi.client_certificate}, {"private_key", &wifi.private_key}}) {
-        field(lua, index, key);
-        if (!lua_isnil(lua, -1)) {
-            std::size_t size;
-            const auto* text = check_string(lua, -1, &size);
-            if (size > 4096) luaL_error(lua, "Wi-Fi field exceeds 4096 bytes");
-            value->assign(text, size);
-        }
-        lua_pop(lua, 1);
-    }
-    for (const auto& [key, value] : {std::pair{"hidden", &wifi.hidden}, {"autoconnect", &wifi.autoconnect}}) {
-        field(lua, index, key);
-        if (!lua_isnil(lua, -1)) { luaL_checktype(lua, -1, LUA_TBOOLEAN); *value = lua_toboolean(lua, -1); }
-        lua_pop(lua, 1);
-    }
-}
-template<bool update>
-int write_wifi(lua_State* lua) {
+int profile_settings(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
+    const auto settings = handle(lua).connection.profile_settings(id);
+    return protected_call(lua, [&](lua_State* lua) {
+        if (!settings) {
+            lua_pushnil(lua); lua_pushlstring(lua, settings.error().data(), settings.error().size());
+            return 2;
+        }
+        push_bus_value(lua, *settings);
+        return 1;
+    }, 2);
+}
+int add_and_activate(lua_State* lua) {
+    auto& binding = handle(lua);
+    const auto device = check_uint64(lua, 2, 1);
     luaL_checktype(lua, 3, LUA_TTABLE);
-    const auto ap = update || lua_isnoneornil(lua, 4) ? 0 : check_uint64(lua, 4, 1);
-    connectivity::WifiSettings wifi;
+    luaL_checktype(lua, 4, LUA_TTABLE);
+    const auto ap = lua_isnoneornil(lua, 5) ? 0 : check_uint64(lua, 5, 1);
+    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("connectivity results await delivery")));
+    dbus::Value settings, options;
+    lua_pushvalue(lua, 3); lua_pushvalue(lua, 4);
+    if (protected_call(lua, [&](lua_State* lua) {
+        read_bus_value(lua, 2, "a{sa{sv}}", settings);
+        read_bus_value(lua, 3, "a{sv}", options);
+        return 0;
+    }, 0, 0, 2) < 0) return -1;
+    if (binding.closed) throw std::runtime_error("connectivity connection is closed");
+    return request_result(lua, binding.connection.add_and_activate(device, settings, options, ap));
+}
+int update_profile(lua_State* lua) {
+    auto& binding = handle(lua);
+    const auto profile = check_uint64(lua, 2, 1);
+    luaL_checktype(lua, 3, LUA_TTABLE);
+    const auto flags = check_integer(lua, 4);
+    if (flags < 0 || static_cast<std::uint64_t>(flags) > UINT32_MAX) return luaL_argerror(lua, 4, "uint32 flags expected");
+    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("connectivity results await delivery")));
+    dbus::Value settings;
     lua_pushvalue(lua, 3);
-    if (protected_call(lua, [&](lua_State* lua) { read_wifi(lua, 2, wifi); return 0; }, 0, 0, 1) < 0) return -1;
-    return action(lua, [&](auto& connection) {
-        if constexpr (update) return connection.update_wifi(id, wifi);
-        else return connection.connect_wifi(id, wifi, ap);
-    });
+    if (protected_call(lua, [&](lua_State* lua) {
+        read_bus_value(lua, 2, "a{sa{sv}}", settings);
+        return 0;
+    }, 0, 0, 1) < 0) return -1;
+    if (binding.closed) throw std::runtime_error("connectivity connection is closed");
+    return request_result(lua, binding.connection.update_profile(profile, settings, static_cast<std::uint32_t>(flags)));
 }
 int discover(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
@@ -343,7 +345,8 @@ void register_connectivity(lua_State* lua) {
         {"set_networking", guarded<set_enabled<&Connection::set_networking>>},
         {"set_wireless", guarded<set_enabled<&Connection::set_wireless>>},
         {"scan", guarded<object_action<&Connection::scan>>}, {"activate", guarded<activate>},
-        {"connect_wifi", guarded<write_wifi<false>>}, {"update_wifi", guarded<write_wifi<true>>},
+        {"profile_settings", guarded<profile_settings>},
+        {"add_and_activate", guarded<add_and_activate>}, {"update_profile", guarded<update_profile>},
         {"deactivate", guarded<object_action<&Connection::deactivate>>},
         {"forget_network", guarded<object_action<&Connection::forget_network>>},
         {"set_bluetooth_powered", guarded<set_property<&Connection::set_bluetooth_powered>>},

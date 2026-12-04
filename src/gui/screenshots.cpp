@@ -21,7 +21,9 @@ void check(bool okay, const char* operation) {
     if (!okay) throw std::system_error(errno, std::generic_category(), operation);
 }
 
-std::uint64_t admit_png(const dbus::FileDescriptor& input) {
+}
+
+std::uint64_t sealed_png_size(const dbus::FileDescriptor& input) {
     constexpr int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
     const int actual = fcntl(input.get(), F_GET_SEALS);
     if (actual < 0 || (actual & seals) != seals)
@@ -44,6 +46,8 @@ std::uint64_t admit_png(const dbus::FileDescriptor& input) {
         throw std::runtime_error("screenshot dimensions exceed the image budget");
     return static_cast<std::uint64_t>(info.st_size);
 }
+
+namespace {
 
 std::string filename() {
     std::array<unsigned char, 16> random{};
@@ -69,9 +73,9 @@ ScreenshotStore::Job::Job(std::uint64_t token, std::uint64_t bytes, std::string 
     const int reserved = open(this->path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     check(reserved >= 0, "reserve screenshot result");
     close(reserved);
-    try { worker = std::thread([this, input = std::move(input), wake] {
+    try { thread = std::thread([this, input = std::move(input), wake] {
         try {
-            host::FileWriter writer(this->path);
+            host::AtomicFileWriter writer(this->path);
             std::array<char, 65536> buffer;
             std::uint64_t offset = 0;
             while (offset < this->bytes) {
@@ -94,7 +98,7 @@ ScreenshotStore::Job::Job(std::uint64_t token, std::uint64_t bytes, std::string 
 
 ScreenshotStore::Job::~Job() {
     cancelled = true;
-    if (worker.joinable()) worker.join();
+    if (thread.joinable()) thread.join();
     if (!path.empty()) unlink(path.c_str());
 }
 
@@ -109,11 +113,11 @@ ScreenshotStore::ScreenshotStore(std::string directory) : directory_(std::move(d
     check(fstat(fd, &info) == 0, "stat screenshot directory");
     if (info.st_uid != getuid() || (info.st_mode & 0777) != 0700)
         throw std::runtime_error("screenshot directory must be owned by this user with mode 0700");
-    lock_ = openat(fd, ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    lock_fd_ = openat(fd, ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
     try {
-        check(lock_ >= 0, "open screenshot lock");
-        check(flock(lock_, LOCK_EX | LOCK_NB) == 0, "lock screenshot directory");
-        files_.reserve(file_limit); jobs.reserve(worker_limit);
+        check(lock_fd_ >= 0, "open screenshot lock");
+        check(flock(lock_fd_, LOCK_EX | LOCK_NB) == 0, "lock screenshot directory");
+        files_.reserve(file_limit); jobs.reserve(job_limit);
         const auto now = Clock::now();
         const auto wall = std::chrono::system_clock::now();
         unsigned count = 0;
@@ -141,7 +145,7 @@ ScreenshotStore::ScreenshotStore(std::string directory) : directory_(std::move(d
             bytes_ += bytes;
         }
     } catch (...) {
-        if (lock_ >= 0) close(std::exchange(lock_, -1));
+        if (lock_fd_ >= 0) close(std::exchange(lock_fd_, -1));
         throw;
     }
 }
@@ -149,13 +153,13 @@ ScreenshotStore::ScreenshotStore(std::string directory) : directory_(std::move(d
 ScreenshotStore::~ScreenshotStore() {
     for (auto& job : jobs) job->cancelled = true;
     jobs.clear();
-    if (lock_ >= 0) close(lock_);
+    if (lock_fd_ >= 0) close(lock_fd_);
 }
 
 void ScreenshotStore::admit(std::uint64_t token, dbus::FileDescriptor input, int wake) {
     expire();
-    const auto bytes = admit_png(input);
-    if (jobs.size() == worker_limit || jobs.size() + files_.size() == file_limit || bytes > byte_limit - bytes_)
+    const auto bytes = sealed_png_size(input);
+    if (jobs.size() == job_limit || jobs.size() + files_.size() == file_limit || bytes > byte_limit - bytes_)
         throw std::runtime_error("screenshot storage quota reached");
     if (std::ranges::any_of(jobs, [&](const auto& job) { return job->token == token; }))
         throw std::runtime_error("screenshot is already saving");
@@ -171,7 +175,7 @@ void ScreenshotStore::cancel(std::uint64_t token) {
 bool ScreenshotStore::complete(std::size_t index) {
     auto& job = *jobs[index];
     if (!job.done.load(std::memory_order_acquire)) return false;
-    job.worker.join();
+    job.thread.join();
     if (job.cancelled) job.error = "screenshot cancelled";
     if (job.error.empty()) {
         try {
@@ -186,7 +190,7 @@ bool ScreenshotStore::complete(std::size_t index) {
 
 void ScreenshotStore::finish(std::size_t index, bool published) {
     auto& job = *jobs[index];
-    assert(job.done.load(std::memory_order_acquire) && !job.worker.joinable());
+    assert(job.done.load(std::memory_order_acquire) && !job.thread.joinable());
     if (published) {
         assert(job.error.empty() && !job.uri.empty());
         files_.push_back({std::move(job.path), job.bytes, Clock::now() + lifetime});

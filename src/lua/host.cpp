@@ -8,6 +8,7 @@
 #include <limits>
 #include <system_error>
 #include <sys/timerfd.h>
+#include <systemd/sd-daemon.h>
 #include <unistd.h>
 
 namespace hyprworks::lua {
@@ -16,6 +17,18 @@ namespace {
 constexpr char timer_metatable[] = "hyprworks.timer";
 constexpr char process_metatable[] = "hyprworks.process";
 constexpr char watch_metatable[] = "hyprworks.watch";
+
+int ready(lua_State* lua) {
+    const auto result = sd_notify(0, "READY=1");
+    if (result < 0) throw std::system_error(-result, std::generic_category(), "announce service readiness");
+    lua_pushboolean(lua, true);
+    return 1;
+}
+
+int monotonic(lua_State* lua) {
+    lua_pushnumber(lua, std::chrono::duration<double>(host::Clock::now().time_since_epoch()).count());
+    return 1;
+}
 
 void arm_clock_change(int fd) {
     itimerspec timer{};
@@ -217,7 +230,7 @@ int process_start(lua_State* lua) {
     const bool closed = binding.closed;
     if (resume_handle(lua, invocation(lua).processes, binding) < 0) return -1;
     const auto result = binding.process.start(arguments, options);
-    if (result) { binding.pending = binding.drained = false; binding.delivered = {}; ++binding.generation; }
+    if (result) { binding.exit_pending = binding.drain_pending = false; binding.delivered = {}; ++binding.generation; }
     else if (closed) untrack(lua, invocation(lua).processes, binding);
     return operation_result(lua, result);
 }
@@ -234,16 +247,18 @@ int process_running(lua_State* lua) {
 int process_callback(lua_State* lua) {
     auto& binding = process_handle(lua);
     replace_callback(lua, 2, binding.on_exit, binding.closed);
-    binding.pending = binding.on_exit >= 0 && binding.process.result().has_value();
+    binding.exit_pending = binding.on_exit >= 0 && binding.process.result().has_value();
     return 0;
 }
 
 int process_close(lua_State* lua) {
     auto& binding = process_handle(lua);
-    binding.process.cancel(); untrack(lua, invocation(lua).processes, binding); binding.pending = false; ++binding.generation;
+    const auto cancelled = binding.process.cancel();
+    binding.closed = true; binding.exit_pending = binding.drain_pending = false; ++binding.generation;
+    unref(lua, binding.handle);
+    if (!binding.process.running()) untrack(lua, invocation(lua).processes, binding);
     unref(lua, binding.on_exit); unref(lua, binding.on_output); unref(lua, binding.on_drain);
-    const auto result = binding.process.result();
-    return protected_call(lua, [&](lua_State* lua) { push_process_result(lua, result); return 1; }, 1);
+    return operation_result(lua, cancelled);
 }
 
 int on_output(lua_State* lua) {
@@ -267,7 +282,7 @@ int process_hangup(lua_State* lua) {
     auto& binding = process_handle(lua);
     const auto queued = binding.process.queued();
     const auto result = binding.process.hangup();
-    if (result && queued) binding.drained = true;
+    if (result && queued) binding.drain_pending = true;
     return operation_result(lua, result);
 }
 int process_resize(lua_State* lua) {
@@ -398,7 +413,7 @@ int update_file(lua_State* lua) {
     if (n > static_cast<std::size_t>(limit)) throw std::runtime_error("edited file exceeds limit");
     const bool changed = bytes && std::string_view(bytes, n) != *current;
     if (changed) {
-        host::FileWriter file(path);
+        host::AtomicFileWriter file(path);
         file.append({bytes, n}); file.commit(true);
     }
     lua_pushboolean(lua, changed); return 1;
@@ -479,9 +494,15 @@ int dispatch_utilities(lua_State* lua, InvocationState& state) {
         if (!process) continue;
         if (state.requests.load(std::memory_order_relaxed)) return 0;
         auto& binding = *process;
+        if (binding.closed) {
+            if (!binding.process.running()) untrack(lua, state.processes, binding);
+            continue;
+        }
         const auto generation = binding.generation;
         for (unsigned i = 0; i < 2 && binding.on_output >= 0 && generation == binding.generation; ++i) {
-            const auto bytes = binding.process.output(i != 0).substr(binding.delivered[i], 65536);
+            const auto offset = binding.process.output_offset(i != 0);
+            binding.delivered[i] = std::max(binding.delivered[i], offset);
+            const auto bytes = binding.process.output(i != 0).substr(static_cast<std::size_t>(binding.delivered[i] - offset), 65536);
             if (bytes.empty()) continue;
             const std::string chunk(bytes);
             if (dispatch_callback(lua, binding, binding.on_output, generation, [&](lua_State* lua) {
@@ -491,11 +512,11 @@ int dispatch_utilities(lua_State* lua, InvocationState& state) {
             }) < 0) return -1;
         }
         if (generation != binding.generation) continue;
-        if (std::exchange(binding.drained, false) &&
+        if (std::exchange(binding.drain_pending, false) &&
             dispatch_callback(lua, binding, binding.on_drain, generation, [&](lua_State* lua) {
                 lua_pushinteger(lua, static_cast<lua_Integer>(binding.process.input_discarded())); return 1;
             }) < 0) return -1;
-        if (generation != binding.generation || binding.output_pending() || !std::exchange(binding.pending, false) || binding.on_exit < 0) continue;
+        if (generation != binding.generation || binding.output_pending() || !std::exchange(binding.exit_pending, false) || binding.on_exit < 0) continue;
         const auto result = binding.process.result();
         if (dispatch_callback(lua, binding, binding.on_exit, generation, [&](lua_State* lua) {
             push_process_result(lua, result);
@@ -531,6 +552,8 @@ void register_host(lua_State* lua) {
         {"copy_file", guarded<copy_file>},
         {"lock_file", guarded<lock_file>}, {"update_file", operation_call<update_file>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, files, 0);
+    lua_pushcfunction(lua, guarded<ready>); lua_setfield(lua, -2, "ready");
+    lua_pushcfunction(lua, monotonic); lua_setfield(lua, -2, "monotonic");
     lua_pushcfunction(lua, operation_call<on_clock_change>); lua_setfield(lua, -2, "on_clock_change");
     lua_pushcfunction(lua, guarded<timer_open>); lua_setfield(lua, -2, "timer");
     lua_pushcfunction(lua, guarded<process_open>); lua_setfield(lua, -2, "process");

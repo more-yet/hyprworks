@@ -109,6 +109,7 @@ struct TrayConnection::State {
         deadline.reset(); status = {Phase::ready, {}};
     }
     void send() {
+        deadline = Clock::now() + std::chrono::seconds(3);
         const bool owner = step == Step::watcher_owner || step == Step::item_owner;
         auto message = dbus::method(bus, owner ? "org.freedesktop.DBus" : step == Step::item_properties ? pending.items[item].key.owner.c_str() : watcher_owner.c_str(),
             owner ? "/org/freedesktop/DBus" : step == Step::item_properties ? pending.items[item].key.path.c_str() : watcher_path,
@@ -125,6 +126,7 @@ struct TrayConnection::State {
         check(sd_bus_call_async(bus, &query, message.get(), reply, this, 2000000));
     }
     void next_item() {
+        bytes = 0;
         if (++item == pending.items.size()) publish();
         else { step = Step::item_owner; send(); }
     }
@@ -165,7 +167,7 @@ struct TrayConnection::State {
                 const auto duplicates = std::ranges::unique(state.pending.items, {}, &Item::key);
                 state.pending.items.erase(duplicates.begin(), duplicates.end());
                 if (state.pending.items.empty()) { state.publish(); return 0; }
-                state.step = Step::item_owner;
+                state.bytes = 0; state.step = Step::item_owner;
             } else if (state.step == Step::item_owner) {
                 auto& key = state.pending.items[state.item].key;
                 key.owner = dbus::text(message, 's', state.bytes);
@@ -173,8 +175,17 @@ struct TrayConnection::State {
                 state.step = Step::item_properties;
             } else {
                 auto& item = state.pending.items[state.item];
-                try { read_item(message, item, state.bytes, state.binary); item.available = true; }
-                catch (const std::exception& error) { item.error = error.what(); }
+                const auto binary = state.binary;
+                try {
+                    read_item(message, item, state.bytes, state.binary);
+                    if (state.bytes > 32768) throw std::runtime_error("tray item text exceeds 32 KiB");
+                    item.available = true;
+                } catch (const std::exception& error) {
+                    auto key = std::move(item.key);
+                    item = {};
+                    item.key = std::move(key); item.error = error.what();
+                    state.binary = binary;
+                }
                 state.next_item(); return 0;
             }
             state.send();

@@ -2,10 +2,8 @@
 #include <algorithm>
 #include <cassert>
 #include <map>
-#include <pwd.h>
 #include <stdexcept>
 #include <systemd/sd-id128.h>
-#include <unistd.h>
 
 namespace hyprworks::connectivity {
 namespace {
@@ -45,11 +43,6 @@ Value dictionary(std::initializer_list<std::pair<std::string, Value>> fields) {
     for (const auto& [name, value] : fields) entries.push_back({"{sv}", Body{text(name), {"v", Body{value}}}});
     return {"a{sv}", std::move(entries)};
 }
-Value strings(const std::vector<std::string>& values) {
-    Body result;
-    for (const auto& value : values) result.push_back(text(value));
-    return {"as", std::move(result)};
-}
 template<class T> T require(std::expected<T, std::string> result) {
     if (!result) throw std::runtime_error(result.error());
     if constexpr (!std::is_void_v<T>) return std::move(*result);
@@ -71,14 +64,16 @@ void bounded_text(std::string_view value, std::size_t limit = 4096) {
     if (value.size() > limit || value.contains('\0')) throw std::runtime_error("invalid connectivity text");
 }
 const Value* field(const Value& values, std::string_view name, std::string_view type) {
+    const Value* result = nullptr;
     for (const auto& entry : items(values)) {
         const auto& pair = items(entry);
-        if (string(pair[0]) != name) continue;
-        const auto& value = items(pair[1]).front();
+        if (string(pair.at(0)) != name) continue;
+        const auto& value = items(pair.at(1)).at(0);
         if (value.signature != type) throw std::runtime_error("invalid connectivity property: " + std::string(name));
-        return &value;
+        if (result) throw std::runtime_error("duplicate connectivity property: " + std::string(name));
+        result = &value;
     }
-    return nullptr;
+    return result;
 }
 std::string text_field(const Value& values, std::string_view name, const char* type = "s") {
     const auto* value = field(values, name, type);
@@ -107,11 +102,14 @@ std::vector<std::string> string_fields(const Value& values, std::string_view nam
     return result;
 }
 const Value* group(const Value& values, std::string_view name) {
+    const Value* result = nullptr;
     for (const auto& entry : items(values)) {
         const auto& pair = items(entry);
-        if (string(pair[0]) == name) return &pair[1];
+        if (string(pair.at(0)) != name) continue;
+        if (result) throw std::runtime_error("duplicate connectivity setting: " + std::string(name));
+        result = &pair.at(1);
     }
-    return nullptr;
+    return result;
 }
 void set_field(Value& values, std::string_view name, Value value) {
     auto& fields = std::get<Body>(values.data);
@@ -120,29 +118,16 @@ void set_field(Value& values, std::string_view name, Value value) {
     if (found == fields.end()) fields.push_back(std::move(entry));
     else *found = std::move(entry);
 }
-void set_group(Value& values, std::string_view name, Value value) {
-    auto& fields = std::get<Body>(values.data);
-    const auto found = std::ranges::find_if(fields, [&](const auto& entry) { return string(items(entry)[0]) == name; });
-    Value entry{"{sa{sv}}", Body{text(std::string(name)), std::move(value)}};
-    if (found == fields.end()) fields.push_back(std::move(entry));
-    else *found = std::move(entry);
-}
-void erase_group(Value& values, std::string_view name) {
-    std::erase_if(std::get<Body>(values.data), [&](const auto& entry) { return string(items(entry)[0]) == name; });
-}
-void settings_budget(const Value& value, std::size_t& nodes, std::size_t& bytes) {
+void settings_budget(const Value& value, std::size_t& nodes, std::size_t& bytes, unsigned depth = 0) {
     if (++nodes > 2048) throw std::runtime_error("connection settings exceed 2048 values");
+    if (depth > 32) throw std::runtime_error("connection settings exceed 32 container levels");
+    if (value.signature.empty() || value.signature.size() > 255) throw std::runtime_error("invalid connection settings signature");
     if (std::holds_alternative<dbus::FileDescriptor>(value.data)) throw std::runtime_error("connection settings contain a file descriptor");
     if (const auto* text = std::get_if<std::string>(&value.data)) {
         if (text->size() > 65536 - bytes) throw std::runtime_error("connection settings exceed 64 KiB");
         bytes += text->size();
     } else if (const auto* body = std::get_if<Body>(&value.data))
-        for (const auto& child : *body) settings_budget(child, nodes, bytes);
-}
-std::string certificate(const Value& values, std::string_view key) {
-    auto value = text_field(values, key, "ay");
-    if (value.starts_with("file://") && value.ends_with('\0')) return value.substr(7, value.size() - 8);
-    return {};
+        for (const auto& child : *body) settings_budget(child, nodes, bytes, depth + 1);
 }
 Profile read_profile(Object object, const Value& settings) {
     std::size_t nodes = 0, bytes = 0;
@@ -155,95 +140,7 @@ Profile read_profile(Object object, const Value& settings) {
     profile.uuid = text_field(*connection, "uuid");
     profile.type = text_field(*connection, "type");
     if (profile.uuid.empty()) throw std::runtime_error("connection settings lack a UUID");
-    if (profile.type != "802-11-wireless") return profile;
-    const auto* radio = group(settings, "802-11-wireless");
-    if (!radio) throw std::runtime_error("wireless connection lacks wireless settings");
-    WifiSettings wifi;
-    wifi.name = profile.name; wifi.ssid = text_field(*radio, "ssid", "ay");
-    if (wifi.ssid.size() > 32) throw std::runtime_error("wireless SSID exceeds 32 bytes");
-    wifi.hidden = bool_field(*radio, "hidden");
-    const auto* autoconnect = field(*connection, "autoconnect", "b");
-    wifi.autoconnect = !autoconnect || std::get<bool>(autoconnect->data);
-    if (const auto* security = group(settings, "802-11-wireless-security"))
-        wifi.security = text_field(*security, "key-mgmt");
-    if (const auto* eap = group(settings, "802-1x")) {
-        const auto methods = string_fields(*eap, "eap");
-        if (!methods.empty()) wifi.eap = methods.front();
-        wifi.identity = text_field(*eap, "identity");
-        wifi.anonymous_identity = text_field(*eap, "anonymous-identity");
-        wifi.domain = text_field(*eap, "domain-suffix-match");
-        wifi.inner = text_field(*eap, "phase2-auth");
-        wifi.ca_certificate = certificate(*eap, "ca-cert");
-        wifi.client_certificate = certificate(*eap, "client-cert");
-        wifi.private_key = certificate(*eap, "private-key");
-    }
-    profile.wifi = std::move(wifi);
     return profile;
-}
-Value wifi_settings(const WifiSettings& wifi, const Value* previous = nullptr) {
-    if (wifi.ssid.empty() || wifi.ssid.size() > 32) throw std::runtime_error("SSID requires 1–32 bytes");
-    for (const auto* value : {&wifi.name, &wifi.security, &wifi.password, &wifi.eap, &wifi.identity,
-        &wifi.anonymous_identity, &wifi.domain, &wifi.inner, &wifi.ca_certificate, &wifi.client_certificate, &wifi.private_key})
-        bounded_text(*value);
-    Value result = previous ? *previous : Value{"a{sa{sv}}", Body{}};
-    Value connection = previous && group(*previous, "connection") ? *group(*previous, "connection") : dictionary({});
-    set_field(connection, "id", text(wifi.name.empty() ? "Wi-Fi" : wifi.name));
-    set_field(connection, "type", text("802-11-wireless"));
-    set_field(connection, "autoconnect", {"b", wifi.autoconnect});
-    if (!previous) {
-        set_field(connection, "uuid", text(uuid()));
-        std::array<char, 16384> buffer{};
-        passwd user{}, *found = nullptr;
-        if (getpwuid_r(getuid(), &user, buffer.data(), buffer.size(), &found) || !found)
-            throw std::runtime_error("cannot determine the desktop account");
-        set_field(connection, "permissions", strings({"user:" + std::string(user.pw_name) + ":"}));
-        set_group(result, "ipv4", dictionary({{"method", text("auto")}}));
-        set_group(result, "ipv6", dictionary({{"method", text("auto")}}));
-    }
-    set_group(result, "connection", std::move(connection));
-    Value radio = previous && group(*previous, "802-11-wireless") ? *group(*previous, "802-11-wireless") : dictionary({});
-    set_field(radio, "ssid", text(wifi.ssid, "ay"));
-    set_field(radio, "mode", text("infrastructure"));
-    set_field(radio, "hidden", {"b", wifi.hidden});
-    set_group(result, "802-11-wireless", std::move(radio));
-    erase_group(result, "802-11-wireless-security"); erase_group(result, "802-1x");
-    if (wifi.security == "open") return result;
-    auto security = dictionary({{"key-mgmt", text(wifi.security)}});
-    if (wifi.security == "wpa-psk" || wifi.security == "sae") {
-        const bool hex = wifi.password.size() == 64 && std::ranges::all_of(wifi.password,
-            [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); });
-        if (!wifi.password.empty() && !(wifi.security == "wpa-psk" && hex) &&
-            (wifi.password.size() < (wifi.security == "sae" ? 1u : 8u) || wifi.password.size() > 63))
-            throw std::runtime_error("invalid personal Wi-Fi password");
-        if (!wifi.password.empty()) set_field(security, "psk", text(wifi.password));
-        set_field(security, "psk-flags", number(0));
-    } else if (wifi.security == "wpa-eap") {
-        if (wifi.eap != "peap" && wifi.eap != "ttls" && wifi.eap != "tls") throw std::runtime_error("unsupported EAP method");
-        if (wifi.identity.empty() || wifi.domain.empty()) throw std::runtime_error("EAP identity and server domain are required");
-        auto eap = dictionary({{"eap", strings({wifi.eap})}, {"identity", text(wifi.identity)},
-            {"domain-suffix-match", text(wifi.domain)}, {"anonymous-identity", text(wifi.anonymous_identity)}});
-        const auto add_certificate = [&](const char* key, const std::string& path) {
-            if (path.empty() || path.front() != '/') throw std::runtime_error("certificate paths must be absolute");
-            set_field(eap, key, text("file://" + path + '\0', "ay"));
-        };
-        if (wifi.ca_certificate.empty()) set_field(eap, "system-ca-certs", {"b", true});
-        else add_certificate("ca-cert", wifi.ca_certificate);
-        const char* password = "password";
-        if (wifi.eap == "tls") {
-            add_certificate("client-cert", wifi.client_certificate);
-            add_certificate("private-key", wifi.private_key);
-            password = "private-key-password";
-        } else {
-            if (wifi.inner != "pap" && wifi.inner != "mschapv2" && wifi.inner != "chap" && wifi.inner != "mschap" && wifi.inner != "gtc")
-                throw std::runtime_error("unsupported inner authentication method");
-            set_field(eap, "phase2-auth", text(wifi.inner));
-        }
-        if (!wifi.password.empty()) set_field(eap, password, text(wifi.password));
-        set_field(eap, std::string(password) + "-flags", number(0));
-        set_group(result, "802-1x", std::move(eap));
-    } else if (wifi.security != "owe") throw std::runtime_error("unsupported Wi-Fi security");
-    set_group(result, "802-11-wireless-security", std::move(security));
-    return result;
 }
 
 using Ids = std::map<std::string, std::uint64_t>;
@@ -318,15 +215,15 @@ struct Connection::State {
     std::vector<Pending> requests;
     std::vector<Result> results;
     std::vector<Discovery> discoveries;
-    std::uint64_t next_id = 0, generation = 0;
+    std::uint64_t last_id = 0, generation = 0;
     bool changed = false;
 
     State() { actions.reserve(operation_limit); results.reserve(operation_limit); requests.reserve(request_limit); discoveries.reserve(32); }
     Daemon& daemon(Service service) { return daemons[static_cast<std::size_t>(service)]; }
     ServiceStatus& service_status(Service service) { return service == Service::network ? data.network.status : data.bluetooth.status; }
-    std::uint64_t identity() {
-        if (next_id == UINT64_MAX) throw std::runtime_error("connectivity identities exhausted");
-        return ++next_id;
+    std::uint64_t allocate_id() {
+        if (last_id == UINT64_MAX) throw std::runtime_error("connectivity identities exhausted");
+        return ++last_id;
     }
     void invalidate(Service service) {
         auto& peer = daemon(service);
@@ -358,7 +255,7 @@ struct Connection::State {
                      (!action.uuid.empty() && old.uuid == action.uuid)))
                     throw std::runtime_error("connectivity interaction is still active");
         }
-        action.id = identity(); action.deadline = Clock::now() + 120s;
+        action.id = allocate_id(); action.deadline = Clock::now() + 120s;
         action.call = call(action.service, std::move(path), std::move(interface), std::move(member), std::move(arguments), true);
         const auto id = action.id;
         actions.push_back(std::move(action));
@@ -397,7 +294,6 @@ struct Connection::State {
         if (!release_remote) action.release = false;
         if (action.stage == Stage::waiting) result(action, outcome, true, error);
         if (action.stage == Stage::retiring) return;
-        // Retained calls and cleanup replies fence reuse of the interaction's target.
         action.stage = Stage::retiring; action.deadline = Clock::now() + 10s; changed = true;
         if (action.interactive()) {
             action.release = release_remote;
@@ -524,7 +420,7 @@ void Connection::State::read_objects(Service service, const Value& value) {
         if (!relevant || objects.contains(path)) continue;
         objects.emplace(path, &interfaces);
         const auto previous = resolve(peer.ids, path);
-        ids.emplace(path, previous ? previous : identity());
+        ids.emplace(path, previous ? previous : allocate_id());
     }
     if (service == Service::network) {
         Network next;
@@ -647,7 +543,6 @@ void Connection::State::read_next_profile() {
 }
 
 void Connection::State::reconcile_network() {
-    // Accepted reads started after the latest activation acknowledgment invalidated the epoch.
     for (std::size_t i = actions.size(); i-- > 0;) {
         const auto& action = actions[i];
         if (action.service != Service::network || !action.interactive() || action.stage == Stage::retiring) continue;
@@ -731,7 +626,6 @@ void Connection::State::event(const dbus::Event& event) {
             if (peer.owner.empty() || event.sender != peer.owner) continue;
             if (event.interface == object_manager && event.member == "InterfacesRemoved") {
                 signature(event.arguments, "oas");
-                // Object identities are retired immediately, including remove/readd in one read batch.
                 const auto& path = string(event.arguments[0]);
                 bool retired = false;
                 for (const auto& interface : items(event.arguments[1])) {
@@ -809,7 +703,6 @@ void Connection::State::event(const dbus::Event& event) {
     }
     const auto scan = std::ranges::find(discoveries, event.id, &Discovery::stop);
     if (scan != discoveries.end()) {
-        // Closing the bus releases discovery even when BlueZ cannot acknowledge StopDiscovery.
         if (!event.error.empty() && event.error_name != "org.bluez.Error.NotReady" && event.error_name != "org.bluez.Error.DoesNotExist")
             throw std::runtime_error("cannot release Bluetooth discovery: " + event.error);
         discoveries.erase(scan); changed = true; return;
@@ -994,7 +887,7 @@ void Connection::State::agent_method(const dbus::Event& event) {
     pending.call = event.id;
     Action* interaction = nullptr;
     auto& request = pending.request;
-    request.id = identity(); request.service = service;
+    request.id = allocate_id(); request.service = service;
     if (service == Service::network) {
         request.flags = static_cast<std::uint32_t>(std::get<std::uint64_t>(args[4].data));
         if (!(request.flags & 1)) {
@@ -1006,16 +899,22 @@ void Connection::State::agent_method(const dbus::Event& event) {
         if (const auto* connection = group(args[0], "connection")) {
             request.name = text_field(*connection, "id"); request.uuid = text_field(*connection, "uuid");
         }
+        if (const auto saved = profiles.find(pending.path); saved != profiles.end() && saved->second.profile.uuid != request.uuid)
+            throw std::runtime_error("credential request profile identity changed");
+        if (std::ranges::any_of(actions, [&](const auto& action) {
+            return action.service == service && action.stage == Stage::retiring && action.uuid == request.uuid;
+        })) {
+            require(bus.error(event.id, cancelled(service), "Activation is retiring"));
+            return;
+        }
         const auto found = std::ranges::find_if(actions, [&](const auto& action) {
             return action.service == service && action.interactive() && action.stage != Stage::retiring &&
                 !request.uuid.empty() && action.uuid == request.uuid &&
                 (action.profile.empty() || action.profile == pending.path);
         });
-        if (found == actions.end()) {
-            require(bus.error(event.id, "org.freedesktop.NetworkManager.SecretAgent.Error.NoSecrets", "Activation interaction has ended"));
-            return;
-        }
-        interaction = &*found;
+        if (found != actions.end()) interaction = &*found;
+        else if (request.uuid.empty() || pending.path.empty())
+            throw std::runtime_error("external credential request lacks connection identity");
         const auto* setting = group(args[0], request.setting);
         if (!setting) throw std::runtime_error("credential request lacks the requested setting");
         if (request.setting == "802-11-wireless-security") {
@@ -1031,16 +930,19 @@ void Connection::State::agent_method(const dbus::Event& event) {
         }
     } else {
         pending.path = string(args[0]);
+        if (std::ranges::any_of(actions, [&](const auto& action) {
+            return action.service == service && action.stage == Stage::retiring && action.object.path == pending.path;
+        })) {
+            require(bus.error(event.id, cancelled(service), "Bluetooth interaction is retiring"));
+            return;
+        }
         const auto found = std::ranges::find_if(actions, [&](const auto& action) {
             return action.service == service && action.interactive() && action.stage != Stage::retiring &&
                 action.object.path == pending.path;
         });
-        if (found == actions.end()) {
-            require(bus.error(event.id, "org.bluez.Error.Rejected", "Bluetooth interaction has ended"));
-            return;
-        }
-        interaction = &*found;
-        const auto& device = object(data.bluetooth.devices, peer.ids, interaction->object.id);
+        if (found != actions.end()) interaction = &*found;
+        const auto& device = object(data.bluetooth.devices, peer.ids, resolve(peer.ids, pending.path));
+        request.object = device.id;
         request.name = device.name;
         if (event.member == "RequestPinCode") request.kind = RequestKind::pin;
         else if (event.member == "RequestPasskey") request.kind = RequestKind::passkey;
@@ -1057,11 +959,11 @@ void Connection::State::agent_method(const dbus::Event& event) {
         }
         if (request.passkey > 999999 || request.entered > 6) throw std::runtime_error("invalid Bluetooth passkey");
     }
-    assert(interaction);
-    request.interaction = interaction->id; request.object = interaction->object.id;
-    pending.deadline = interaction->deadline;
+    request.interaction = interaction ? interaction->id : request.id;
+    if (interaction) request.object = interaction->object.id;
+    pending.deadline = interaction ? interaction->deadline : Clock::now() + 120s;
     const auto matches = [&](const Pending& old) {
-        return old.request.interaction == request.interaction && old.request.setting == request.setting;
+        return old.request.service == service && old.path == pending.path && old.request.setting == request.setting;
     };
     if (Clock::now() >= pending.deadline) {
         require(bus.error(event.id, cancelled(service), "Connectivity interaction expired"));
@@ -1071,7 +973,7 @@ void Connection::State::agent_method(const dbus::Event& event) {
         require(bus.error(event.id, cancelled(service), "Connectivity request limit reached"));
         return;
     }
-    if (service == Service::network) interaction->profile = pending.path;
+    if (service == Service::network && interaction) interaction->profile = pending.path;
     for (std::size_t i = requests.size(); i-- > 0;) {
         const auto& old = requests[i];
         if (matches(old)) retire(i);
@@ -1089,6 +991,8 @@ std::expected<void, std::string> Connection::agent(Service service, bool enabled
             for (std::size_t i = state.actions.size(); i-- > 0;)
                 if (state.actions[i].service == service && state.actions[i].interactive())
                     state.retire_action(i, ActionOutcome::cancelled, "Connectivity agent withdrawn", true);
+            for (std::size_t i = state.requests.size(); i-- > 0;)
+                if (state.requests[i].request.service == service) state.retire(i);
         }
         state.sync_agent(service);
     });
@@ -1158,6 +1062,16 @@ std::expected<std::uint64_t, std::string> Connection::scan(std::uint64_t id) {
         return state.submit({.object = device}, device.path, std::string(nm) + ".Device.Wireless", "RequestScan", {dictionary({})});
     });
 }
+std::expected<dbus::Value, std::string> Connection::profile_settings(std::uint64_t id) const {
+    return attempt([&] {
+        auto& state = *state_;
+        if (state.data.network.status.phase != Phase::ready) throw std::runtime_error("connectivity service is not ready");
+        const auto& profile = object(state.data.network.profiles, state.daemon(Service::network).ids, id);
+        const auto found = state.profiles.find(profile.path);
+        if (found == state.profiles.end() || found->second.profile.id != id) throw std::runtime_error("saved connection changed");
+        return found->second.settings;
+    });
+}
 std::expected<std::uint64_t, std::string> Connection::activate(std::uint64_t device_id, std::uint64_t profile_id, std::uint64_t ap_id) {
     return attempt([&] {
         auto& state = *state_; const auto& ids = state.daemon(Service::network).ids;
@@ -1166,42 +1080,56 @@ std::expected<std::uint64_t, std::string> Connection::activate(std::uint64_t dev
         std::string ap = "/";
         if (ap_id) {
             const auto& offered = object(state.data.network.access_points, ids, ap_id);
-            if (!std::ranges::contains(device.access_points, ap_id) || !profile.wifi || profile.wifi->ssid != offered.ssid)
-                throw std::runtime_error("access point does not match the device and profile");
+            if (!std::ranges::contains(device.access_points, ap_id))
+                throw std::runtime_error("access point does not belong to the device");
             ap = offered.path;
         }
         return state.submit({.kind = State::Kind::activate, .object = device, .profile = profile.path, .uuid = profile.uuid},
             nm_path, nm, "ActivateConnection", {text(profile.path, "o"), text(device.path, "o"), text(ap, "o")});
     });
 }
-std::expected<std::uint64_t, std::string> Connection::connect_wifi(std::uint64_t device_id, const WifiSettings& wifi, std::uint64_t ap_id) {
+std::expected<std::uint64_t, std::string> Connection::add_and_activate(std::uint64_t device_id, const Value& settings,
+    const Value& options, std::uint64_t ap_id) {
     return attempt([&] {
-        auto settings = wifi_settings(wifi);
-        const auto profile_uuid = text_field(*group(settings, "connection"), "uuid");
+        if (settings.signature != "a{sa{sv}}" || options.signature != "a{sv}")
+            throw std::runtime_error("expected NetworkManager settings and activation options");
+        std::size_t nodes = 0, bytes = 0;
+        settings_budget(settings, nodes, bytes);
+        settings_budget(options, nodes, bytes);
+        const auto* connection = group(settings, "connection");
+        if (!connection) throw std::runtime_error("activation requires an explicit connection UUID");
+        const auto profile_uuid = text_field(*connection, "uuid");
+        if (profile_uuid.empty()) throw std::runtime_error("activation requires an explicit connection UUID");
+        const auto persist = text_field(options, "persist");
+        if (persist != "disk" && persist != "memory" && persist != "volatile")
+            throw std::runtime_error("persist must be disk, memory or volatile");
+        const auto bind = text_field(options, "bind-activation");
+        if (bind != "none" && bind != "dbus-client")
+            throw std::runtime_error("bind-activation must be none or dbus-client");
         auto& state = *state_; const auto& ids = state.daemon(Service::network).ids;
         const auto& device = object(state.data.network.devices, ids, device_id);
-        if (device.type != 2) throw std::runtime_error("device is not a Wi-Fi adapter");
         std::string ap = "/";
         if (ap_id) {
             const auto& offered = object(state.data.network.access_points, ids, ap_id);
-            if (!std::ranges::contains(device.access_points, ap_id) || offered.ssid != wifi.ssid)
-                throw std::runtime_error("access point does not match the device and SSID");
+            if (!std::ranges::contains(device.access_points, ap_id))
+                throw std::runtime_error("access point does not belong to the device");
             ap = offered.path;
         }
         return state.submit({.kind = State::Kind::create, .object = device, .uuid = profile_uuid}, nm_path, nm, "AddAndActivateConnection2",
-            {std::move(settings), text(device.path, "o"), text(ap, "o"), dictionary({{"persist", text("disk")}})});
+            {settings, text(device.path, "o"), text(ap, "o"), options});
     });
 }
-std::expected<std::uint64_t, std::string> Connection::update_wifi(std::uint64_t id, const WifiSettings& wifi) {
+std::expected<std::uint64_t, std::string> Connection::update_profile(std::uint64_t id, const Value& settings, std::uint32_t flags) {
     return attempt([&] {
+        if (settings.signature != "a{sa{sv}}") throw std::runtime_error("expected NetworkManager settings");
+        std::size_t nodes = 0, bytes = 0;
+        settings_budget(settings, nodes, bytes);
         auto& state = *state_;
         const auto& profile = object(state.data.network.profiles, state.daemon(Service::network).ids, id);
-        if (!profile.wifi) throw std::runtime_error("profile is not a Wi-Fi connection");
         const auto found = state.profiles.find(profile.path);
         if (found == state.profiles.end() || found->second.profile.id != id) throw std::runtime_error("saved connection changed");
-        auto settings = wifi_settings(wifi, &found->second.settings);
         return state.submit({.kind = State::Kind::update, .object = profile}, profile.path, std::string(nm) + ".Settings.Connection", "Update2",
-            {std::move(settings), number(1), dictionary({})});
+            {settings, number(flags), dictionary({})});
     });
 }
 std::expected<std::uint64_t, std::string> Connection::deactivate(std::uint64_t id) {

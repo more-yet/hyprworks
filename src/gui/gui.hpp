@@ -28,9 +28,7 @@
 #include "cursor-shape-v1-client.h"
 #include "text-input-unstable-v3-client.h"
 #include "hyprland-focus-grab-v1-client.h"
-#ifdef HYPRWORKS_HAS_PORTAL
 #include "hyprland-input-capture-v1-client.h"
-#endif
 
 namespace hyprworks::lua {
 
@@ -109,6 +107,7 @@ struct Surface {
     Gui* const gui;
     const std::uint64_t id;
     std::uint64_t revision = 0, parent = 0;
+    std::uint64_t accessible_change = 1;
     wl_surface* native = nullptr;
     xdg_surface* xdg = nullptr;
     xdg_toplevel* toplevel = nullptr;
@@ -203,22 +202,10 @@ struct ClipboardFormat {
 };
 
 struct ControlledSelection {
-    struct Collection {
-        std::vector<ClipboardFormat> formats;
-        std::size_t bytes = 0;
-    };
     ext_data_control_source_v1* source = nullptr;
     Offer* offer = nullptr;
     std::vector<ClipboardFormat> formats;
-    std::optional<Collection> collection;
     std::uint64_t revision = 0;
-};
-struct ClipboardEntry {
-    std::uint64_t id;
-    std::uint32_t seat;
-    bool primary;
-    std::vector<ClipboardFormat> formats;
-    std::size_t bytes;
 };
 
 struct Seat {
@@ -282,27 +269,20 @@ struct Input {
 struct Transfer {
     int fd = -1, callback = -2;
     std::shared_ptr<const ClipboardPayload> source;
-    std::unique_ptr<host::FileWriter> destination;
+    std::unique_ptr<host::AtomicFileWriter> destination;
     std::string data, error;
     std::size_t offset = 0, limit = 1024 * 1024;
     std::uint64_t surface = 0, revision = 0, edit_revision = 0;
     int element = -1;
     std::chrono::steady_clock::time_point deadline;
-    std::uint32_t history_seat = 0;
-    std::uint64_t history_revision = 0;
-    bool primary = false;
     std::unique_ptr<Offer> drop;
 };
 
 struct Clipboard {
-    const std::string marker;
-    bool active = false, pending = false, history = false, persist = false;
+    bool active = false, pending = false;
     int callback = -2;
-    std::vector<ClipboardEntry> entries;
     std::vector<Transfer> transfers;
-    std::uint64_t next_id = 0;
-    std::size_t bytes = 0, wait_offset = 0, wait_count = 0;
-    Clipboard();
+    std::size_t wait_offset = 0, wait_count = 0;
     void prepare(WaitSet& wait);
     void read(const WaitSet& wait);
     void close(lua_State* lua);
@@ -334,11 +314,10 @@ struct Gui {
     PangoContext* text_context = nullptr;
     std::array<std::unique_ptr<Surface>, 32> surfaces;
     std::unique_ptr<WindowCatalog> windows;
-#ifdef HYPRWORKS_HAS_PORTAL
     std::unique_ptr<struct Portal> portal;
+    std::unique_ptr<struct Accessibility> accessibility;
     hyprland_input_capture_manager_v1* input_capture_manager = nullptr;
     std::uint32_t input_capture_manager_name = 0;
-#endif
     ext_image_copy_capture_manager_v1* capture_manager = nullptr;
     ext_output_image_capture_source_manager_v1* output_capture_manager = nullptr;
     hyprland_workspace_image_capture_source_manager_v1* workspace_capture_manager = nullptr;
@@ -358,6 +337,7 @@ struct Gui {
     std::array<Input, 256> events;
     std::size_t event_count = 0, buffer_bytes = 0, wait_offset = static_cast<std::size_t>(-1);
     std::uint64_t next_surface = 0;
+    std::uint32_t protocols = 0;
     bool read_prepared = false, outputs_pending = true, focus_pending = false, stopping = false;
     const char* error = nullptr;
     int on_outputs = -2;
@@ -376,6 +356,8 @@ void prepare_gui(Gui& gui, WaitSet& wait);
 void read_gui(Gui& gui, const WaitSet& wait);
 int dispatch_gui(Gui& gui);
 void close_gui(Gui& gui) noexcept;
+void begin_gui_shutdown(Gui& gui);
+bool advance_gui_shutdown(Gui& gui);
 
 template<class Function>
 void protocol(Gui& gui, Function&& function) noexcept {

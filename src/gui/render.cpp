@@ -299,6 +299,7 @@ void damage(Surface& surface, Box box) {
 }
 
 void invalidate_element(Surface& surface, int index, Damage change) {
+    ++surface.accessible_change;
     if (index < 0 || change == unchanged) return;
     auto& target = surface.elements[static_cast<std::size_t>(index)];
     if (change == shaping_changed) target.text_dirty = true;
@@ -313,6 +314,7 @@ void invalidate_element(Surface& surface, int index, Damage change) {
 }
 
 void dirty(Surface& surface) {
+    ++surface.accessible_change;
     surface.dirty = surface.layout_dirty = true;
     for (auto& element : surface.elements)
         element.measure_dirty = true;
@@ -519,10 +521,8 @@ void render(Surface& surface) {
         buffer = replacement.get(); gui.buffers.push_back(std::move(replacement));
     }
     const auto repaired = paint_buffer(surface, *buffer);
-    if (surface.viewport) {
-        wl_surface_set_buffer_scale(surface.native, 1);
-        wp_viewport_set_destination(surface.viewport, surface.width, surface.height);
-    } else wl_surface_set_buffer_scale(surface.native, static_cast<int>(surface.scale));
+    wl_surface_set_buffer_scale(surface.native, 1);
+    wp_viewport_set_destination(surface.viewport, surface.width, surface.height);
     if (surface.xdg) xdg_surface_set_window_geometry(surface.xdg, 0, 0, surface.width, surface.height);
     surface.frame = wl_surface_frame(surface.native);
     if (!surface.frame) throw std::runtime_error("cannot create frame callback");

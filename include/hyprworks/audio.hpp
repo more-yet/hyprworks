@@ -21,12 +21,12 @@ enum class DeviceState { unknown, running, idle, suspended };
 
 struct Channel {
     std::string position;
-    /// Per-channel volume, with 1.0 representing PA_VOLUME_NORM.
     double volume = 0;
     bool operator==(const Channel&) const = default;
 };
 
 struct Device {
+    std::uint64_t id = 0;
     std::string name, description, icon_name;
     std::uint32_t index = 0;
     DeviceState state = DeviceState::unknown;
@@ -62,7 +62,6 @@ struct Update {
     std::optional<ActionResult> result;
 };
 
-// Single-threaded; dispatch prepared readiness before mutating the connection.
 class AudioConnection {
 public:
     AudioConnection();
@@ -73,9 +72,9 @@ public:
     std::expected<void, std::string> start(const std::string& server = {});
     std::optional<ActionResult> stop() noexcept;
     std::expected<void, std::string> refresh();
-    std::expected<std::uint64_t, std::string> set_volume(Direction direction, std::string_view name, std::span<const double> volumes);
-    std::expected<std::uint64_t, std::string> set_mute(Direction direction, std::string_view name, bool mute);
-    std::expected<std::uint64_t, std::string> set_default(Direction direction, std::string_view name);
+    std::expected<std::uint64_t, std::string> set_volume(Direction direction, std::uint64_t id, std::span<const double> volumes);
+    std::expected<std::uint64_t, std::string> set_mute(Direction direction, std::uint64_t id, bool mute);
+    std::expected<std::uint64_t, std::string> set_default(Direction direction, std::uint64_t id);
     WaitSet prepare_wait();
     Update dispatch(const WaitSet& ready);
     const Status& status() const noexcept;

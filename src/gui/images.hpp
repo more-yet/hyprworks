@@ -40,7 +40,9 @@ struct Images {
     std::atomic<std::size_t> bytes{0};
     std::thread decode_thread;
     std::atomic<bool> stopping{false};
+    std::atomic<bool> stopped{true};
     void start(int wake);
+    void request_stop();
     void stop();
     bool submit(const std::shared_ptr<Image>& image);
     ~Images();

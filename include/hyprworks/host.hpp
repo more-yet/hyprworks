@@ -34,6 +34,7 @@ struct ProcessOptions {
     std::chrono::milliseconds timeout{};
     std::size_t output_limit = 0;
     std::size_t input_limit = 65536;
+    bool terminate_on_io_error = true;
     std::string stdin_file, stdout_file, stderr_file;
     std::vector<std::pair<std::string, std::string>> environment;
     struct Terminal { unsigned short rows = 24, columns = 80; bool raw = false, echo = true; };
@@ -64,7 +65,7 @@ public:
     Process(const Process&) = delete;
     Process& operator=(const Process&) = delete;
     std::expected<void, std::string> start(std::span<const std::string> arguments, const ProcessOptions& options);
-    void cancel() noexcept;
+    std::expected<void, std::string> cancel();
     bool running() const noexcept;
     std::expected<std::size_t, std::string> write(std::string_view data);
     std::expected<void, std::string> close_input();
@@ -74,6 +75,8 @@ public:
     std::size_t queued() const noexcept;
     std::size_t input_discarded() const noexcept;
     std::string_view output(bool stderr_stream) const noexcept;
+    std::uint64_t output_offset(bool stderr_stream) const noexcept;
+    std::string_view error() const noexcept;
     const std::optional<ProcessResult>& result() const noexcept;
     ProcessWait prepare_wait();
     bool dispatch(const ProcessWait& ready);
@@ -100,12 +103,12 @@ private:
 };
 std::expected<void, std::string> copy_file(const std::string& source, const std::string& destination, std::size_t limit);
 
-class FileWriter {
+class AtomicFileWriter {
 public:
-    explicit FileWriter(const std::string& path);
-    ~FileWriter();
-    FileWriter(const FileWriter&) = delete;
-    FileWriter& operator=(const FileWriter&) = delete;
+    explicit AtomicFileWriter(const std::string& path);
+    ~AtomicFileWriter();
+    AtomicFileWriter(const AtomicFileWriter&) = delete;
+    AtomicFileWriter& operator=(const AtomicFileWriter&) = delete;
     void append(std::string_view bytes);
     void commit(bool replace);
 private:

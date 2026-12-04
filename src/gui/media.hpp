@@ -9,9 +9,7 @@
 #include <mutex>
 #include <thread>
 #include <lua.hpp>
-#ifdef HYPRWORKS_HAS_DBUS
 #include <hyprworks/dbus.hpp>
-#endif
 
 namespace hyprworks::lua {
 
@@ -32,7 +30,7 @@ struct ImageLoadBinding {
 };
 
 struct MediaJob {
-    enum class Kind { png, encoded_png, video };
+    enum class Kind { png, encoded_png, copied_png, video };
     struct Frame {
         std::shared_ptr<Image> image;
         std::int64_t timestamp = 0;
@@ -41,19 +39,17 @@ struct MediaJob {
     };
     Kind kind;
     std::string path, error;
-#ifdef HYPRWORKS_HAS_DBUS
     dbus::FileDescriptor encoded;
-#endif
     std::atomic<bool> cancelled{false}, done{false};
     std::atomic<std::uint64_t> bytes{0}, frames{0};
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<Frame> queue;
-    std::thread worker;
+    std::thread thread;
     std::chrono::steady_clock::time_point started;
     std::int64_t finish_timestamp = 0;
     bool finishing = false;
-    MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_ptr<Image> image = {});
+    MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_ptr<Image> image = {}, dbus::FileDescriptor input = {});
     ~MediaJob();
     bool submit(std::shared_ptr<Image> image);
     void finish();
@@ -69,7 +65,7 @@ struct MediaFileBinding {
     std::uint64_t generation = 0, dropped = 0;
     std::string error;
     bool closed = false;
-    MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image = {});
+    MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image = {}, dbus::FileDescriptor input = {});
     ~MediaFileBinding();
     void stop();
     void close();

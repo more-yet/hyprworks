@@ -348,7 +348,6 @@ struct Connection::State {
             if (const auto* error = sd_bus_message_get_error(message)) {
                 event.error_name = error->name;
                 event.error = error->message ? error->message : error->name;
-                // A timed-out ownership operation has an uncertain result.
                 if (sd_bus_error_has_name(error, SD_BUS_ERROR_NO_REPLY) || sd_bus_error_has_name(error, SD_BUS_ERROR_TIMEOUT) ||
                     sd_bus_error_has_name(error, SD_BUS_ERROR_DISCONNECTED))
                     throw std::runtime_error(event.error_name + ": " + event.error);

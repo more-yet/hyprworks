@@ -78,7 +78,7 @@ void read_document(PrintJob& job, const PrintJob::Document& document, auto write
 
 void print(PrintJob& job, const PrintJob::Options& options) {
     if (!options.destination.empty()) {
-        host::FileWriter writer(options.destination);
+        host::AtomicFileWriter writer(options.destination);
         read_document(job, *options.document, [&](std::string_view bytes) { writer.append(bytes); });
         job.check();
         writer.commit(false);
@@ -140,7 +140,7 @@ PrintJob::Document::Document(dbus::FileDescriptor fd) : fd(std::move(fd)) {
 
 PrintJob::PrintJob(std::uint64_t token, int wake, Options options)
     : token(token), deadline(Clock::now() + std::chrono::seconds(30)) {
-    worker = std::thread([this, wake, options = std::move(options)] {
+    thread = std::thread([this, wake, options = std::move(options)] {
         try {
             if (options.document) print(*this, options);
             else {
@@ -157,7 +157,7 @@ PrintJob::PrintJob(std::uint64_t token, int wake, Options options)
 
 PrintJob::~PrintJob() {
     cancelled = true;
-    if (worker.joinable()) worker.join();
+    if (thread.joinable()) thread.join();
 }
 
 void PrintJob::check() const {

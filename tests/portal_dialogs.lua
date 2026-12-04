@@ -88,7 +88,6 @@ task = coroutine.create(function()
     application(frontend, request, function(event) result = success(event) end)
     barrier(frontend)
     local original = assert(dialogs(ui)[1])
-    -- A replacement UI recovers the same request; the old connection loses authority.
     local old_ui = ui
     assert(old_ui:release_name("org.hyprworks.PortalUI"))
     ui = connect("org.hyprworks.PortalUI")
@@ -131,7 +130,6 @@ task = coroutine.create(function()
     assert(result[1] == 0)
     assert(#dialogs(ui) == 0)
 
-    -- Caller disappearance retires its request exports as well as retained data.
     application(frontend, request, function() error("departed caller received a reply") end)
     barrier(frontend)
     local abandoned = assert(dialogs(ui)[1])
@@ -155,7 +153,6 @@ task = coroutine.create(function()
     assert(call(ui, control, "NotificationAction", "tus", {replacement.id.value, 0, ""}).error)
     assert(#dialogs(ui) == 0)
 
-    -- Invalid file decisions preserve the pending transaction; cancellation retires it.
     local files = "org.freedesktop.impl.portal.FileChooser"
     local function open_files(member, options)
         result = nil
@@ -201,7 +198,6 @@ task = coroutine.create(function()
     document:close()
     repeat hw.timer(20, function() resume() end); coroutine.yield() until result
     assert(result[1] == 0 and assert(hw.read_file(printed, 1024)):find("portal descriptor fixture", 1, true))
-    -- The prepared authorization is consumed, even when a caller repeats its token.
     document = assert(hw.dbus_fd(0))
     result = nil
     send(frontend, printing, "Print", "osssha{sv}",
@@ -226,7 +222,6 @@ task = coroutine.create(function()
         assert(result[1] == 0 or (attempt ~= 1 and result[1] == 1))
     end
 
-    -- Session and request closure release shortcut proxies and consent state.
     local shortcuts = "org.freedesktop.impl.portal.GlobalShortcuts"
     local session_path = path .. "/session/dialogs/test"
     success(call(frontend, shortcuts, "CreateSession", "oosa{sv}", {request, session_path, "org.hyprworks.Test", {}}))

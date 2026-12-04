@@ -1,6 +1,7 @@
 #include "../runtime/invocation.hpp"
 #include "gui.hpp"
 #include "media.hpp"
+#include "screenshots.hpp"
 #include <hyprworks/host.hpp>
 #include <algorithm>
 #include <array>
@@ -10,13 +11,11 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
-#ifdef HYPRWORKS_HAS_RECORDING
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
 }
-#endif
 
 namespace hyprworks::lua {
 namespace {
@@ -28,7 +27,7 @@ constexpr std::uint64_t png_limit = 128 * 1024 * 1024, video_limit = UINT64_C(8)
 
 struct Output {
     MediaJob& job;
-    std::optional<host::FileWriter> writer;
+    std::optional<host::AtomicFileWriter> writer;
     int fd = -1;
     explicit Output(MediaJob& job) : job(job) {
         if (job.kind == MediaJob::Kind::encoded_png) {
@@ -55,7 +54,6 @@ struct Output {
     void commit() {
         if (job.cancelled) throw std::runtime_error("media operation cancelled");
         if (writer) writer->commit(false);
-#ifdef HYPRWORKS_HAS_DBUS
         else {
             if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
                 throw std::system_error(errno, std::generic_category(), "seal encoded image");
@@ -63,7 +61,6 @@ struct Output {
             if (!descriptor) throw std::runtime_error(descriptor.error());
             job.encoded = std::move(*descriptor);
         }
-#endif
     }
 };
 
@@ -84,7 +81,6 @@ void save_png(MediaJob& job, const MediaJob::Frame& frame) {
     output.commit(); job.frames = 1;
 }
 
-#ifdef HYPRWORKS_HAS_RECORDING
 void video_check(int result) {
     if (result >= 0) return;
     std::array<char, AV_ERROR_MAX_STRING_SIZE> text{};
@@ -203,7 +199,6 @@ void record_video(MediaJob& job, int fps) {
     }
     video.finish();
 }
-#endif
 
 const std::shared_ptr<Image>& checked_image(lua_State* lua, int index) {
     return *static_cast<std::shared_ptr<Image>*>(luaL_checkudata(lua, index, image_type));
@@ -282,7 +277,6 @@ int image_save(lua_State* lua) {
     return open_active(lua, slot, binding, media_type, &binding->callback, 3);
 }
 
-#ifdef HYPRWORKS_HAS_DBUS
 int image_encode(lua_State* lua) {
     const auto& source = checked_image(lua, 1);
     luaL_checktype(lua, 2, LUA_TFUNCTION);
@@ -291,7 +285,24 @@ int image_encode(lua_State* lua) {
     auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::encoded_png, std::string{}, 0, source);
     return open_active(lua, slot, binding, media_type, &binding->callback);
 }
-#endif
+
+int png_size(lua_State* lua) {
+    lua_pushinteger(lua, static_cast<lua_Integer>(sealed_png_size(read_descriptor(lua, 1))));
+    return 1;
+}
+
+int save_png_descriptor(lua_State* lua) {
+    std::size_t length;
+    const auto* path = check_string(lua, 2, &length);
+    luaL_argcheck(lua, length && length <= 4096 && !std::string_view(path, length).contains('\0'), 2, "invalid image destination");
+    luaL_checktype(lua, 3, LUA_TFUNCTION);
+    const auto input = read_descriptor(lua, 1);
+    sealed_png_size(input);
+    auto& gui = gui_state(lua);
+    auto& slot = media_slot(gui);
+    auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::copied_png, std::string(path, length), 0, nullptr, input);
+    return open_active(lua, slot, binding, media_type, &binding->callback, 3);
+}
 
 int image_crop(lua_State* lua) {
     const auto& source = checked_image(lua, 1);
@@ -354,7 +365,6 @@ int compose_images(lua_State* lua) {
     return protected_call(lua, [&](lua_State* lua) { return push_image(lua, image); }, 1);
 }
 
-#ifdef HYPRWORKS_HAS_RECORDING
 int recording_open(lua_State* lua) {
     luaL_checktype(lua, 1, LUA_TTABLE); luaL_checktype(lua, 2, LUA_TFUNCTION);
     auto& gui = gui_state(lua);
@@ -390,7 +400,6 @@ int recording_open(lua_State* lua) {
     binding->capture = std::move(capture);
     return open_active(lua, slot, binding, media_type, &binding->callback);
 }
-#endif
 
 }
 
@@ -411,24 +420,36 @@ void ImageLoadBinding::close() {
     image.reset();
 }
 
-MediaJob::MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_ptr<Image> image)
+MediaJob::MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_ptr<Image> image, dbus::FileDescriptor input)
     : kind(kind), path(std::move(path)), started(Clock::now()) {
-    assert(kind == Kind::video || image);
+    assert(kind == Kind::video || kind == Kind::copied_png || image);
     Frame initial;
     if (image) {
         initial.pixels = cairo_image_surface_get_data(image->surface);
         initial.stride = cairo_image_surface_get_stride(image->surface);
         initial.image = std::move(image);
     }
-    worker = std::thread([this, wake, fps, initial = std::move(initial)] {
+    thread = std::thread([this, wake, fps, initial = std::move(initial), input = std::move(input)] {
         try {
-            if (this->kind != Kind::video) save_png(*this, initial);
-#ifdef HYPRWORKS_HAS_RECORDING
+            if (this->kind == Kind::copied_png) {
+                const auto size = sealed_png_size(input);
+                host::AtomicFileWriter writer(this->path);
+                std::array<char, 65536> buffer;
+                std::uint64_t offset = 0;
+                while (offset < size) {
+                    if (cancelled) throw std::runtime_error("screenshot cancelled");
+                    const auto count = pread(input.get(), buffer.data(), std::min<std::uint64_t>(buffer.size(), size - offset),
+                        static_cast<off_t>(offset));
+                    if (count < 0 && errno == EINTR) continue;
+                    if (count <= 0) throw std::runtime_error("cannot read screenshot extent");
+                    writer.append({buffer.data(), static_cast<std::size_t>(count)});
+                    offset += static_cast<std::uint64_t>(count);
+                }
+                if (cancelled) throw std::runtime_error("screenshot cancelled");
+                writer.commit(false);
+                bytes = size;
+            } else if (this->kind != Kind::video) save_png(*this, initial);
             else record_video(*this, fps);
-#else
-            (void)fps;
-            if (this->kind == Kind::video) throw std::runtime_error("recording support is disabled");
-#endif
         } catch (const std::exception& failure) { if (error.empty()) error = failure.what(); }
         {
             std::lock_guard lock(mutex);
@@ -440,7 +461,7 @@ MediaJob::MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_p
         do { written = write(wake, &one, sizeof(one)); } while (written < 0 && errno == EINTR);
     });
 }
-MediaJob::~MediaJob() { cancel(); if (worker.joinable()) worker.join(); }
+MediaJob::~MediaJob() { cancel(); if (thread.joinable()) thread.join(); }
 bool MediaJob::submit(std::shared_ptr<Image> image) {
     std::lock_guard lock(mutex);
     if (finishing || cancelled || done || queue.size() == 2) return false;
@@ -458,8 +479,9 @@ void MediaJob::finish() {
 }
 void MediaJob::cancel() { std::lock_guard lock(mutex); cancelled = true; changed.notify_one(); }
 
-MediaFileBinding::MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image)
-    : gui(gui), job(kind, std::move(path), gui.owner.wake_fd, fps, std::move(image)) {}
+MediaFileBinding::MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image,
+    dbus::FileDescriptor input)
+    : gui(gui), job(kind, std::move(path), gui.owner.wake_fd, fps, std::move(image), std::move(input)) {}
 
 MediaFileBinding::~MediaFileBinding() = default;
 
@@ -479,10 +501,10 @@ void MediaFileBinding::close() {
 
 void prepare_media(Gui& gui, WaitSet& wait) {
     for (const auto& binding : gui.image_loads)
-        if (binding && binding->image->ready()) wait.due(Clock::time_point::min());
+        if (binding && binding->image->ready()) wait.include_deadline(Clock::time_point::min());
     for (const auto& binding : gui.media) if (binding) {
-        if (binding->job.done.load(std::memory_order_acquire)) wait.due(Clock::time_point::min());
-        else wait.due(binding->job.started + std::chrono::hours(4));
+        if (binding->job.done.load(std::memory_order_acquire)) wait.include_deadline(Clock::time_point::min());
+        else wait.include_deadline(binding->job.started + std::chrono::hours(4));
     }
 }
 
@@ -505,7 +527,7 @@ int dispatch_media(Gui& gui) {
             }
         }
         if (!job.done.load(std::memory_order_acquire)) continue;
-        job.worker.join();
+        job.thread.join();
         slot.reset();
         binding->capture.reset();
         if (dispatch_callback(gui.owner.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
@@ -515,15 +537,11 @@ int dispatch_media(Gui& gui) {
             lua_pushboolean(lua, job.error.empty() && binding->error.empty()); lua_setfield(lua, -2, "success");
             identifier(lua, job.bytes.load()); lua_setfield(lua, -2, "bytes");
             identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");
-#ifdef HYPRWORKS_HAS_DBUS
             if (job.encoded.get() >= 0) { push_descriptor(lua, job.encoded); lua_setfield(lua, -2, "fd"); }
-#endif
             return 1;
         }) < 0) return -1;
         unref(gui.owner.lua, binding->callback); unref(gui.owner.lua, binding->handle);
-#ifdef HYPRWORKS_HAS_DBUS
         job.encoded = {};
-#endif
     }
     for (auto& slot : std::span(gui.image_loads)) {
         auto binding = slot;
@@ -548,23 +566,28 @@ int dispatch_media(Gui& gui) {
 
 void close_media(Gui& gui) {
     for (auto binding : std::span(gui.image_loads)) if (binding) binding->close();
-    for (auto& binding : gui.media) if (binding) binding->close();
     for (auto& binding : gui.media) if (binding) {
-        if (binding->job.worker.joinable()) binding->job.worker.join();
+        const bool report = !binding->closed;
+        binding->close();
+        if (binding->job.thread.joinable()) binding->job.thread.join();
+        const auto& error = binding->error.empty() ? binding->job.error : binding->error;
+        if (report && !error.empty()) {
+            std::fprintf(stderr, "Media shutdown (%s): %s\n", binding->job.path.c_str(), error.c_str());
+            gui.owner.exit_code = 1;
+        }
         binding.reset();
     }
 }
 
 void register_media(lua_State* lua) {
+    if (!avcodec_find_encoder_by_name("libx264")) throw std::runtime_error("FFmpeg libx264 encoding is required");
     luaL_newmetatable(lua, image_type);
     const luaL_Reg image_methods[] = {{"crop", guarded<image_crop>}, {"pixel", guarded<image_pixel>},
         {"save", guarded<image_save>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, image_methods, 0);
     lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
     lua_pushcfunction(lua, release_userdata<Image>); lua_setfield(lua, -2, "__gc");
-#ifdef HYPRWORKS_HAS_DBUS
     lua_pushcfunction(lua, guarded<image_encode>); lua_setfield(lua, -2, "encode");
-#endif
     lua_pushliteral(lua, "hyprworks image"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     luaL_newmetatable(lua, load_type);
     const luaL_Reg load_methods[] = {{"close", guarded<image_load_close>}, {nullptr, nullptr}};
@@ -581,8 +604,8 @@ void register_media(lua_State* lua) {
     lua_pushcfunction(lua, release_userdata<MediaFileBinding>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks media operation"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<compose_images>); lua_setfield(lua, -2, "compose_images");
-#ifdef HYPRWORKS_HAS_RECORDING
+    lua_pushcfunction(lua, guarded<png_size>); lua_setfield(lua, -2, "png_size");
+    lua_pushcfunction(lua, guarded<save_png_descriptor>); lua_setfield(lua, -2, "save_png");
     lua_pushcfunction(lua, guarded<recording_open>); lua_setfield(lua, -2, "record");
-#endif
 }
 }

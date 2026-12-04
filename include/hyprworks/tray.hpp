@@ -18,7 +18,6 @@ struct ItemKey {
 };
 struct Pixmap {
     std::int32_t width = 0, height = 0;
-    /// Tightly packed RGBA with straight alpha.
     std::vector<std::uint8_t> pixels;
     bool operator==(const Pixmap&) const = default;
 };

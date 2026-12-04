@@ -1,7 +1,5 @@
 #include "invocation.hpp"
-#ifdef HYPRWORKS_HAS_GUI
 #include "../gui/gui.hpp"
-#endif
 
 #include <algorithm>
 #include <cassert>
@@ -21,40 +19,20 @@ constexpr std::size_t max_script_bytes = 4 * 1024 * 1024;
 template<class Visit>
 void active_connections(InvocationState& state, Visit visit) {
     for (auto& b : state.workspaces) if (b) visit(*b, b->connection);
-#ifdef HYPRWORKS_HAS_DBUS
     for (auto& b : state.buses) if (b) visit(*b, b->connection);
-#endif
-#ifdef HYPRWORKS_HAS_UPOWER
     if (auto& b = state.power; b && !b->closed) visit(*b, b->connection);
-#endif
-#ifdef HYPRWORKS_HAS_CONNECTIVITY
     if (auto& b = state.connectivity; b && !b->closed) visit(*b, b->connection);
-#endif
-#ifdef HYPRWORKS_HAS_SESSION
-    if (auto& b = state.session; b && !b->closed) visit(*b, b->connection);
-#endif
-#ifdef HYPRWORKS_HAS_AUDIO
+    if (auto& b = state.logind; b && !b->closed) visit(*b, b->connection);
+    if (auto& b = state.power_profiles; b && !b->closed) visit(*b, b->connection);
+    if (auto& b = state.brightness; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.audio; b && !b->closed) visit(*b, b->connection);
-#endif
-#ifdef HYPRWORKS_HAS_MPRIS
     if (auto& b = state.media; b && !b->closed) visit(*b, b->connection);
-#endif
-#ifdef HYPRWORKS_HAS_NOTIFICATIONS
     if (auto& b = state.notifications; b && !b->closed) visit(*b, b->server);
-#endif
-#ifdef HYPRWORKS_HAS_TRAY
     if (auto& b = state.tray; b && !b->closed) visit(*b, b->connection);
     for (auto& b : state.menus) if (b) visit(*b, b->connection);
-#endif
-#ifdef HYPRWORKS_HAS_SHORTCUTS
     if (auto& b = state.shortcuts; b && !b->closed) visit(*b, b->connection);
-#endif
-#ifdef HYPRWORKS_HAS_DESKTOP
-    if (auto& b = state.desktop; b && !b->closed) visit(*b, b->entries);
-#endif
-#ifdef HYPRWORKS_HAS_POLKIT
+    if (auto& b = state.desktop; b && (!b->closed || b->entries.draining())) visit(*b, b->entries);
     if (auto& b = state.polkit; b && !b->closed) visit(*b, b->agent);
-#endif
 }
 
 template<class Prepared>
@@ -124,48 +102,24 @@ int open_module(lua_State* lua) {
     lua_setfield(lua, -2, "quit");
     lua_pushcfunction(lua, guarded<reload>); lua_setfield(lua, -2, "reload");
     register_host(lua);
-#ifdef HYPRWORKS_HAS_DBUS
     register_dbus(lua);
-#endif
     lua_createtable(lua, 0, 2);
     register_workspaces(lua);
-#ifdef HYPRWORKS_HAS_GUI
     register_windows(lua);
-#endif
-#ifdef HYPRWORKS_HAS_SHORTCUTS
     register_shortcuts(lua);
-#endif
     lua_setfield(lua, -2, "hyprland");
-#ifdef HYPRWORKS_HAS_UPOWER
     register_upower(lua);
-#endif
-#ifdef HYPRWORKS_HAS_CONNECTIVITY
     register_connectivity(lua);
-#endif
-#ifdef HYPRWORKS_HAS_SESSION
-    register_session(lua);
-#endif
-#ifdef HYPRWORKS_HAS_AUDIO
+    register_logind(lua);
+    register_power_profiles(lua);
+    register_brightness(lua);
     register_audio(lua);
-#endif
-#ifdef HYPRWORKS_HAS_MPRIS
     register_mpris(lua);
-#endif
-#ifdef HYPRWORKS_HAS_NOTIFICATIONS
     register_notifications(lua);
-#endif
-#ifdef HYPRWORKS_HAS_TRAY
     register_tray(lua);
-#endif
-#ifdef HYPRWORKS_HAS_DESKTOP
     register_desktop(lua);
-#endif
-#ifdef HYPRWORKS_HAS_POLKIT
     register_polkit(lua);
-#endif
-#ifdef HYPRWORKS_HAS_GUI
     open_gui(lua);
-#endif
     return 1;
 }
 
@@ -257,10 +211,6 @@ Invocation::Invocation(EventLoop loop, SignalSource* signals) : state_(std::make
     state_->signals = signals;
     static_assert(std::atomic<unsigned>::is_always_lock_free);
     static_assert(sizeof(lua_Integer) >= sizeof(std::int64_t));
-#ifndef HYPRWORKS_HAS_GUI
-    if (loop == EventLoop::gui)
-        throw std::runtime_error("GUI support was not enabled at build time");
-#endif
     state_->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (state_->wake_fd < 0)
         throw std::system_error(errno, std::generic_category(), "invocation wake descriptor");
@@ -298,54 +248,67 @@ void Invocation::close() noexcept {
     state.clock_pending = false;
     active_connections(state, [](auto& binding, auto& connection) { binding.closed = true; connection.stop(); });
     for (auto& timer : state.timers) if (timer) timer->timer.stop();
-    for (auto& process : state.processes) if (process) process->process.cancel();
+    for (auto& process : state.processes) if (process) {
+        try { (void)process->process.cancel(); } catch (...) {}
+    }
     for (auto& watch : state.watches) if (watch) watch->watch.stop();
-#ifdef HYPRWORKS_HAS_DESKTOP
-    for (auto& binding : state.mime_jobs) if (binding) { close_mime(state.lua, *binding); binding.reset(); }
-#endif
-#ifdef HYPRWORKS_HAS_GUI
+    for (auto& binding : state.mime_jobs) if (binding) close_mime(state.lua, *binding);
+    if (state.gui) begin_gui_shutdown(*state.gui);
+    for (;;) {
+        bool drained = !state.gui || advance_gui_shutdown(*state.gui);
+        for (auto& binding : state.mime_jobs) if (binding) drained &= binding->job.done();
+        std::array<pollfd, 17 + 4 * ProcessBinding::limit> fds{};
+        std::size_t count = 1;
+        fds[0] = {state.wake_fd, POLLIN, 0};
+        for (auto& binding : state.processes) if (binding && binding->process.running()) {
+            drained = false;
+            binding->wait = binding->process.prepare_wait();
+            binding->offset = count;
+            for (const auto& fd : binding->wait.fds) fds[count++] = fd;
+        }
+        if (auto& binding = state.desktop; binding && binding->entries.draining()) {
+            drained = false;
+            binding->wait = binding->entries.prepare_wait();
+            binding->offset = count;
+            for (const auto& fd : binding->wait.fds) fds[count++] = fd;
+        }
+        if (drained) break;
+        if (poll(fds.data(), count, 50) < 0 && errno == EINTR) continue;
+        if (fds[0].revents) {
+            std::uint64_t value;
+            while (read(state.wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+        }
+        for (auto& binding : state.processes) if (binding && binding->process.running()) {
+            for (std::size_t i = 0; i < binding->wait.fds.size(); ++i)
+                binding->wait.fds[i].revents = fds[binding->offset + i].revents;
+            try { (void)binding->process.dispatch(binding->wait); } catch (...) {}
+        }
+        if (auto& binding = state.desktop; binding && binding->entries.draining()) {
+            for (std::size_t i = 0; i < binding->wait.fds.size(); ++i)
+                binding->wait.fds[i].revents = fds[binding->offset + i].revents;
+            (void)binding->entries.dispatch(binding->wait);
+        }
+    }
+    for (auto& binding : state.mime_jobs) binding.reset();
     if (state.gui) close_gui(*state.gui);
-#endif
     if (state.lua)
         lua_close(std::exchange(state.lua, nullptr));
-#ifdef HYPRWORKS_HAS_GUI
     state.gui.reset();
-#endif
     state.workspaces.clear();
-#ifdef HYPRWORKS_HAS_POLKIT
     state.polkit.reset();
-#endif
-#ifdef HYPRWORKS_HAS_DBUS
     state.buses.clear();
-#endif
     state.timers.clear(); state.processes.clear(); state.watches.clear();
-#ifdef HYPRWORKS_HAS_DESKTOP
     state.desktop.reset();
-#endif
-#ifdef HYPRWORKS_HAS_SHORTCUTS
     state.shortcuts.reset();
-#endif
-#ifdef HYPRWORKS_HAS_TRAY
     state.tray.reset(); state.menus.clear();
-#endif
-#ifdef HYPRWORKS_HAS_NOTIFICATIONS
     state.notifications.reset();
-#endif
-#ifdef HYPRWORKS_HAS_MPRIS
     state.media.reset();
-#endif
-#ifdef HYPRWORKS_HAS_AUDIO
     state.audio.reset();
-#endif
-#ifdef HYPRWORKS_HAS_UPOWER
     state.power.reset();
-#endif
-#ifdef HYPRWORKS_HAS_CONNECTIVITY
     state.connectivity.reset();
-#endif
-#ifdef HYPRWORKS_HAS_SESSION
-    state.session.reset();
-#endif
+    state.logind.reset();
+    state.power_profiles.reset();
+    state.brightness.reset();
     state.loaded = false;
 }
 
@@ -370,9 +333,7 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
             std::fill_n(source->begin(), end == std::string::npos ? source->size() : end, ' ');
         }
         const auto chunk_name = "@" + filename;
-#ifdef HYPRWORKS_HAS_GUI
         if (state.loop == EventLoop::gui) start_gui(state);
-#endif
         const auto module_path = path.parent_path().string() + "/?.lua;" + path.parent_path().string() + "/?/init.lua;";
         state.lua = luaL_newstate();
         if (!state.lua) throw std::runtime_error("cannot allocate Lua state");
@@ -436,44 +397,38 @@ void Invocation::prepare_wait() {
         binding.wait = connection.prepare_wait();
         binding.offset = wait.fds.size();
         for (const auto& fd : descriptors(binding.wait)) if (fd.fd >= 0) wait.append(fd);
-        wait.due(binding.wait.deadline);
+        wait.include_deadline(binding.wait.deadline);
     };
     active_connections(state, [&](auto& binding, auto& connection) {
         append_wait(binding, connection);
-        if (binding.pending()) wait.due(WaitSet::Clock::time_point::min());
+        if (binding.pending()) wait.include_deadline(WaitSet::Clock::time_point::min());
     });
     for (const auto& timer : state.timers) if (timer) {
-        wait.due(timer->timer.deadline());
-        if (timer->pending) wait.due(WaitSet::Clock::time_point::min());
+        wait.include_deadline(timer->timer.deadline());
+        if (timer->pending) wait.include_deadline(WaitSet::Clock::time_point::min());
     }
     for (const auto& process : state.processes) if (process) {
         if (process->process.running()) append_wait(*process, process->process);
-        if (process->pending || process->drained || process->output_pending()) wait.due(WaitSet::Clock::time_point::min());
+        if (process->exit_pending || process->drain_pending || process->output_pending()) wait.include_deadline(WaitSet::Clock::time_point::min());
     }
     for (const auto& watch : state.watches) if (watch) {
         if (watch->watch.running()) watch->offset = wait.append(watch->watch.prepare_wait());
-        if (watch->pending.changed) wait.due(WaitSet::Clock::time_point::min());
+        if (watch->pending.changed) wait.include_deadline(WaitSet::Clock::time_point::min());
     }
     if (state.clock_fd >= 0) state.clock_offset = wait.append({state.clock_fd, POLLIN, 0});
     if (state.timezone_watch.running()) state.timezone_offset = wait.append(state.timezone_watch.prepare_wait());
-    if (state.clock_pending) wait.due(WaitSet::Clock::time_point::min());
+    if (state.clock_pending) wait.include_deadline(WaitSet::Clock::time_point::min());
     if (state.reload_watch.running()) state.reload_offset = wait.append(state.reload_watch.prepare_wait());
-    wait.due(state.reload_at);
-#ifdef HYPRWORKS_HAS_DESKTOP
+    wait.include_deadline(state.reload_at);
     for (const auto& binding : state.mime_jobs)
-        if (binding && binding->job.done()) wait.due(WaitSet::Clock::time_point::min());
-#endif
-#ifdef HYPRWORKS_HAS_GUI
+        if (binding && binding->job.done()) wait.include_deadline(WaitSet::Clock::time_point::min());
     if (state.gui) prepare_gui(*state.gui, wait);
-#endif
 }
 
 void Invocation::dispatch() {
     auto& state = *state_;
     const auto& ready = state.wait;
-#ifdef HYPRWORKS_HAS_GUI
     if (state.gui) read_gui(*state.gui, ready);
-#endif
     if (ready.fds[0].revents) {
         std::uint64_t wake;
         while (::read(state.wake_fd, &wake, sizeof(wake)) < 0 && errno == EINTR) {}
@@ -496,19 +451,17 @@ void Invocation::dispatch() {
     };
     active_connections(state, [&](auto& binding, auto& connection) {
         const bool due = consume_wait(binding);
-#ifdef HYPRWORKS_HAS_SHORTCUTS
         if constexpr (std::is_same_v<std::decay_t<decltype(binding)>, ShortcutBinding>)
             binding.retain(connection.dispatch(binding.wait));
         else
-#endif
         if (due) binding.retain(connection.dispatch(binding.wait));
     });
     for (auto& timer : state.timers) if (timer) timer->pending += timer->timer.dispatch(now);
     for (auto& process : state.processes)
         if (process && process->process.running() && consume_wait(*process)) {
             const auto queued = process->process.queued();
-            process->pending |= process->process.dispatch(process->wait);
-            process->drained |= queued && !process->process.queued();
+            process->exit_pending |= process->process.dispatch(process->wait);
+            process->drain_pending |= queued && !process->process.queued();
         }
     for (auto& watch : state.watches) {
         if (watch && watch->watch.running() && ready.fds[watch->offset].revents) {
@@ -535,57 +488,37 @@ void Invocation::dispatch() {
     }
 
     int status = dispatch_workspaces(state.lua, state);
-#ifdef HYPRWORKS_HAS_DBUS
     for (auto bus : std::span(state.buses)) if (bus && status >= 0) status = deliver_events(state.lua, *bus, push_bus_event);
-#endif
-#ifdef HYPRWORKS_HAS_UPOWER
     if (status >= 0 && state.power)
         status = deliver_observer(state.lua, *state.power);
-#endif
-#ifdef HYPRWORKS_HAS_CONNECTIVITY
     if (status >= 0 && state.connectivity)
         status = dispatch_connectivity(state.lua, *state.connectivity);
-#endif
-#ifdef HYPRWORKS_HAS_SESSION
-    if (status >= 0 && state.session)
-        status = deliver_results(state.lua, *state.session, push_action_result);
-#endif
-#ifdef HYPRWORKS_HAS_AUDIO
+    if (status >= 0 && state.logind)
+        status = deliver_results(state.lua, *state.logind, push_action_result);
+    if (status >= 0 && state.power_profiles)
+        status = deliver_results(state.lua, *state.power_profiles, push_action_result);
+    if (status >= 0 && state.brightness)
+        status = deliver_results(state.lua, *state.brightness, push_action_result);
     if (status >= 0 && state.audio)
         status = deliver_observer(state.lua, *state.audio, push_action_result);
-#endif
-#ifdef HYPRWORKS_HAS_MPRIS
     if (status >= 0 && state.media)
         status = deliver_observer(state.lua, *state.media, push_action_result);
-#endif
-#ifdef HYPRWORKS_HAS_NOTIFICATIONS
     if (status >= 0 && state.notifications)
         status = deliver_events(state.lua, *state.notifications, push_notification_event);
-#endif
-#ifdef HYPRWORKS_HAS_TRAY
     if (status >= 0 && state.tray)
         status = deliver_observer(state.lua, *state.tray, push_action_result);
     for (auto menu : std::span(state.menus)) if (menu && status >= 0) status = dispatch_menu(state.lua, *menu);
-#endif
-#ifdef HYPRWORKS_HAS_SHORTCUTS
     if (status >= 0 && state.shortcuts)
         status = deliver_events(state.lua, *state.shortcuts, push_shortcut_event);
-#endif
-#ifdef HYPRWORKS_HAS_DESKTOP
     if (status >= 0) status = dispatch_mime(state.lua, state);
     if (status >= 0 && state.desktop)
-        status = deliver_observer(state.lua, *state.desktop);
-#endif
-#ifdef HYPRWORKS_HAS_POLKIT
+        status = deliver_results(state.lua, *state.desktop, push_action_result);
     if (status >= 0 && state.polkit)
         status = dispatch_polkit(state.lua, *state.polkit);
-#endif
     if (status >= 0)
         status = dispatch_utilities(state.lua, state);
-#ifdef HYPRWORKS_HAS_GUI
     if (status >= 0 && state.gui && !state.requests.load(std::memory_order_relaxed))
         status = dispatch_gui(*state.gui);
-#endif
     if (status < 0 && lua_touserdata(state.lua, -1) != &interrupted)
         throw std::runtime_error(error_message(state.lua));
 }

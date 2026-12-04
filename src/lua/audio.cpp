@@ -31,6 +31,7 @@ void push_audio_devices(lua_State* lua, const std::vector<audio::Device>& device
     lua_Integer index = 1;
     for (const auto& device : devices) {
         lua_createtable(lua, 0, 8);
+        identifier(lua, device.id); lua_setfield(lua, -2, "id");
         string_field(lua, "name", device.name);
         string_field(lua, "description", device.description);
         string_field(lua, "icon_name", device.icon_name);
@@ -104,7 +105,7 @@ int audio_refresh(lua_State* lua) {
 int audio_set_volume(lua_State* lua) {
     static const char* directions[] = {"output", "input", nullptr};
     const auto direction = check_option(lua, 2, nullptr, directions) == 0 ? audio::Direction::output : audio::Direction::input;
-    const auto name = check_view(lua, 3);
+    const auto id = check_uint64(lua, 3, 1);
     std::array<double, 32> volumes{};
     luaL_checktype(lua, 4, LUA_TTABLE);
     const auto count = lua_rawlen(lua, 4);
@@ -116,29 +117,29 @@ int audio_set_volume(lua_State* lua) {
     }
     auto& binding = audio_handle(lua);
     if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an audio result awaits delivery"); return 2; }
-    const auto result = binding.connection.set_volume(direction, name, {volumes.data(), count});
+    const auto result = binding.connection.set_volume(direction, id, {volumes.data(), count});
     return request_result(lua, result);
 }
 
 int audio_set_mute(lua_State* lua) {
     static const char* directions[] = {"output", "input", nullptr};
     const auto direction = check_option(lua, 2, nullptr, directions) == 0 ? audio::Direction::output : audio::Direction::input;
-    const auto name = check_view(lua, 3);
+    const auto id = check_uint64(lua, 3, 1);
     luaL_checktype(lua, 4, LUA_TBOOLEAN);
     const bool mute = lua_toboolean(lua, 4);
     auto& binding = audio_handle(lua);
     if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an audio result awaits delivery"); return 2; }
-    const auto result = binding.connection.set_mute(direction, name, mute);
+    const auto result = binding.connection.set_mute(direction, id, mute);
     return request_result(lua, result);
 }
 
 int audio_set_default(lua_State* lua) {
     static const char* directions[] = {"output", "input", nullptr};
     const auto direction = check_option(lua, 2, nullptr, directions) == 0 ? audio::Direction::output : audio::Direction::input;
-    const auto name = check_view(lua, 3);
+    const auto id = check_uint64(lua, 3, 1);
     auto& binding = audio_handle(lua);
     if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an audio result awaits delivery"); return 2; }
-    const auto result = binding.connection.set_default(direction, name);
+    const auto result = binding.connection.set_default(direction, id);
     return request_result(lua, result);
 }
 

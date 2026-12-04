@@ -189,11 +189,13 @@ int main() {
     assert(network.registrations.size() == 2);
     secondary.stop(); clients.pop_back(); network.agent = network_agent;
 
-    // A foreign peer cannot inject prompts; invalid answers leave the transaction pending.
     bluetooth.credentials(network.agent);
     until([&] { return !bluetooth.replies.empty(); });
     assert(sd_bus_message_is_method_error(bluetooth.replies.back().get(), SD_BUS_ERROR_ACCESS_DENIED));
     network.credentials(network.agent);
+    until([&] { return connection.snapshot()->requests.size() == 1; });
+    const auto external_prompt = connection.snapshot()->requests[0].id;
+    assert(connection.respond(external_prompt, {false, {}, {}}));
     until([&] { return network.replies.size() == 1; });
     assert(sd_bus_message_is_method_error(network.replies.back().get(), nullptr));
     network.replies.clear();
@@ -214,7 +216,6 @@ int main() {
     assert(!sd_bus_message_is_method_error(network.replies.back().get(), nullptr));
     assert(!connection.respond(prompt, {false, {}, {}}));
 
-    // A read begun before acknowledgment cannot retire the retained activation.
     network.hold_objects = true; connection.refresh();
     until([&] { return network.holding("GetManagedObjects"); });
     auto activating = network.take("ActivateConnection"), early = network.take("GetManagedObjects");
@@ -238,7 +239,6 @@ int main() {
     network.active = false; connection.refresh();
     until([&] { return connection.snapshot()->interactions.empty() && connection.snapshot()->network.active.empty(); });
 
-    // Cancellation before acknowledgment drains the late active connection once.
     const auto cancelled_activation = *connection.activate(original_device, original_profile);
     until([&] { return network.holding("ActivateConnection"); });
     network.credentials(network.agent);
@@ -256,7 +256,6 @@ int main() {
     deactivate = network.take("DeactivateConnection");
     check(sd_bus_reply_method_return(deactivate.get(), ""));
 
-    // A new profile has its UUID before credential admission and daemon acknowledgment.
     WifiSettings wifi;
     wifi.ssid = "test"; wifi.security = "wpa-psk";
     std::uint64_t created = 0;
@@ -294,7 +293,6 @@ int main() {
     until([&] { return network.holding("DeactivateConnection") && completed(created); });
     deactivate = network.take("DeactivateConnection"); check(sd_bus_reply_method_return(deactivate.get(), ""));
 
-    // Established connections return to daemon ownership when the interaction completes.
     std::uint64_t established = 0;
     until([&] { established = connection.activate(original_device, original_profile).value_or(0); return established != 0; });
     until([&] { return network.holding("ActivateConnection"); });
@@ -305,7 +303,6 @@ int main() {
     assert(!connection.cancel(established) && !network.holding("DeactivateConnection"));
     network.active = false; connection.refresh();
 
-    // Stop requested before StartDiscovery replies must release the eventual session.
     const auto scan = *connection.discover(radio);
     until([&] { return bluetooth.holding("StartDiscovery"); });
     assert(connection.stop_discovery(radio));
@@ -313,7 +310,6 @@ int main() {
     check(sd_bus_reply_method_return(start.get(), ""));
     until([&] { return completed(scan) && bluetooth.stops == 1 && !connection.snapshot()->bluetooth.adapters[0].discovery_owned; });
 
-    // Pair cancellation retires its prompt and action independently of a late daemon reply.
     const auto pairing = *connection.pair(original_bluetooth);
     until([&] { return bluetooth.holding("Pair"); });
     bluetooth.confirmation();
@@ -327,7 +323,6 @@ int main() {
     check(sd_bus_reply_method_return(paired.get(), ""));
     assert(!connection.respond(old_prompt, {}));
 
-    // Removal retires the old interaction; its late reply cannot touch a replacement.
     std::uint64_t retiring_pair = 0;
     until([&] { retiring_pair = connection.pair(original_bluetooth).value_or(0); return retiring_pair != 0; });
     until([&] { return bluetooth.holding("Pair"); });
@@ -359,7 +354,6 @@ int main() {
     until([&] { return completed(replacement_pair) && bluetooth.replies.size() == 5; });
     assert(!sd_bus_message_is_method_error(bluetooth.replies.back().get(), nullptr));
 
-    // Profile edits invalidate in-flight reads and old decision identities.
     network.hold_settings = true; network.updated();
     until([&] { return network.holding("GetSettings"); });
     auto stale = network.take("GetSettings");
@@ -368,7 +362,6 @@ int main() {
     until([&] { return connection.snapshot()->network.profiles[0].uuid == "replacement-uuid"; });
     assert(!connection.forget_network(original_profile));
 
-    // Owner loss fails outstanding actions once; reacquisition cannot reuse their object IDs.
     const auto activation = *connection.activate(original_device, connection.snapshot()->network.profiles[0].id);
     until([&] { return network.holding("ActivateConnection"); });
     auto late = network.take("ActivateConnection");
@@ -397,7 +390,6 @@ int main() {
     assert(!connection.scan(original_device));
     check(sd_bus_reply_method_return(late.get(), "o", "/org/freedesktop/NetworkManager/ActiveConnection/1"));
 
-    // A malformed replacement cannot publish a partial snapshot or admit actions.
     const auto retained = connection.snapshot()->network.devices;
     network.malformed = true; connection.refresh();
     until([&] { return connection.snapshot()->network.status.phase == Phase::failed; });
@@ -406,7 +398,6 @@ int main() {
     network.malformed = false; connection.refresh();
     until(ready);
 
-    // Transient profile reads preserve the published transaction and recover with delay.
     network.settings_failures = 1;
     network.updated();
     until([&] { return connection.snapshot()->network.status.phase == Phase::failed; });
@@ -416,7 +407,6 @@ int main() {
     until(ready);
     assert(Clock::now() - retry_started >= 900ms);
 
-    // Signals during failed reads preserve the retry budget; replacement resets it.
     network.failures = 4;
     const auto read_count = network.reads.size();
     network.updated();
@@ -432,7 +422,6 @@ int main() {
     check(sd_bus_request_name(network.bus, nm, 0));
     until(ready);
 
-    // Bounded action slots recover after cancellation; close consumes unresolved actions.
     const auto current_device = connection.snapshot()->network.devices[0].id;
     std::vector<std::uint64_t> ids;
     for (unsigned i = 0; i < 16; ++i) ids.push_back(*connection.scan(current_device));

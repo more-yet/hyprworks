@@ -1,7 +1,5 @@
 #include "../../runtime/invocation.hpp"
-#ifdef HYPRWORKS_HAS_GUI
 #include "../../gui/gui.hpp"
-#endif
 
 #include <utility>
 
@@ -12,10 +10,8 @@ constexpr char shortcut_metatable[] = "hyprworks.hyprland.shortcuts";
 
 std::expected<void, std::string> start_shortcuts(InvocationState& state) {
     auto& binding = *state.shortcuts;
-#ifdef HYPRWORKS_HAS_GUI
     if (state.gui)
         return binding.connection.attach(state.gui->display, binding.app_id, binding.shortcuts, [&state]() noexcept { wake(state); });
-#endif
     return binding.connection.start(binding.app_id, binding.shortcuts, binding.display);
 }
 
@@ -36,9 +32,7 @@ int shortcut_open(lua_State* lua) {
         lua_pushvalue(lua, 1);
         if (protected_call(lua, [&](lua_State* lua) {
             text_field(lua, 2, "app_id", app_id, 255);
-#ifdef HYPRWORKS_HAS_GUI
             if (!state.gui)
-#endif
                 text_field(lua, 2, "display", display, 4096);
             field(lua, 2, "shortcuts"); luaL_checktype(lua, -1, LUA_TTABLE);
             const auto count = lua_rawlen(lua, -1);

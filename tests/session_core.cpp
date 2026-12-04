@@ -105,7 +105,6 @@ int main() {
     const auto source = connection.snapshot()->login.current;
     const auto target = connection.snapshot()->login.sessions[1].id;
 
-    // Activation waits for an observed lock and cancellation ends the continuation.
     const auto switching = *connection.switch_to(target);
     until([&] { return daemon.holding("LockSession"); });
     auto locking = daemon.take("LockSession");
@@ -123,7 +122,6 @@ int main() {
     until([&] { return completed(successful); });
     assert(daemon.activations == 1);
 
-    // Removing a target retires its generation before another object reuses the path.
     const auto retiring = *connection.switch_to(target);
     until([&] { return daemon.holding("LockSession"); });
     locking = daemon.take("LockSession");
@@ -137,7 +135,6 @@ int main() {
     until([&] { return connection.snapshot()->login.sessions.size() == 2; });
     assert(connection.snapshot()->login.sessions[1].id != target && daemon.activations == 1);
 
-    // Inhibitor descriptors close on release, late cancellation replies and owner loss.
     const auto lease = *connection.inhibit("sleep", "fixture", "lifetime", "delay");
     until([&] { return daemon.holding("Inhibit"); });
     int descriptor = daemon.inhibitor(daemon.take("Inhibit"));
@@ -169,7 +166,6 @@ int main() {
     until(ready);
     assert(!connection.lock(source));
 
-    // Outstanding results and shutdown share the fixed operation budget.
     std::vector<std::uint64_t> pending_actions;
     for (unsigned i = 0; i < 16; ++i) pending_actions.push_back(*connection.lock(connection.snapshot()->login.current));
     assert(!connection.lock(connection.snapshot()->login.current));

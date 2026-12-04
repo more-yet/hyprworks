@@ -151,7 +151,6 @@ std::expected<SocketPhase, Error> advance_request(int fd, short events, SocketPh
             return std::unexpected(io_error("send", errno));
         }
         if (may_have_executed && count > 0) *may_have_executed = true;
-        // Socket1 treats its first read as a request; a short write ends this command.
         if (static_cast<std::size_t>(count) != request.size())
             return std::unexpected(Error{ErrorCode::io, "send", "incomplete command write"});
         return SocketPhase::reading;

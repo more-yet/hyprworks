@@ -884,19 +884,19 @@ void close_windows(WindowCatalog& catalog) noexcept {
 void prepare_windows(WindowCatalog& catalog, WaitSet& wait) {
     catalog.wait_offset = wait.append({catalog.fd, static_cast<short>(catalog.query == WindowCatalog::Query::reading ? POLLIN : POLLOUT), 0});
     catalog.event_offset = wait.append({catalog.events, static_cast<short>(catalog.event_connecting ? POLLOUT : POLLIN), 0});
-    wait.due(catalog.subscription_deadline);
+    wait.include_deadline(catalog.subscription_deadline);
     if (catalog.protocol_error || catalog.change_pending || catalog.status_pending ||
         (catalog.query == WindowCatalog::Query::complete && !catalog.sync && catalog.events_drained))
-        wait.due(Clock::time_point::min());
-    wait.due(catalog.deadline);
-    if (catalog.query == WindowCatalog::Query::idle) wait.due(catalog.refresh_at);
+        wait.include_deadline(Clock::time_point::min());
+    wait.include_deadline(catalog.deadline);
+    if (catalog.query == WindowCatalog::Query::idle) wait.include_deadline(catalog.refresh_at);
 }
 
 void prepare_captures(Gui& gui, WaitSet& wait) {
     for (auto* capture : gui.captures) if (capture) {
-        if (capture->ready || capture->error) wait.due(Clock::time_point::min());
-        if (capture->constraints) wait.due(capture->next_frame);
-        wait.due(capture->deadline);
+        if (capture->ready || capture->error) wait.include_deadline(Clock::time_point::min());
+        if (capture->constraints) wait.include_deadline(capture->next_frame);
+        wait.include_deadline(capture->deadline);
     }
 }
 

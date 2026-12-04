@@ -5,7 +5,7 @@
 #include "screenshots.hpp"
 #include <hyprworks/dbus.hpp>
 #include <hyprworks/hyprland/shortcuts.hpp>
-#include <hyprworks/session.hpp>
+#include <hyprworks/logind.hpp>
 #include "hyprland-input-capture-v1-client.h"
 #include <pipewire/pipewire.h>
 #include <gio/gio.h>
@@ -23,6 +23,13 @@ struct Gui;
 struct WaitSet;
 struct Image;
 struct Portal;
+
+struct PortalHandle {
+    Portal* portal = nullptr;
+    int handle = -2, on_change = -2;
+    std::uint64_t generation = 0;
+    bool closed = false, pending = true;
+};
 
 struct PortalSource {
     std::string id, title, window, app_id;
@@ -119,6 +126,11 @@ struct PortalAppearance {
     dbus::Body values() const;
 };
 
+struct PortalLockdown {
+    bool printing, save_to_disk, application_handlers, location, camera, microphone, sound_output;
+    std::array<bool, 7> values() const;
+};
+
 struct PortalChoice {
     struct Option { std::string id, label; };
     std::string id, label, initial;
@@ -172,11 +184,12 @@ struct PortalDialog {
 
 struct Portal {
     Gui& gui;
+    std::shared_ptr<PortalHandle> handle = std::make_shared<PortalHandle>();
     dbus::Connection bus;
     dbus::WaitSet bus_wait;
     std::size_t bus_offset = 0, stream_bytes = 0;
-    std::string frontend, ui_owner;
-    std::uint64_t frontend_query = 0, ui_query = 0, next_token = 0, revision = 0;
+    std::string frontend;
+    std::uint64_t frontend_query = 0, next_token = 0, revision = 0;
     std::uint32_t types = 0;
     struct Zone {
         int x, y, width, height;
@@ -185,17 +198,20 @@ struct Portal {
     std::vector<Zone> zones;
     std::uint32_t zone_set = 1;
     int fps = 30;
-    bool changed = true, name_requested = false, pipewire_failed = false, attached = false;
+    bool changed = true, name_requested = false, pipewire_failed = false;
     std::vector<PortalSource> sources;
     std::vector<PortalSession> sessions;
     std::vector<PortalDialog> dialogs;
-    session::Connection login;
-    session::WaitSet login_wait;
+    logind::Connection login;
+    logind::WaitSet login_wait;
     std::size_t login_offset = 0;
     std::vector<PortalInhibitor> inhibitors;
     std::vector<PortalNotification> notifications;
-    struct Activation { std::uint64_t call, request; };
+    struct Activation { std::uint64_t call, id; };
     std::vector<Activation> activations;
+    std::vector<ActionResult> results;
+    struct Failure { std::uint64_t id; std::string error; };
+    std::vector<Failure> failures;
     GMainContext* launch_context = nullptr;
     std::array<GPollFD, 128> context_fds{};
     int context_count = 0, context_priority = 0;
@@ -214,13 +230,16 @@ struct Portal {
     bool monitor_dirty = false, screen_locked = false;
     std::uint32_t session_state = 1;
     PortalAppearance appearance;
+    PortalLockdown restrictions;
     unsigned appearance_changed = 0;
     pw_loop* loop = nullptr;
     pw_context* context = nullptr;
     pw_core* core = nullptr;
     spa_hook core_listener{};
-    Portal(Gui& gui, int fps, std::string screenshot_directory);
+    Portal(Gui& gui, int fps, std::string screenshot_directory, PortalAppearance appearance, PortalLockdown restrictions);
     ~Portal();
+    void stop();
+    bool stopped() const;
     void connect_pipewire();
     void close_session(std::size_t index, std::uint32_t response = 2, std::string_view error = {});
     std::expected<void, std::string> close_dialog(std::size_t index, std::uint32_t response = 2,
@@ -228,7 +247,10 @@ struct Portal {
     void refresh_sources();
     dbus::Body snapshot() const;
     void method(const dbus::Event& event);
-    void control_method(const dbus::Event& event);
+    void choose(std::uint64_t token, std::uint64_t revision, const std::vector<std::string>& sources);
+    void dismiss(std::uint64_t token);
+    void set_appearance(const PortalAppearance& next);
+    void set_lockdown(const PortalLockdown& next);
     void settings_method(const dbus::Event& event);
     void screencast_method(const dbus::Event& event);
     PortalSession& create_session(const std::string& path, const std::string& app, PortalSession::Kind kind);
@@ -238,18 +260,18 @@ struct Portal {
     void inhibit_method(const dbus::Event& event);
     void close_inhibitor(std::size_t index);
     void notification_method(const dbus::Event& event);
-    void notification_action(const dbus::Event& event);
+    std::uint64_t notification_action(std::uint64_t token, std::size_t action, std::string activation_token);
     void email_method(const dbus::Event& event);
     void close_email(PortalEmail& email);
     void print_method(const dbus::Event& event);
     void print_decision(PortalDialog& dialog, const dbus::Value& results);
     void dialog_method(const dbus::Event& event);
-    void respond(const dbus::Event& event);
+    void respond(std::uint64_t token, std::uint64_t revision, std::uint32_t code, const dbus::Value& results);
 };
 
 void register_portal(lua_State* lua);
 void prepare_portal(Portal& portal, WaitSet& wait);
 void read_portal(Portal& portal, const WaitSet& wait);
-void dispatch_portal(Portal& portal);
+int dispatch_portal(Portal& portal);
 
 }

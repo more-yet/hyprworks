@@ -43,7 +43,7 @@ void start_signals() {
 }
 
 int main(int argc, char** argv) {
-    bool gui = HYPRWORKS_DEFAULT_GUI;
+    bool gui = true;
     bool watch = true;
     const char* entry_name = "main.lua";
     int entry = 1;
@@ -66,8 +66,8 @@ int main(int argc, char** argv) {
                       << "Load main.lua from $HYPRWORKS_CONFIG_DIR (required absolute directory).\n"
                       << "Reload automatically when the entry file or a required local Lua module changes.\n\n"
                       << "      --entry FILE   Select a filename in the configuration directory (main.lua)\n"
-                       << "      --headless     Run the headless event loop\n"
-                       << "      --no-watch     Keep this invocation across configuration file changes\n"
+                      << "      --headless     Run without a display connection\n"
+                      << "      --no-watch     Disable source watching\n"
                       << "  -v, --version      Print the version\n"
                       << "  -h, --help         Show this help\n";
             return 0;
@@ -97,6 +97,7 @@ int main(int argc, char** argv) {
                 std::cerr << result.error() << '\n';
                 return 1;
             }
+            invocation.close();
             if (!invocation.reload_requested() || (signals.pending.load(std::memory_order_relaxed) & hyprworks::lua::SignalSource::quit))
                 return invocation.exit_code();
         }

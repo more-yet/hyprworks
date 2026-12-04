@@ -417,6 +417,8 @@ static void dialog_lifetimes() {
     gui.importer = static_cast<zxdg_importer_v2*>(wl_registry_bind(registry, 3, &zxdg_importer_v2_interface, 1));
     gui.activation = static_cast<xdg_activation_v1*>(wl_registry_bind(registry, 4, &xdg_activation_v1_interface, 1));
     gui.dialogs = static_cast<xdg_wm_dialog_v1*>(wl_registry_bind(registry, 5, &xdg_wm_dialog_v1_interface, 1));
+    gui.viewporter = static_cast<wp_viewporter*>(wl_registry_bind(registry, 6, &wp_viewporter_interface, 1));
+    gui.fractions = static_cast<wp_fractional_scale_manager_v1*>(wl_registry_bind(registry, 7, &wp_fractional_scale_manager_v1_interface, 1));
     lua_newtable(state.lua); register_surfaces(state.lua); lua_setglobal(state.lua, "hw");
     const auto script = [&](const char* source) { run_script(state.lua, source); };
     script(R"(
@@ -458,7 +460,6 @@ static void dialog_lifetimes() {
     assert(dispatch_activation(next) == 0);
     retire_surface(gui.surfaces[0]);
 
-    // Registry allocation can finalize and close the surface before token admission.
     script(R"(
         surface = assert(hw.window {width = 100, height = 100})
         local requested, entered = surface.activation_token, false
@@ -487,7 +488,7 @@ static void clipboard_transport() {
     luaL_openlibs(state.lua);
     state.gui = std::make_unique<Gui>(state);
     auto& gui = *state.gui;
-    lua_newtable(state.lua); register_clipboard(state.lua); register_media(state.lua); register_host(state.lua);
+    lua_newtable(state.lua); register_clipboard(state.lua); register_media(state.lua); register_host(state.lua); register_dbus(state.lua);
     register_surfaces(state.lua); lua_setglobal(state.lua, "hw");
     const auto script = [&](const char* text) { run_script(state.lua, text); };
     int descriptors[2];
@@ -546,16 +547,14 @@ static void clipboard_transport() {
     gui.data = static_cast<wl_data_device_manager*>(wl_registry_bind(registry, 11, &wl_data_device_manager_interface, 3));
     seat.native = static_cast<wl_seat*>(wl_registry_bind(registry, 12, &wl_seat_interface, 8));
     seat.serial = 73; attach_seat_services(seat);
-    {
-        auto frame = std::make_shared<Image>(gui.images);
-        frame->width = frame->height = 4; frame->allocate(); frame->publish();
-        push_image(state.lua, frame); lua_setglobal(state.lua, "frame");
-    }
     script(R"(
-        assert(hw.clipboard_write(7, {{mime = "image/png", image = frame}}))
-        frame = nil; collectgarbage("collect")
+        local fd = hw.sealed_bytes("owned payload")
+        assert(hw.clipboard_write(7, {{mime = "text/plain", fd = fd}}))
+        fd:close(); collectgarbage("collect")
     )");
-    assert(seat.clipboard.front().payload->data.starts_with("\x89PNG\r\n\x1a\n"));
+    std::array<char, 13> retained_payload{};
+    assert(pread(seat.clipboard.front().payload->file, retained_payload.data(), retained_payload.size(), 0) == 13);
+    assert(std::string_view(retained_payload.data(), retained_payload.size()) == "owned payload");
     script(R"(
         assert(received)
         assert(hw.clipboard_write(7, {{mime = "image/png", file = path}}))

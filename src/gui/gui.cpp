@@ -1,9 +1,8 @@
 #include "../runtime/invocation.hpp"
 #include "gui.hpp"
+#include "accessibility.hpp"
 #include "media.hpp"
-#ifdef HYPRWORKS_HAS_PORTAL
 #include "portal.hpp"
-#endif
 
 #include <algorithm>
 #include <cassert>
@@ -17,6 +16,19 @@ namespace hyprworks::lua {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr std::pair<const char*, std::uint32_t> required_protocols[]{
+    {"wl_compositor", 6}, {"xdg_wm_base", 6}, {"wl_seat", 8}, {"wl_output", 4},
+    {"zwlr_layer_shell_v1", 4}, {"zxdg_output_manager_v1", 3}, {"wl_data_device_manager", 3},
+    {"zwp_text_input_manager_v3", 1}, {"hyprland_input_capture_manager_v1", 2},
+    {"wl_shm", 1}, {"wp_viewporter", 1}, {"wp_fractional_scale_manager_v1", 1},
+    {"wp_cursor_shape_manager_v1", 1}, {"zwp_tablet_manager_v2", 1}, {"zxdg_importer_v2", 1},
+    {"xdg_activation_v1", 1}, {"xdg_wm_dialog_v1", 1}, {"ext_data_control_manager_v1", 1},
+    {"ext_foreign_toplevel_list_v1", 1}, {"ext_output_image_capture_source_manager_v1", 1},
+    {"ext_foreign_toplevel_image_capture_source_manager_v1", 1}, {"ext_image_copy_capture_manager_v1", 1},
+    {"ext_workspace_manager_v1", 1}, {"hyprland_focus_grab_manager_v1", 1},
+    {"hyprland_global_shortcuts_manager_v1", 1}, {"hyprland_workspace_image_capture_source_manager_v1", 1},
+};
+static_assert(std::size(required_protocols) < 32);
 
 const xdg_wm_base_listener shell_listener{
     .ping = [](void*, xdg_wm_base* shell, std::uint32_t serial) { xdg_wm_base_pong(shell, serial); }
@@ -77,6 +89,9 @@ const wl_registry_listener registry_listener{
     .global = [](void* data, wl_registry* registry, std::uint32_t name, const char* interface, std::uint32_t version) {
         auto& gui = *static_cast<Gui*>(data);
         protocol(gui, [&] {
+            for (std::size_t i = 0; i < std::size(required_protocols); ++i)
+                if (!std::strcmp(interface, required_protocols[i].first) && version >= required_protocols[i].second)
+                    gui.protocols |= UINT32_C(1) << i;
             const auto bind = [&]<class T>(T*& target, const wl_interface& type, std::uint32_t required) {
                 if (target || std::strcmp(interface, type.name) || version < required) return false;
                 target = static_cast<T*>(wl_registry_bind(registry, name, &type, required));
@@ -99,10 +114,8 @@ const wl_registry_listener registry_listener{
             bind(gui.data_control, ext_data_control_manager_v1_interface, 1);
             bind(gui.focus_grabs, hyprland_focus_grab_manager_v1_interface, 1);
             bind(gui.output_manager, zxdg_output_manager_v1_interface, 3);
-#ifdef HYPRWORKS_HAS_PORTAL
             if (bind(gui.input_capture_manager, hyprland_input_capture_manager_v1_interface, 2))
                 gui.input_capture_manager_name = name;
-#endif
             bind_captures(gui, registry, name, interface);
             if (!std::strcmp(interface, wl_output_interface.name) && version >= 4) {
                 if (gui.outputs.size() >= 128) throw std::runtime_error("output limit reached");
@@ -131,14 +144,12 @@ const wl_registry_listener registry_listener{
     },
     .global_remove = [](void* data, wl_registry*, std::uint32_t name) {
         auto& gui = *static_cast<Gui*>(data);
-#ifdef HYPRWORKS_HAS_PORTAL
         if (name == gui.input_capture_manager_name) {
             if (gui.portal) for (std::size_t i = gui.portal->sessions.size(); i-- > 0;)
                 if (gui.portal->sessions[i].kind == PortalSession::Kind::input) gui.portal->close_session(i);
             hyprland_input_capture_manager_v1_destroy(gui.input_capture_manager);
             gui.input_capture_manager = nullptr; gui.input_capture_manager_name = 0;
         }
-#endif
         remove_capture_global(gui, name);
         std::erase_if(gui.outputs, [&](auto& output) {
             if (output->id != name) return false;
@@ -249,27 +260,6 @@ int on_outputs(lua_State* lua) {
     lua_pushboolean(lua, true); return 1;
 }
 
-int capabilities(lua_State* lua) {
-    auto& gui = gui_state(lua);
-    const bool layer = gui.layers, fraction = gui.fractions && gui.viewporter, ime = gui.text_input, clipboard = gui.data, grab = gui.focus_grabs;
-    const bool logical = gui.output_manager;
-    const bool workspace_capture = gui.capture_manager && gui.workspace_capture_manager && gui.capture_workspaces;
-    const bool external_parent = gui.importer, activation = gui.activation, modal = gui.dialogs;
-    lua_createtable(lua, 0, 10);
-    lua_pushboolean(lua, external_parent); lua_setfield(lua, -2, "external_parent");
-    lua_pushboolean(lua, activation); lua_setfield(lua, -2, "activation");
-    lua_pushboolean(lua, modal); lua_setfield(lua, -2, "modal");
-    lua_pushboolean(lua, workspace_capture); lua_setfield(lua, -2, "workspace_capture");
-    lua_pushboolean(lua, layer); lua_setfield(lua, -2, "layer_shell");
-    lua_pushboolean(lua, fraction); lua_setfield(lua, -2, "fractional_scale");
-    lua_pushboolean(lua, ime); lua_setfield(lua, -2, "text_input");
-    lua_pushboolean(lua, clipboard); lua_setfield(lua, -2, "clipboard");
-    lua_pushboolean(lua, gui.data_control != nullptr); lua_setfield(lua, -2, "background_clipboard");
-    lua_pushboolean(lua, grab); lua_setfield(lua, -2, "focus_grab");
-    lua_pushboolean(lua, logical); lua_setfield(lua, -2, "logical_outputs");
-    return 1;
-}
-
 }
 
 Gui::Gui(InvocationState& state) : owner(state) {}
@@ -293,21 +283,24 @@ void start_gui(InvocationState& state) {
     if (!gui.registry) throw std::runtime_error("cannot create Wayland registry");
     wl_registry_add_listener(gui.registry, &registry_listener, &gui);
     synchronize(gui); synchronize(gui);
-    if (!gui.compositor || !gui.shm || !gui.shell) throw std::runtime_error("compositor requires wl_compositor v6, wl_shm and xdg-shell v6");
+    for (std::size_t i = 0; i < std::size(required_protocols); ++i)
+        if (!(gui.protocols & (UINT32_C(1) << i)))
+            throw std::runtime_error(std::string("compositor requires ") + required_protocols[i].first +
+                " v" + std::to_string(required_protocols[i].second));
     gui.images.start(state.wake_fd);
+    gui.accessibility = std::make_unique<Accessibility>(gui);
 }
 
 void close_gui(Gui& gui) noexcept {
     if (gui.stopping) return;
     gui.stopping = true;
+    gui.accessibility.reset();
     auto& state = gui.owner;
     if (gui.read_prepared) { wl_display_cancel_read(gui.display); gui.read_prepared = false; }
     close_media(gui);
     gui.images.stop();
-#ifdef HYPRWORKS_HAS_PORTAL
     gui.portal.reset();
     if (gui.input_capture_manager) hyprland_input_capture_manager_v1_destroy(gui.input_capture_manager);
-#endif
     if (gui.windows) {
         close_windows(*gui.windows);
         unref(state.lua, gui.windows->on_change); unref(state.lua, gui.windows->on_status);
@@ -348,6 +341,30 @@ void close_gui(Gui& gui) noexcept {
     if (gui.xkb) xkb_context_unref(gui.xkb);
 }
 
+void begin_gui_shutdown(Gui& gui) {
+    if (gui.read_prepared) { wl_display_cancel_read(gui.display); gui.read_prepared = false; }
+    for (auto& binding : gui.media) if (binding && !binding->closed) binding->stop();
+    for (auto& binding : gui.image_loads) if (binding) binding->image->cancelled = true;
+    gui.images.request_stop();
+    if (gui.accessibility) gui.accessibility->stop();
+    if (gui.portal) gui.portal->stop();
+}
+
+bool advance_gui_shutdown(Gui& gui) {
+    bool ready = gui.images.stopped.load(std::memory_order_acquire);
+    for (auto& binding : gui.media) if (binding) ready &= binding->job.done.load(std::memory_order_acquire);
+    if (gui.portal) {
+        auto& portal = *gui.portal;
+        if (portal.launch_context)
+            for (unsigned turn = 0; turn < 16 && g_main_context_pending(portal.launch_context); ++turn)
+                g_main_context_iteration(portal.launch_context, false);
+        for (auto& email : portal.emails) ready &= email->done;
+        for (auto& job : portal.print_jobs) ready &= job->done.load(std::memory_order_acquire);
+        for (auto& job : portal.screenshots.jobs) ready &= job->done.load(std::memory_order_acquire);
+    }
+    return ready;
+}
+
 Gui::~Gui() { close_gui(*this); }
 
 void prepare_gui(Gui& gui, WaitSet& wait) {
@@ -356,29 +373,28 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
     check_display(gui);
     gui.wait_offset = wait.append({wl_display_get_fd(gui.display), POLLIN, 0});
     gui.clipboard.prepare(wait);
-    if (gui.event_count || gui.outputs_pending || gui.focus_pending) wait.due(Clock::time_point::min());
-    for (const auto& seat : gui.seats) wait.due(seat->repeat_at);
+    if (gui.accessibility) gui.accessibility->prepare(wait);
+    if (gui.event_count || gui.outputs_pending || gui.focus_pending) wait.include_deadline(Clock::time_point::min());
+    for (const auto& seat : gui.seats) wait.include_deadline(seat->repeat_at);
     for (const auto& surface : gui.surfaces) if (surface) {
         if (surface->activation)
-            wait.due(surface->activation->native ? surface->activation->deadline : Clock::time_point::min());
+            wait.include_deadline(surface->activation->native ? surface->activation->deadline : Clock::time_point::min());
         if (surface->closed || surface->close_pending || (surface->configured && surface->configure_pending) || surface->grab_pending ||
             (surface->mapped && surface->popup_reposition_pending) ||
             (surface->dirty && surface->configured && !surface->frame && !surface->waiting_buffer))
-            wait.due(Clock::time_point::min());
+            wait.include_deadline(Clock::time_point::min());
         for (const int index : surface->image_elements) {
             const auto& element = surface->elements[static_cast<std::size_t>(index)];
             if (element.image && !element.image_notified && element.image->ready())
-                wait.due(Clock::time_point::min());
+                wait.include_deadline(Clock::time_point::min());
         }
     }
     if (gui.windows) prepare_windows(*gui.windows, wait);
     prepare_captures(gui, wait);
     prepare_media(gui, wait);
-#ifdef HYPRWORKS_HAS_PORTAL
     if (gui.portal) prepare_portal(*gui.portal, wait);
-#endif
     if (wl_display_prepare_read(gui.display) == 0) gui.read_prepared = true;
-    else wait.due(Clock::time_point::min());
+    else wait.include_deadline(Clock::time_point::min());
     if (wl_display_flush(gui.display) < 0) {
         if (errno == EAGAIN) wait.fds[gui.wait_offset].events |= POLLOUT;
         else {
@@ -404,17 +420,14 @@ void read_gui(Gui& gui, const WaitSet& wait) {
     wl_display_dispatch_pending(gui.display);
     check_display(gui);
     if (gui.windows) read_windows(*gui.windows, wait);
-#ifdef HYPRWORKS_HAS_PORTAL
     if (gui.portal) read_portal(*gui.portal, wait);
-#endif
 }
 
 int dispatch_gui(Gui& gui) {
     auto& state = gui.owner;
     check_display(gui);
-#ifdef HYPRWORKS_HAS_PORTAL
-    if (gui.portal) dispatch_portal(*gui.portal);
-#endif
+    if (gui.portal && dispatch_portal(*gui.portal) < 0) return -1;
+    if (gui.portal && gui.portal->handle->closed && gui.portal->stopped()) gui.portal.reset();
     for (auto& surface : gui.surfaces)
         if (surface && !surface->closed && !surface->close_pending && surface->dismiss_focus_loss &&
             surface->focus_seen && !surface_focus(*surface).within)
@@ -437,6 +450,7 @@ int dispatch_gui(Gui& gui) {
         call_no_args(state.lua, gui.on_outputs) < 0) return -1;
     if (dispatch_input(gui) < 0) return -1;
     if (dispatch_clipboard(gui) < 0) return -1;
+    if (gui.accessibility && gui.accessibility->dispatch() < 0) return -1;
     for (auto& surface : gui.surfaces)
         if (surface && surface->close_pending && dispatch_close(*surface) < 0) return -1;
     for (auto& surface : gui.surfaces) {
@@ -489,14 +503,12 @@ int dispatch_gui(Gui& gui) {
 }
 
 void open_gui(lua_State* lua) {
-#ifdef HYPRWORKS_HAS_PORTAL
     register_portal(lua);
-#endif
     register_surfaces(lua);
     register_clipboard(lua);
     register_media(lua);
     const luaL_Reg functions[] = {
-        {"outputs", operation_call<outputs>}, {"on_outputs", operation_call<on_outputs>}, {"capabilities", operation_call<capabilities>},
+        {"outputs", operation_call<outputs>}, {"on_outputs", operation_call<on_outputs>},
         {nullptr, nullptr}
     };
     luaL_setfuncs(lua, functions, 0);
