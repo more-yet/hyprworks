@@ -17,6 +17,7 @@ resource lifetimes and asynchronous work.
 | `src/runner.cpp` | Command-line entry point |
 | `protocols/` | Compositor protocol definitions |
 | `share/` | Portal metadata and PAM service |
+| `examples/` | Lua presentation and integration examples |
 
 CMake builds `libhyprworks`, `libhyprworks-lua`, the `hyprworks` executable and
 the private `hyprworks-launch` helper. The native library is independent of Lua.
@@ -95,6 +96,16 @@ with a live conversation; deadlines and cancellation retire authorization.
 Response storage is wiped after use. Account defaults resolve NSS in detached
 jobs. Workers publish results through readiness descriptors and never enter Lua.
 Worker admission remains bounded while dependency calls finish.
+
+Pinentry owns a nonblocking Assuan connection over invocation stdin/stdout.
+One immutable request is active at a time. Response IDs, repetition checks,
+deadlines, framing and disconnect handling belong to native code; Lua supplies
+the prompt and decision. Native response buffers are bounded and wiped after
+writing or closure. An open pinentry connection blocks reload.
+
+Fcitx configuration composes the existing D-Bus client with Lua editors.
+Script dialogs compose entry arguments, surfaces, stdout and exit codes.
+These integrations use the existing invocation and resource lifetimes.
 
 ## Locking, idle and displays
 

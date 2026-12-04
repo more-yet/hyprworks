@@ -175,7 +175,7 @@ int property(sd_bus*, const char* name, const char* interface, const char* prope
         if (domain == application) {
             if (key == "Id") return sd_bus_message_append(output, "i", state.application_id);
             return sd_bus_message_append(output, "s", key == "ToolkitName" ? "Hyprworks" :
-                key == "AtspiVersion" ? "2.1" : "0.5.0");
+                key == "AtspiVersion" ? "2.1" : "0.5.1");
         }
         if (key == "NActions") return sd_bus_message_append(output, "i", 1);
         if (domain == text_interface) {

@@ -26,7 +26,7 @@ compositor to allocate that axis. Titles and application IDs are optional string
 
 Inputs expose `selection_color`, `caret_color`, `caret_width` and
 `placeholder_color`; focus outlines use `focus_color` and `focus_width`.
-Password inputs require a one-character UTF-8 `mask`. Text clips at its bounds;
+Password inputs use `password = true` and a one-character UTF-8 `mask`. Text clips at its bounds;
 `wrap = true` enables wrapping, and `ellipsize = true` enables end ellipsis for
 unwrapped text. Image sources select `path`, `icon` or `data` in that order.
 Icons require `theme` and logical `pixels`; themes are resolved through
@@ -641,6 +641,42 @@ properties retain their own duplicates. C++ `FileDescriptor` copies share owners
 Connections bound requests, queues, retained properties and message sizes at
 admission. Observe `on_status` for transport failure and release client state.
 
+### Fcitx configuration
+
+Fcitx5 exposes `org.fcitx.Fcitx.Controller1` at `/controller` on session-bus
+name `org.fcitx.Fcitx5`. Use `bus:call` with `destination`, `path`, `interface`,
+`member`, `signature`, `arguments` and `timeout` in milliseconds. Replies arrive
+as `reply` events with the returned request ID and either `arguments` or `error`.
+Arrays and structs are Lua arrays, dictionaries are tables, and variants are
+`{signature = "...", value = ...}`.
+
+| Method | Input | Output |
+|---|---|---|
+| `GetConfig` | `s` URI | `va(sa(sssva{sv}))` values and schema |
+| `SetConfig` | `sv` URI and values | none |
+| `InputMethodGroups` | none | `as` names |
+| `InputMethodGroupInfo` | `s` group | `sa(ss)` default layout and method/layout pairs |
+| `SetInputMethodGroupInfo` | `ssa(ss)` group, layout, pairs | none |
+| `AddInputMethodGroup`, `RemoveInputMethodGroup`, `SwitchInputMethodGroup` | `s` group | none |
+| `AvailableInputMethods` | none | `a(ssssssb)` method metadata |
+| `CurrentInputMethod`, `CurrentInputMethodGroup` | none | `s` |
+| `SetCurrentIM` | `s` method | none |
+| `GetAddonsV2` | none | `a(sssibbbasas)` addon metadata |
+| `SetAddonsState` | `a(sb)` addon/enabled pairs | none |
+
+Configuration URIs include `fcitx://config/global`, `fcitx://config/addon/NAME`
+and `fcitx://config/inputmethod/NAME`. Values form a recursive tree of `a{sv}`
+variants with `s` leaves. Booleans use `"True"`/`"False"` strings; lists use
+decimal-string keys starting at `"0"`. A schema section contains its name and
+options; each option contains name, type, label, default variant and constraints.
+
+Preserve unedited values when submitting a configuration tree. Use the
+`GetConfig` reply's unique `sender` for the corresponding `SetConfig` destination
+so a restarted engine cannot receive edits based on the previous instance.
+Refetch after saving to display the engine's accepted values. The
+[`fcitx.lua` example](examples/fcitx.lua) demonstrates this lifecycle for common
+global preferences. Lua owns editor selection, validation and application policy.
+
 ### Desktop portals
 
 `hw.portal(options)` starts the GUI invocation's native backend and returns a
@@ -1136,6 +1172,56 @@ failure. An error raised by `edit` preserves the original file and releases the 
 For a longer session, `local lock <close> = assert(hw.lock_file(lock_path))`
 holds the lock until scope exit or `lock:close()`. All participants must use
 the same lock path; leave the lock file in place between acquisitions.
+
+### GnuPG pinentry
+
+`hw.pinentry([timeout_seconds])` opens one invocation-owned pinentry connection
+over stdin/stdout. It requires `--no-watch`; the default timeout is 60 seconds.
+Timeouts range from 0 to 86400, with zero disabling the prompt deadline.
+The client can replace this value with `SETTIMEOUT`. An open connection suppresses
+reload, including SIGHUP.
+
+- `pinentry:status()` returns `phase` (`ready`, `finished`, `failed` or `closed`)
+  and an optional `error`.
+- `pinentry:on_status(callback)` and `pinentry:on_change(callback)` schedule
+  initial delivery and subsequent status/request changes. Callbacks receive
+  the handle. Passing `nil` removes a callback.
+- `pinentry:request()` returns `nil` or `{id, kind, fields, options}`.
+  `id` is a decimal string; `kind` is `secret`, `confirm` or `message`.
+- `pinentry:respond(id, decision[, secret[, repeated]])` accepts `accept`,
+  `reject` or `cancel`. It returns `true` or `nil, error`. Rejected validation
+  keeps the request active. Accepted secrets may be empty, contain at most
+  4096 bytes and contain no NUL. A `repeat` field, including an empty label,
+  requires an equal `repeated` value. `reject` produces “not confirmed”;
+  `cancel` produces “cancelled”. Message dismissal acknowledges the message.
+- `pinentry:close()` releases the connection and retires callbacks; it does not
+  flush a queued response. After responding, wait for the client's next request
+  or terminal status before quitting. Peer EOF retires an outstanding prompt.
+
+`fields` contains the client-supplied `title`, `description`, `prompt`, `error`,
+`ok`, `not_ok`, `cancel`, `repeat`, `repeat_error`, `repeat_ok`, `keyinfo`,
+`quality`, `quality_tooltip` and optional confirmation `focus` (`ok` or `cancel`).
+Unset fields are absent. Text setters are percent-decoded. `options` retains
+recognized Assuan options, including default labels, locale, display, terminal,
+owner and `pinentry-user-data` hints; these values are plain strings.
+`RESET` clears fields while preserving options and timeout.
+
+The native endpoint implements `GETPIN`, `CONFIRM`, `MESSAGE`, field setters,
+`OPTION`, `SETTIMEOUT`, `RESET`, `NOP`, `BYE` and `GETINFO` for `pid`, `version`
+and `flavor`. `GETPIN` and `MESSAGE` take no arguments. `CONFIRM` accepts only
+an optional `--focus=ok` or `--focus=cancel`. Options use `OPTION name[=value]`.
+Unknown commands/options and unsupported prompt arguments receive protocol errors.
+Quality inquiries, generated passphrases and external caching are not implemented.
+The cache-permission option is only a hint and never causes automatic storage.
+
+Keep stdin/stdout exclusive to the protocol. Native framing buffers are wiped
+after use; Lua strings and scene text retain their ordinary memory lifetimes.
+Clear password controls when retiring a prompt and avoid retaining secret strings.
+[`examples/pinentry.lua`](examples/pinentry.lua) provides a graphical entry.
+The C++ API in [`pinentry.hpp`](include/hyprworks/pinentry.hpp) accepts explicit
+input/output descriptors, duplicates them with close-on-exec, temporarily enables
+nonblocking I/O and restores their flags on closure. Callers keep those descriptor
+streams exclusive until the connection closes.
 
 ### Polkit authentication
 

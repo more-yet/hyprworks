@@ -12,7 +12,7 @@ connections to the operating system.
 - Workspace/window observers, global shortcuts, previews and focus control.
 - Audio, networking, Bluetooth, power, brightness, displays and removable storage.
 - PAM session locking, idle notifications and output power control.
-- Notifications, tray menus, media controls, application launching, secrets and Polkit.
+- Notifications, tray menus, media controls, application launching, secrets, Polkit and GnuPG pinentry.
 - Screenshots, recording, PipeWire sharing, remote input and portal dialogs.
 - Timers, processes, files, watches and D-Bus clients and services.
 
@@ -22,7 +22,7 @@ Hyprworks targets current Hyprland on Arch Linux with systemd and a user D-Bus
 session. All build dependencies are required:
 
 - A C++23 compiler, CMake 4.5+, Ninja and pkg-config.
-- Lua, json-c, libsystemd, GIO, libsecret, libpulse, polkit-agent and PAM.
+- Lua, json-c, libsystemd, GIO, libsecret, libpulse, polkit-agent, PAM and libgpg-error.
 - Wayland client, scanner and protocols; xkbcommon.
 - Cairo, Pango, Fontconfig, libpng, librsvg, libturbojpeg and libwebp.
 - AT-SPI2, PipeWire, libeis, FFmpeg with libx264 encoding, and CUPS.
@@ -36,8 +36,9 @@ cmake --build build
 sudo cmake --install build
 ```
 
-The installation provides `hyprworks`, C++ libraries and headers, portal metadata
-and the `hyprworks` PAM service. Packagers can stage installation with `DESTDIR`.
+The installation provides `hyprworks`, C++ libraries and headers, portal metadata,
+the `hyprworks` PAM service and Lua examples under `share/hyprworks/examples`.
+Packagers can stage installation with `DESTDIR`.
 
 ## Create an application
 
@@ -168,6 +169,58 @@ another configured service with `pam_service`.
 For automatic suspension, wait for the lock's `locked` phase before suspending.
 Use logind delay inhibitors during suspend preparation. A terminated locker
 leaves the compositor locked, so configure the session's locker recovery.
+
+### GnuPG pinentry
+
+Copy the installed `pinentry.lua` example into your application directory and
+adapt its appearance. Create an executable launcher such as
+`~/.local/bin/hyprworks-pinentry`:
+
+```sh
+#!/bin/sh
+export HYPRWORKS_CONFIG_DIR="$HOME/.config/my-desktop"
+exec /usr/bin/hyprworks --no-watch --entry pinentry.lua -- "$@"
+```
+
+Set its absolute path in `~/.gnupg/gpg-agent.conf`:
+
+```ini
+pinentry-program /home/YOUR_USER/.local/bin/hyprworks-pinentry
+```
+
+Run `gpgconf --reload gpg-agent` after changing the configuration. The launcher
+runs inside the graphical session and needs its Wayland environment. GnuPG's
+arguments are passed to Lua; the example uses the session display. The entry
+reserves stdin/stdout for the pinentry protocol and writes diagnostics to stderr.
+It handles passphrase entry, repetition, confirmation and `MESSAGE` prompts.
+GnuPG informational prompts sent as `CONFIRM --one-button` are rejected.
+See the [pinentry API](API.md#gnupg-pinentry) for custom presentation.
+
+### Input-method settings and script dialogs
+
+Fcitx5 settings are available through `hw.dbus`. The installed `fcitx.lua`
+example edits common global preferences directly through the running engine:
+
+```sh
+HYPRWORKS_CONFIG_DIR=/usr/share/hyprworks/examples \
+    hyprworks --no-watch --entry fcitx.lua
+```
+
+Your application can expose groups, input methods and addon settings through the
+same [Fcitx configuration interface](API.md#fcitx-configuration).
+
+For shell callers, `dialog.lua` accepts `message`, `confirm` or `input`, followed
+by a title and message. Input dialogs accept an optional initial value and print
+the accepted text to stdout. Exit codes are 0 for acceptance, 1 for cancellation
+and 2 for invalid arguments or output failure:
+
+```sh
+HYPRWORKS_CONFIG_DIR=/usr/share/hyprworks/examples \
+    hyprworks --no-watch --entry dialog.lua -- confirm "Update" "Install updates?"
+```
+
+Copy these Lua entries into your application to customize their controls and
+presentation.
 
 ## Reference
 

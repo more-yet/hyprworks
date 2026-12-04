@@ -17,6 +17,11 @@ namespace {
 
 constexpr std::size_t max_script_bytes = 4 * 1024 * 1024;
 
+bool reload_blocked(const InvocationState& state) {
+    return (state.gui && state.gui->session_lock && state.gui->session_lock->active()) ||
+        (state.pinentry && state.pinentry->connection.status().phase == pinentry::Phase::ready);
+}
+
 template<class Visit>
 void active_connections(InvocationState& state, Visit visit) {
     for (auto& b : state.workspaces) if (b) visit(*b, b->connection);
@@ -36,6 +41,7 @@ void active_connections(InvocationState& state, Visit visit) {
     if (auto& b = state.shortcuts; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.desktop; b && !b->closed) visit(*b, b->entries);
     if (auto& b = state.polkit; b && !b->closed) visit(*b, b->agent);
+    if (auto& b = state.pinentry; b && !b->closed) visit(*b, b->connection);
 }
 
 template<class Prepared>
@@ -94,8 +100,8 @@ int quit(lua_State* lua) {
 int reload(lua_State* lua) {
     auto& state = invocation(lua);
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    if (state.gui && state.gui->session_lock && state.gui->session_lock->active())
-        return luaL_error(lua, "cannot reload an active session locker");
+    if (reload_blocked(state))
+        return luaL_error(lua, "cannot reload an active session locker or pinentry connection");
     state.requests.fetch_or(SignalSource::reload, std::memory_order_release);
     wake(state);
     return 0;
@@ -126,6 +132,7 @@ int open_module(lua_State* lua) {
     register_tray(lua);
     register_desktop(lua);
     register_polkit(lua);
+    register_pinentry(lua);
     open_gui(lua);
     return 1;
 }
@@ -143,7 +150,7 @@ int read_signals(InvocationState& state) noexcept {
         if (!bytes) return EPIPE;
     }
     auto pending = state.signals->pending.exchange(0, std::memory_order_relaxed);
-    if (state.gui && state.gui->session_lock && state.gui->session_lock->active()) pending &= ~SignalSource::reload;
+    if (reload_blocked(state)) pending &= ~SignalSource::reload;
     state.requests.fetch_or(pending, std::memory_order_release);
     return 0;
 }
@@ -151,7 +158,7 @@ int read_signals(InvocationState& state) noexcept {
 void interrupt_hook(lua_State* lua, lua_Debug*) {
     auto& state = invocation(lua);
     if (read_signals(state)) luaL_error(lua, "cannot read runtime signal descriptor");
-    if (state.gui && state.gui->session_lock && state.gui->session_lock->active())
+    if (reload_blocked(state))
         state.requests.fetch_and(~SignalSource::reload, std::memory_order_acq_rel);
     if (state.closing || state.requests.load(std::memory_order_relaxed)) {
         lua_pushlightuserdata(lua, &interrupted);
@@ -311,6 +318,7 @@ void Invocation::close() noexcept {
     state.power_profiles.reset();
     state.storage.reset();
     state.brightness.reset();
+    state.pinentry.reset();
     state.loaded = false;
 }
 
@@ -357,7 +365,7 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
 }
 
 bool Invocation::running() const noexcept {
-    if (state_->gui && state_->gui->session_lock && state_->gui->session_lock->active())
+    if (reload_blocked(*state_))
         state_->requests.fetch_and(~SignalSource::reload, std::memory_order_acq_rel);
     return state_->loaded && !state_->closing && !state_->requests.load(std::memory_order_acquire);
 }
@@ -523,6 +531,8 @@ void Invocation::dispatch() {
         status = deliver_results(state.lua, *state.desktop, push_action_result);
     if (status >= 0 && state.polkit)
         status = dispatch_polkit(state.lua, *state.polkit);
+    if (status >= 0 && state.pinentry)
+        status = deliver_observer(state.lua, *state.pinentry);
     if (status >= 0)
         status = dispatch_utilities(state.lua, state);
     if (status >= 0 && state.gui && !state.requests.load(std::memory_order_relaxed))

@@ -101,9 +101,9 @@ struct MenuConnection::State {
         auto& state = *static_cast<State*>(data);
         state.query = sd_bus_slot_unref(state.query);
         try {
-            const auto* error = sd_bus_message_get_error(message);
+            if (const auto* error = sd_bus_message_get_error(message))
+                throw std::runtime_error(error->message ? error->message : error->name);
             if (state.layout) {
-                if (error) throw std::runtime_error(error->message ? error->message : error->name);
                 require(sd_bus_message_read(message, "u", &state.pending.remote_revision));
                 read_item(message, state.pending, -1, 0, state.bytes, state.binary);
                 std::vector<std::int32_t> ids;
@@ -114,9 +114,7 @@ struct MenuConnection::State {
                 publish_snapshot(state.snapshot, state.pending);
                 state.deadline.reset(); state.status = {Phase::ready, {}};
             } else {
-                if (!error) read_properties(message, state.pending, nullptr, state.bytes, state.binary);
-                else if (!sd_bus_error_has_name(error, SD_BUS_ERROR_UNKNOWN_INTERFACE) && !sd_bus_error_has_name(error, SD_BUS_ERROR_UNKNOWN_METHOD))
-                    throw std::runtime_error(error->message ? error->message : error->name);
+                read_properties(message, state.pending, nullptr, state.bytes, state.binary);
                 state.layout = true; state.send_query();
             }
         } catch (...) { state.callback_error = std::current_exception(); }

@@ -19,6 +19,7 @@
 #include <hyprworks/audio.hpp>
 #include <hyprworks/upower.hpp>
 #include <hyprworks/polkit.hpp>
+#include <hyprworks/pinentry.hpp>
 
 #include "../lua/binding.hpp"
 #include <atomic>
@@ -314,6 +315,20 @@ struct PolkitBinding {
     bool closed = false, status_pending = false;
 };
 
+struct PinentryBinding {
+    pinentry::Connection connection;
+    pinentry::WaitSet wait;
+    std::size_t offset = 0;
+    int handle = LUA_NOREF, on_status = LUA_NOREF, on_change = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false, status_pending = false, change_pending = false;
+    bool pending() const { return status_pending || change_pending; }
+    void retain(pinentry::Update update) {
+        status_pending |= update.status_changed;
+        change_pending |= update.request_changed;
+    }
+};
+
 struct KeyringBinding {
     keyring::Connection connection;
     keyring::WaitSet wait;
@@ -443,6 +458,7 @@ struct InvocationState {
     std::optional<BrightnessBinding> brightness;
     std::unique_ptr<Gui> gui;
     std::optional<PolkitBinding> polkit;
+    std::optional<PinentryBinding> pinentry;
 };
 
 inline InvocationState& invocation(lua_State* lua) {
@@ -549,6 +565,7 @@ void register_host(lua_State* lua);
 int dispatch_utilities(lua_State* lua, InvocationState& state);
 void read_clock_change(InvocationState& state);
 void register_polkit(lua_State* lua);
+void register_pinentry(lua_State* lua);
 int dispatch_polkit(lua_State* lua, PolkitBinding& binding);
 void register_dbus(lua_State* lua);
 void push_bus_event(lua_State* lua, const dbus::Event& event);

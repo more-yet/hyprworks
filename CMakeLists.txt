@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.5.0 LANGUAGES C CXX)
+project(hyprworks VERSION 0.5.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 include(GNUInstallDirs)
@@ -10,7 +10,7 @@ find_package(Threads REQUIRED)
 find_package(Cups 2.4 REQUIRED)
 pkg_check_modules(HYPRWORKS_NATIVE REQUIRED IMPORTED_TARGET
     json-c>=0.19 libsystemd>=262 wayland-client>=1.26.0
-    gio-unix-2.0>=2.90.1 libsecret-1>=0.21.8 libpulse>=17.0 polkit-agent-1>=128 pam>=1.7.1)
+    gio-unix-2.0>=2.90.1 libsecret-1>=0.21.8 libpulse>=17.0 polkit-agent-1>=128 pam>=1.7.1 gpg-error)
 pkg_check_modules(HYPRWORKS_LUA REQUIRED IMPORTED_TARGET
     lua>=5.5.1 wayland-client>=1.26.0 xkbcommon>=1.13.2
     cairo pangocairo libpng librsvg-2.0 libturbojpeg>=3.0 libwebp fontconfig atspi-2
@@ -31,7 +31,7 @@ add_library(hyprworks SHARED
     src/native/hyprland/workspaces.cpp src/native/hyprland/protocol.cpp src/native/hyprland/shortcuts.cpp
     src/native/host.cpp src/native/launch.cpp src/native/dbus.cpp src/native/dbusmenu.cpp src/native/mime.cpp
     src/native/audio.cpp src/native/connectivity.cpp src/native/keyring.cpp src/native/authentication.cpp src/native/desktop.cpp src/native/mpris.cpp
-    src/native/notifications.cpp src/native/polkit.cpp src/native/logind.cpp src/native/storage.cpp
+    src/native/notifications.cpp src/native/polkit.cpp src/native/pinentry.cpp src/native/logind.cpp src/native/storage.cpp
     src/native/power_profiles.cpp src/native/brightness.cpp src/native/tray.cpp src/native/upower.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/hyprland-global-shortcuts-v1-protocol.c")
 add_library(hyprworks::hyprworks ALIAS hyprworks)
@@ -43,6 +43,7 @@ target_include_directories(hyprworks PUBLIC
 target_link_libraries(hyprworks PRIVATE PkgConfig::HYPRWORKS_NATIVE Threads::Threads ${CMAKE_DL_LIBS})
 file(RELATIVE_PATH HYPRWORKS_HELPER_FROM_LIBRARY "${CMAKE_INSTALL_FULL_LIBDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}")
 target_compile_definitions(hyprworks PRIVATE
+    HYPRWORKS_VERSION="${PROJECT_VERSION}"
     HYPRWORKS_LAUNCH_BUILD_DIRECTORY="$<TARGET_FILE_DIR:hyprworks>"
     HYPRWORKS_LAUNCH_HELPER_RELATIVE="${HYPRWORKS_HELPER_FROM_LIBRARY}/hyprworks-launch")
 
@@ -92,7 +93,7 @@ endforeach()
 add_library(hyprworks-lua SHARED
     src/runtime/invocation.cpp src/lua/host.cpp src/lua/hyprland/workspaces.cpp src/lua/hyprland/shortcuts.cpp
     src/lua/audio.cpp src/lua/connectivity.cpp src/lua/keyring.cpp src/lua/dbus.cpp src/lua/desktop.cpp src/lua/mpris.cpp
-    src/lua/notifications.cpp src/lua/polkit.cpp src/lua/logind.cpp src/lua/storage.cpp
+    src/lua/notifications.cpp src/lua/polkit.cpp src/lua/pinentry.cpp src/lua/logind.cpp src/lua/storage.cpp
     src/lua/power_profiles.cpp src/lua/brightness.cpp src/lua/tray.cpp src/lua/upower.cpp
     src/gui/gui.cpp src/gui/surface.cpp src/gui/session_lock.cpp src/gui/idle.cpp src/gui/displays.cpp src/gui/input.cpp src/gui/render.cpp src/gui/images.cpp
     src/gui/icons.cpp src/gui/windows.cpp src/gui/media.cpp src/gui/portal.cpp src/gui/portal_clipboard.cpp src/gui/portal_remote.cpp src/gui/printing.cpp src/gui/screenshots.cpp src/gui/accessibility.cpp
@@ -124,6 +125,7 @@ install(DIRECTORY include/hyprworks DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/hyprworks")
 install(DIRECTORY protocols/ DESTINATION "${CMAKE_INSTALL_DATADIR}/hyprworks/protocols")
 install(FILES README.md API.md ARCHITECTURE.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(DIRECTORY examples/ DESTINATION "${CMAKE_INSTALL_DATADIR}/hyprworks/examples")
 install(EXPORT hyprworks-targets NAMESPACE hyprworks:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")
 configure_package_config_file(cmake/hyprworksConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")
