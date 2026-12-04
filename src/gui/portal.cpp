@@ -1,6 +1,7 @@
 #include "../runtime/invocation.hpp"
 #include "gui.hpp"
 #include "portal.hpp"
+#include "session_lock.hpp"
 #include <glib.h>
 #include <spa/param/video/format-utils.h>
 #include <algorithm>
@@ -13,6 +14,9 @@
 #include <pwd.h>
 #include <charconv>
 #include <tuple>
+#include <map>
+#include <thread>
+#include <fcntl.h>
 
 namespace hyprworks::lua {
 namespace {
@@ -33,6 +37,11 @@ constexpr char input_capture[] = "org.freedesktop.impl.portal.InputCapture";
 constexpr char inhibit[] = "org.freedesktop.impl.portal.Inhibit";
 constexpr char account[] = "org.freedesktop.impl.portal.Account";
 constexpr char launcher[] = "org.freedesktop.impl.portal.DynamicLauncher";
+constexpr char background[] = "org.freedesktop.impl.portal.Background";
+constexpr char wallpaper[] = "org.freedesktop.impl.portal.Wallpaper";
+constexpr char usb[] = "org.freedesktop.impl.portal.Usb";
+constexpr char clipboard[] = "org.freedesktop.impl.portal.Clipboard";
+constexpr char remote_desktop[] = "org.freedesktop.impl.portal.RemoteDesktop";
 constexpr char lockdown[] = "org.freedesktop.impl.portal.Lockdown";
 constexpr char notification[] = "org.freedesktop.impl.portal.Notification";
 constexpr char email[] = "org.freedesktop.impl.portal.Email";
@@ -47,6 +56,7 @@ constexpr char request_interface[] = "org.freedesktop.impl.portal.Request";
 constexpr char portal_type[] = "hyprworks.portal";
 constexpr auto request_timeout = std::chrono::minutes(3);
 constexpr std::size_t stream_limit = 256 * 1024 * 1024;
+std::atomic<unsigned> account_jobs{0};
 
 Value number(std::uint64_t value, const char* signature = "u") { return {signature, value}; }
 Value text(std::string value, const char* signature = "s") { return {signature, std::move(value)}; }
@@ -79,8 +89,7 @@ const Value* lookup_option(const Value& options, std::string_view name) {
 
 const Value* option(const Value& options, std::string_view name, std::string_view signature) {
     const auto* value = lookup_option(options, name);
-    if (value && value->signature != signature) throw std::runtime_error("invalid portal option type: " + std::string(name));
-    return value;
+    return value && value->signature == signature ? value : nullptr;
 }
 
 const std::string& dialog_text(const Value& value, std::size_t& bytes, std::size_t limit = 16384) {
@@ -135,8 +144,7 @@ std::vector<PortalChoice> access_choices(const Value& value, std::size_t& bytes)
                 choice.options.push_back({id, dialog_text(pair[1], bytes)});
         }
         choice.initial = dialog_text(fields[3], bytes, 255);
-        if (!choice.initial.empty() && !choice.accepts(choice.initial))
-            throw std::runtime_error("unknown initial portal choice");
+        if (!choice.accepts(choice.initial)) choice.initial.clear();
         result.push_back(std::move(choice));
     }
     return result;
@@ -377,6 +385,8 @@ const hyprland_input_capture_v1_listener input_capture_listener{
         auto& input = *static_cast<PortalInput*>(data);
         protocol(input.owner.gui, [&] {
             input.enabled = false;
+            input.activation.reset();
+            for (auto& session : input.owner.sessions) if (session.path == input.path) session.clipboard.reset();
             require(input.owner.bus.emit(path, input_capture, "Disabled",
                 {text(input.path, "o"), dictionary({})}, input.owner.frontend));
         });
@@ -385,6 +395,9 @@ const hyprland_input_capture_v1_listener input_capture_listener{
         auto& input = *static_cast<PortalInput*>(data);
         protocol(input.owner.gui, [&] {
             input.activation = activation;
+            for (auto& session : input.owner.sessions)
+                if (session.path == input.path && session.clipboard_granted)
+                    session.clipboard = std::make_unique<PortalClipboard>(input.owner, input.path);
             require(input.owner.bus.emit(path, input_capture, "Activated", {text(input.path, "o"),
                 dictionary({{"activation_id", number(activation)}, {"barrier_id", number(barrier)},
                     {"cursor_position", {"(dd)", Body{{"d", wl_fixed_to_double(x)}, {"d", wl_fixed_to_double(y)}}}}})},
@@ -395,6 +408,7 @@ const hyprland_input_capture_v1_listener input_capture_listener{
         auto& input = *static_cast<PortalInput*>(data);
         protocol(input.owner.gui, [&] {
             input.activation.reset();
+            for (auto& session : input.owner.sessions) if (session.path == input.path) session.clipboard.reset();
             require(input.owner.bus.emit(path, input_capture, "Deactivated", {text(input.path, "o"),
                 dictionary({{"activation_id", number(activation)}})}, input.owner.frontend));
         });
@@ -675,9 +689,8 @@ PortalFiles::PortalFiles(const dbus::Event& event, std::size_t& bytes) {
         }
         if (const auto* value = option(options, "current_filter", "(sa(us))")) {
             auto filter = file_filter(*value, bytes);
-            if (!filters.empty() && !std::ranges::contains(filters, filter))
-                throw std::runtime_error("initial file filter was not offered");
-            current_filter = std::move(filter);
+            if (filters.empty() || std::ranges::contains(filters, filter))
+                current_filter = std::move(filter);
         }
     }
 }
@@ -710,8 +723,6 @@ void PortalFiles::results(const Value& input, Body& fields) const {
     std::size_t bytes = 0;
     for (const auto& entry : items(*values)) {
         auto uri = file_uri(entry, bytes);
-        if (std::ranges::any_of(uris, [&](const auto& old) { return string(old) == uri; }))
-            throw std::runtime_error("file selection contains duplicates");
         uris.push_back(text(std::move(uri)));
     }
     add_field(fields, "uris", {"as", std::move(uris)});
@@ -719,9 +730,8 @@ void PortalFiles::results(const Value& input, Body& fields) const {
         if (const auto* value = option(input, "writable", "b")) add_field(fields, "writable", *value);
     if (const auto* value = option(input, "current_filter", "(sa(us))")) {
         auto filter = file_filter(*value, bytes);
-        if (!std::ranges::contains(filters, filter) && (!current_filter || filter != *current_filter))
-            throw std::runtime_error("selected file filter was not offered");
-        add_field(fields, "current_filter", filter.value());
+        if (std::ranges::contains(filters, filter) || (current_filter && filter == *current_filter))
+            add_field(fields, "current_filter", filter.value());
     }
 }
 
@@ -731,18 +741,52 @@ PortalDialog::PortalDialog(const dbus::Event& event) : request(event.id) {
     if (event.interface == app_chooser) kind = Kind::application;
     else if (event.interface == file_chooser) kind = Kind::files;
     else if (event.interface == account) kind = Kind::account;
-    else if (event.interface == launcher) kind = Kind::launcher;
+    else if (event.interface == launcher) kind = event.member == "RequestInstallToken" ? Kind::launcher_token : Kind::launcher;
+    else if (event.interface == background) kind = Kind::background;
+    else if (event.interface == wallpaper) kind = Kind::wallpaper;
+    else if (event.interface == usb) kind = Kind::usb;
     else if (event.interface == printing) kind = Kind::print;
     else if (event.interface == screenshot) kind = event.member == "PickColor" ? Kind::color : Kind::screenshot;
     else kind = Kind::access;
+    if (kind == Kind::launcher_token) {
+        app = dialog_text(args[0], bytes, 255);
+        return;
+    }
     path = dialog_text(args[0], bytes, 1024);
     if (!path.starts_with("/org/freedesktop/portal/desktop/request/"))
         throw std::runtime_error("invalid portal request identity");
-    app = dialog_text(args[1], bytes, 255);
-    parent = dialog_text(args[2], bytes, 4096);
+    if (kind == Kind::background) {
+        app = dialog_text(args[1], bytes, 255);
+        title = dialog_text(args[2], bytes, 255);
+        return;
+    }
+    app = dialog_text(args[kind == Kind::usb ? 2 : 1], bytes, 255);
+    parent = dialog_text(args[kind == Kind::usb ? 1 : 2], bytes, 4096);
     const auto& options = args.back();
     if (const auto* value = option(options, "modal", "b")) modal = std::get<bool>(value->data);
-    if (kind == Kind::application) {
+    if (kind == Kind::wallpaper) {
+        uri = file_uri(args[3], bytes);
+        auto target = dialog_option(options, "set-on", bytes);
+        if (target.empty()) target = "both";
+        if (target != "background" && target != "lockscreen" && target != "both")
+            throw std::runtime_error("invalid wallpaper target");
+        const auto* preview = option(options, "show-preview", "b");
+        details = dictionary({{"set-on", text(std::move(target))}, {"show-preview", {"b", preview && std::get<bool>(preview->data)}}});
+    } else if (kind == Kind::usb) {
+        if (items(args[3]).empty() || items(args[3]).size() > 64) throw std::runtime_error("expected 1..64 USB devices");
+        Body devices;
+        for (const auto& entry : items(args[3])) {
+            const auto& fields = items(entry);
+            const auto id = dialog_text(fields[0], bytes, 255);
+            if (id.empty() || std::ranges::find(usb_devices, id, &UsbDevice::id) != usb_devices.end())
+                throw std::runtime_error("invalid or duplicate USB device identity");
+            const auto* writable = option(fields[2], "writable", "b");
+            const bool write = writable && std::get<bool>(writable->data);
+            usb_devices.push_back({id, write});
+            devices.push_back({"(sa{sv}a{sv})", Body{text(id), fields[1], dictionary({{"writable", {"b", write}}})}});
+        }
+        details = dictionary({{"devices", {"a(sa{sv}a{sv})", std::move(devices)}}});
+    } else if (kind == Kind::application) {
         applications = application_choices(args[3]);
         last_choice = dialog_option(options, "last_choice", bytes);
         content_type = dialog_option(options, "content_type", bytes);
@@ -761,13 +805,7 @@ PortalDialog::PortalDialog(const dbus::Event& event) : request(event.id) {
         files.emplace(event, bytes);
     } else if (kind == Kind::account) {
         body = dialog_option(options, "reason", bytes);
-        passwd record{}, *found = nullptr;
-        std::array<char, 16384> buffer{};
-        if (getpwuid_r(getuid(), &record, buffer.data(), buffer.size(), &found) || !found)
-            throw std::runtime_error("cannot resolve the current user");
-        std::string name = record.pw_gecos ? record.pw_gecos : record.pw_name;
-        name.resize(name.find(',') == std::string::npos ? name.size() : name.find(','));
-        details = dictionary({{"id", text(record.pw_name)}, {"name", text(std::move(name))}, {"image", text({})}});
+        details = dictionary({{"loading", {"b", true}}});
     } else if (kind == Kind::launcher) {
         title = dialog_text(args[3], bytes, 255);
         if (title.empty()) throw std::runtime_error("launcher requires a name");
@@ -843,7 +881,8 @@ Value PortalDialog::snapshot() const {
         }
         fields.push_back({"{sv}", Body{text("choices"), {"v", Body{{"a(ssa(ss)s)", std::move(offered)}}}}});
     }
-    static const char* kinds[] = {"application", "access", "files", "account", "launcher", "print", "screenshot", "color"};
+    static const char* kinds[] = {"application", "access", "files", "account", "launcher", "print", "screenshot", "color",
+        "background", "wallpaper", "usb", "launcher_token"};
     auto result = dictionary({{"id", number(token, "t")}, {"revision", number(revision, "t")},
         {"kind", text(kinds[static_cast<unsigned>(kind)])},
         {"app_id", text(app)}, {"request_path", text(path)}, {"parent_window", text(parent)}, {"options", std::move(options)}});
@@ -860,6 +899,32 @@ Value PortalDialog::snapshot() const {
 }
 
 Value PortalDialog::results(const Value& input) const {
+    if (account_lookup) throw std::runtime_error("account information is still loading");
+    if (kind == Kind::launcher_token || kind == Kind::wallpaper) return dictionary({});
+    if (kind == Kind::background) {
+        const auto* result = option(input, "result", "u");
+        if (!result || integer(*result) > 2) throw std::runtime_error("background decision requires result 0, 1 or 2");
+        return dictionary({{"result", *result}});
+    }
+    if (kind == Kind::usb) {
+        const auto* devices = option(input, "devices", "a(sa{sv})");
+        if (!devices || items(*devices).size() > usb_devices.size()) throw std::runtime_error("invalid USB device selection");
+        Body selected;
+        std::vector<std::string> seen;
+        for (const auto& entry : items(*devices)) {
+            const auto& fields = items(entry);
+            const auto& id = string(fields[0]);
+            const auto found = std::ranges::find(usb_devices, id, &UsbDevice::id);
+            if (found == usb_devices.end() || std::ranges::contains(seen, id))
+                throw std::runtime_error("USB selection contains an unavailable or duplicate device");
+            const auto* writable = option(fields[1], "writable", "b");
+            const bool write = writable && std::get<bool>(writable->data);
+            if (write && !found->writable) throw std::runtime_error("USB selection escalates requested access");
+            seen.push_back(id);
+            selected.push_back({"(sa{sv})", Body{text(id), dictionary({{"writable", {"b", write}}})}});
+        }
+        return dictionary({{"devices", {"a(sa{sv})", std::move(selected)}}});
+    }
     if (kind == Kind::color) {
         const auto* color = option(input, "color", "(ddd)");
         if (!color || !std::ranges::all_of(items(*color), [](const auto& channel) {
@@ -978,6 +1043,41 @@ PortalStream::~PortalStream() {
     owner.stream_bytes -= reserved;
 }
 
+std::shared_ptr<PortalAccount> PortalAccount::start(int wake) {
+    if (account_jobs.fetch_add(1) >= 8) {
+        account_jobs.fetch_sub(1);
+        throw std::runtime_error("account lookup limit reached");
+    }
+    std::shared_ptr<PortalAccount> job;
+    try { job = std::make_shared<PortalAccount>(); }
+    catch (...) { account_jobs.fetch_sub(1); throw; }
+    job->wake_fd = fcntl(wake, F_DUPFD_CLOEXEC, 3);
+    if (job->wake_fd < 0) throw std::runtime_error("cannot retain account lookup readiness");
+    std::thread([job] {
+        try {
+            passwd record{}, *found = nullptr;
+            std::array<char, 16384> buffer{};
+            if (getpwuid_r(getuid(), &record, buffer.data(), buffer.size(), &found) || !found)
+                job->failed = true;
+            else {
+                job->id = record.pw_name;
+                job->name = record.pw_gecos ? record.pw_gecos : record.pw_name;
+                if (const auto comma = job->name.find(','); comma != std::string::npos) job->name.resize(comma);
+                job->failed = !g_utf8_validate(job->id.data(), static_cast<gssize>(job->id.size()), nullptr) ||
+                    !g_utf8_validate(job->name.data(), static_cast<gssize>(job->name.size()), nullptr);
+            }
+        } catch (...) { job->failed = true; }
+        job->done.store(true, std::memory_order_release);
+        const std::uint64_t one = 1;
+        while (write(job->wake_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    }).detach();
+    return job;
+}
+PortalAccount::~PortalAccount() {
+    if (wake_fd >= 0) close(wake_fd);
+    account_jobs.fetch_sub(1);
+}
+
 Portal::Portal(Gui& gui, int fps, std::string directory, PortalAppearance appearance, PortalLockdown restrictions)
     : gui(gui), fps(fps), screenshots(std::move(directory)), appearance(appearance), restrictions(restrictions) {
     sessions.reserve(8);
@@ -1025,6 +1125,21 @@ Portal::Portal(Gui& gui, int fps, std::string directory, PortalAppearance appear
     require(bus.export_interface(path, launcher,
         {{"PrepareInstall", "osssva{sv}", "ua{sv}"}, {"RequestInstallToken", "sa{sv}", "u"}}, {},
         {{"version", number(1), true}, {"SupportedLauncherTypes", number(3), true}}, request_timeout));
+    require(bus.export_interface(path, background,
+        {{"GetAppState", "", "a{sv}"}, {"NotifyBackground", "oss", "ua{sv}"}},
+        {{"RunningApplicationsChanged", ""}}, {}, request_timeout));
+    require(bus.export_interface(path, wallpaper, {{"SetWallpaperURI", "osssa{sv}", "u"}}, {}, {}, request_timeout));
+    require(bus.export_interface(path, usb, {{"AcquireDevices", "ossa(sa{sv}a{sv})a{sv}", "ua{sv}"}}, {},
+        {{"version", number(1), true}}, request_timeout));
+    require(bus.export_interface(path, clipboard,
+        {{"RequestClipboard", "oa{sv}", ""}, {"SetSelection", "oa{sv}", ""}, {"SelectionWrite", "ou", "h"},
+         {"SelectionWriteDone", "oub", ""}, {"SelectionRead", "os", "h"}},
+        {{"SelectionOwnerChanged", "oa{sv}"}, {"SelectionTransfer", "osu"}},
+        {{"version", number(1), true}}, std::chrono::seconds(10)));
+    require(bus.export_interface(path, remote_desktop,
+        {{"CreateSession", "oosa{sv}", "ua{sv}"}, {"SelectDevices", "oosa{sv}", "ua{sv}"},
+         {"Start", "oossa{sv}", "ua{sv}"}, {"ConnectToEIS", "osa{sv}", "h"}}, {},
+        {{"version", number(2), true}, {"AvailableDeviceTypes", number(0), false}}, request_timeout));
     std::vector<dbus::Property> properties;
     const auto values = restrictions.values();
     for (std::size_t i = 0; i < lockdown_keys.size(); ++i)
@@ -1118,14 +1233,21 @@ std::expected<void, std::string> Portal::close_dialog(std::size_t index, std::ui
     const auto& dialog = dialogs[index];
     if (code) screenshots.cancel(dialog.token);
     for (auto& job : print_jobs) if (job->token == dialog.token) { job->cancelled = true; job->token = 0; }
-    const auto replied = bus.reply(dialog.request, {number(code), std::move(results)});
-    (void)bus.unexport(dialog.path, request_interface);
+    const bool simple = dialog.kind == PortalDialog::Kind::launcher_token || dialog.kind == PortalDialog::Kind::wallpaper;
+    if (dialog.kind == PortalDialog::Kind::background && code) results = dictionary({{"result", number(0)}});
+    const auto replied = bus.reply(dialog.request, simple ? Body{number(code)} : Body{number(code), std::move(results)});
+    if (!dialog.path.empty()) (void)bus.unexport(dialog.path, request_interface);
     dialogs.erase(dialogs.begin() + static_cast<std::ptrdiff_t>(index));
     changed = true;
     return replied;
 }
 
 void Portal::refresh_sources() {
+    const auto devices = gui.seats.empty() ? 0U : (gui.virtual_keyboard ? 1U : 0U) | (gui.virtual_pointer ? 2U : 0U);
+    if (devices != available_devices) {
+        require(bus.set_property(path, remote_desktop, "AvailableDeviceTypes", number(devices)));
+        available_devices = devices;
+    }
     std::vector<PortalSource> next;
     std::size_t text_bytes = 0;
     const auto add = [&](PortalSource source) {
@@ -1167,11 +1289,16 @@ Body Portal::snapshot() const {
         requests.push_back(dictionary({{"id", number(session.token, "t")}, {"app_id", text(session.app)},
             {"kind", text(session.kind == PortalSession::Kind::screen ? "screen" :
                 session.kind == PortalSession::Kind::shortcuts ? "shortcuts" :
-                session.kind == PortalSession::Kind::input ? "input" : "monitor")},
+                session.kind == PortalSession::Kind::input ? "input" :
+                session.kind == PortalSession::Kind::remote ? "remote" : "monitor")},
             {"revision", number(1, "t")}, {"capabilities", number(session.types)},
             {"session_path", text(session.path)}, {"request_path", text(session.request_path)},
             {"parent_window", text(session.parent)}, {"phase", text(phases[static_cast<unsigned>(session.phase)])},
-            {"types", number(session.types)}, {"multiple", {"b", session.multiple}}}));
+            {"types", number(session.types)}, {"multiple", {"b", session.multiple}},
+            {"clipboard_requested", {"b", session.clipboard_requested}},
+            {"persist_mode", number(session.requested_persistence)}}));
+        if (session.restore_data) add_field(std::get<Body>(requests.back().data), "restore_data", *session.restore_data);
+        if (session.requested_devices) add_field(std::get<Body>(requests.back().data), "devices", number(*session.requested_devices));
     }
     for (const auto& source : sources)
         offered.push_back(dictionary({{"id", text(source.id)}, {"title", text(source.title)},
@@ -1194,12 +1321,15 @@ void Portal::method(const dbus::Event& event) {
     if (event.interface == settings) settings_method(event);
     else if (event.interface == global_shortcuts) shortcuts_method(event);
     else if (event.interface == input_capture) input_method(event);
+    else if (event.interface == clipboard) clipboard_method(event);
+    else if (event.interface == remote_desktop) remote_method(event);
     else if (event.interface == inhibit) inhibit_method(event);
     else if (event.interface == notification) notification_method(event);
     else if (event.interface == email) email_method(event);
     else if (event.interface == printing) print_method(event);
     else if (event.interface == app_chooser || event.interface == access || event.interface == file_chooser ||
-        event.interface == account || event.interface == launcher || event.interface == screenshot) dialog_method(event);
+        event.interface == account || event.interface == launcher || event.interface == screenshot ||
+        event.interface == background || event.interface == wallpaper || event.interface == usb) dialog_method(event);
     else if (event.interface == request_interface || event.interface == session_interface) {
         const bool request = event.interface == request_interface;
         for (std::size_t i = 0; i < sessions.size(); ++i) {
@@ -1271,26 +1401,37 @@ void Portal::dismiss(std::uint64_t token) {
     close_session(static_cast<std::size_t>(found - sessions.begin()), 1);
 }
 
-void Portal::choose(std::uint64_t token, std::uint64_t source_revision, const std::vector<std::string>& selected) {
+void Portal::choose(std::uint64_t token, std::uint64_t source_revision, const std::vector<std::string>& selected, std::uint32_t persistence) {
     const auto found = std::ranges::find(sessions, token, &PortalSession::token);
     if (found == sessions.end()) throw std::runtime_error("portal request is no longer active");
     auto& session = *found;
-    if (session.kind != PortalSession::Kind::screen ||
+    if ((session.kind != PortalSession::Kind::screen && session.kind != PortalSession::Kind::remote) ||
         session.phase != PortalSession::Phase::choosing || source_revision != revision)
         throw std::runtime_error("selection is stale; refresh the source list");
-    if (selected.empty() || selected.size() > (session.multiple ? 4U : 1U))
+    if ((selected.empty() && session.kind == PortalSession::Kind::screen) || selected.size() > (session.multiple ? 4U : 1U))
         throw std::runtime_error("select one source, or up to four when multiple sources are allowed");
+    if (persistence > session.requested_persistence) throw std::runtime_error("persistence exceeds the application's request");
     std::vector<const PortalSource*> chosen;
+    std::vector<std::string> restore_outputs;
     for (const auto& choice : selected) {
         const auto source = std::ranges::find(sources, choice, &PortalSource::id);
         if (source == sources.end() || !(session.types & source->type)) throw std::runtime_error("source is unavailable");
+        if (session.kind == PortalSession::Kind::remote && source->type != 1)
+            throw std::runtime_error("remote desktop sharing requires monitor sources");
         if (!std::ranges::contains(chosen, &*source)) chosen.push_back(&*source);
     }
-    connect_pipewire();
+    if (persistence) for (const auto* source : chosen) {
+        if (source->type != 1) throw std::runtime_error("persistent screen sharing requires monitor sources");
+        const auto output = std::ranges::find_if(gui.outputs, [&](const auto& value) { return value->id == source->output; });
+        if (output == gui.outputs.end() || (*output)->state.name.empty()) throw std::runtime_error("monitor identity is unavailable");
+        restore_outputs.push_back((*output)->state.name);
+    }
+    if (!chosen.empty()) connect_pipewire();
     std::vector<std::unique_ptr<PortalStream>> streams;
     for (const auto* source : chosen)
         streams.push_back(std::make_unique<PortalStream>(*this, *source, session.cursor == 2));
     session.streams = std::move(streams); session.phase = PortalSession::Phase::starting;
+    session.persistence = persistence; session.restore_outputs = std::move(restore_outputs);
     session.deadline = Clock::now() + std::chrono::seconds(10); changed = true;
 }
 
@@ -1323,8 +1464,16 @@ void Portal::settings_method(const dbus::Event& event) {
 
 void Portal::dialog_method(const dbus::Event& event) {
     const auto& args = event.arguments;
-    if (event.member == "RequestInstallToken") {
-        require(bus.reply(event.id, {number(2)}));
+    if (event.interface == background && event.member == "GetAppState") {
+        if (gui.windows->phase != WindowCatalog::Phase::ready || !gui.windows->records)
+            throw std::runtime_error("application window state is unavailable");
+        std::map<std::string, std::uint32_t> apps;
+        for (const auto& window : *gui.windows->records)
+            if (window.mapped && !window.app_class.empty())
+                apps[window.app_class] = std::max(apps[window.app_class], window.focused ? 2U : 1U);
+        Body values;
+        for (const auto& [app, state] : apps) add_field(values, app, number(state));
+        require(bus.reply(event.id, {{"a{sv}", std::move(values)}}));
         return;
     }
     if (event.member == "UpdateChoices") {
@@ -1340,8 +1489,10 @@ void Portal::dialog_method(const dbus::Event& event) {
     }
     if (dialogs.size() >= 16 || next_token == UINT64_MAX) throw std::runtime_error("portal dialog capacity reached");
     PortalDialog dialog(event);
+    if (dialog.kind == PortalDialog::Kind::account) dialog.account_lookup = PortalAccount::start(gui.owner.wake_fd);
     dialog.token = ++next_token;
-    require(bus.export_interface(dialog.path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+    if (!dialog.path.empty())
+        require(bus.export_interface(dialog.path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
     dialogs.push_back(std::move(dialog));
     changed = true;
 }
@@ -1349,14 +1500,45 @@ void Portal::dialog_method(const dbus::Event& event) {
 void Portal::respond(std::uint64_t token, std::uint64_t decision_revision, std::uint32_t code, const Value& input) {
     if (code > 2) throw std::runtime_error("invalid portal response code");
     const auto session = std::ranges::find(sessions, token, &PortalSession::token);
+    if (session != sessions.end() && session->kind == PortalSession::Kind::remote) {
+        if (session->phase != PortalSession::Phase::choosing || decision_revision != 1)
+            throw std::runtime_error("remote desktop decision is stale");
+        if (code) { close_session(static_cast<std::size_t>(session - sessions.begin()), code); return; }
+        if (screen_locked || (gui.session_lock && gui.session_lock->active()))
+            throw std::runtime_error("remote desktop is unavailable while the session is locked");
+        const auto* devices = option(input, "devices", "u");
+        if (!devices || !integer(*devices) || (integer(*devices) & ~*session->requested_devices))
+            throw std::runtime_error("remote desktop decision must select requested devices");
+        const auto* clipboard = option(input, "clipboard_enabled", "b");
+        const bool enabled = clipboard && std::get<bool>(clipboard->data);
+        if (enabled && (!session->clipboard_requested || !gui.data_control))
+            throw std::runtime_error("clipboard access was not requested or is unavailable");
+        std::vector<std::string> selected;
+        if (const auto* sources = option(input, "sources", "as"))
+            for (const auto& source : items(*sources)) selected.push_back(string(source));
+        const auto* source_revision = option(input, "source_revision", "t");
+        if (!selected.empty() && !source_revision) throw std::runtime_error("remote desktop selection requires a source revision");
+        const auto* persistence = option(input, "persist_mode", "u");
+        auto remote = std::make_unique<PortalRemote>(*this, static_cast<std::uint32_t>(integer(*devices)));
+        choose(token, source_revision ? integer(*source_revision) : revision, selected,
+            persistence ? static_cast<std::uint32_t>(integer(*persistence)) : 0);
+        session->remote = std::move(remote); session->clipboard_granted = enabled;
+        return;
+    }
     if (session != sessions.end() && session->kind == PortalSession::Kind::input) {
         if (session->phase != PortalSession::Phase::choosing || decision_revision != 1)
             throw std::runtime_error("input capture decision is stale");
         if (code != 0) {
             close_session(static_cast<std::size_t>(session - sessions.begin()), code);
         } else {
+            const auto* clipboard = option(input, "clipboard_enabled", "b");
+            const bool enabled = clipboard && std::get<bool>(clipboard->data);
+            if (enabled && (!session->clipboard_requested || !gui.data_control))
+                throw std::runtime_error("clipboard access was not requested or is unavailable");
             auto input = std::make_unique<PortalInput>(*this, session->path, session->types);
-            require(bus.reply(session->request, {number(0), dictionary({{"capabilities", number(session->types)}})}));
+            require(bus.reply(session->request, {number(0), dictionary({{"capabilities", number(session->types)},
+                {"clipboard_enabled", {"b", enabled}}})}));
+            session->clipboard_granted = enabled;
             session->input = std::move(input); session->request = 0;
             require(bus.unexport(session->request_path, request_interface)); session->request_path.clear();
             session->phase = PortalSession::Phase::streaming; session->deadline.reset(); changed = true;
@@ -1419,6 +1601,7 @@ void Portal::refresh_zones() {
     for (auto& session : sessions) if (session.input) {
         auto& input = *session.input;
         hyprland_input_capture_v1_disable(input.native); input.enabled = false;
+        input.activation.reset(); session.clipboard.reset();
         hyprland_input_capture_v1_clear_barriers(input.native);
         require(bus.emit(path, input_capture, "ZonesChanged",
             {text(session.path, "o"), dictionary({{"zone_set", number(old_set)}})}, frontend));
@@ -1696,6 +1879,7 @@ void Portal::input_method(const dbus::Event& event) {
         input.enabled = true;
     } else if (event.member == "Disable") {
         hyprland_input_capture_v1_disable(input.native); input.enabled = false;
+        found->clipboard.reset();
     } else if (event.member == "Release") {
         const auto* id = option(args[2], "activation_id", "u");
         if (!id || !input.activation || integer(*id) != *input.activation)
@@ -1710,6 +1894,7 @@ void Portal::input_method(const dbus::Event& event) {
         }
         hyprland_input_capture_v1_release(input.native, *input.activation, wl_fixed_from_double(x), wl_fixed_from_double(y));
         input.activation.reset();
+        found->clipboard.reset();
     }
     require(bus.reply(event.id, response(0)));
 }
@@ -1766,7 +1951,8 @@ void Portal::screencast_method(const dbus::Event& event) {
         if (!replied) { close_session(sessions.size() - 1); require(replied); }
         changed = true; return;
     }
-    if (found == sessions.end() || found->app != app || found->kind != PortalSession::Kind::screen)
+    if (found == sessions.end() || found->app != app ||
+        (found->kind != PortalSession::Kind::screen && found->kind != PortalSession::Kind::remote))
         throw std::runtime_error("unknown screen-sharing session");
     auto& session = *found;
     if (event.member == "SelectSources") {
@@ -1776,15 +1962,39 @@ void Portal::screencast_method(const dbus::Event& event) {
         if (const auto* value = option(args[3], "types", "u")) source_types = static_cast<std::uint32_t>(integer(*value));
         if (const auto* value = option(args[3], "cursor_mode", "u")) cursor_mode = static_cast<std::uint32_t>(integer(*value));
         if (const auto* value = option(args[3], "multiple", "b")) multiple = std::get<bool>(value->data);
+        std::uint32_t persistence = 0;
+        if (const auto* value = option(args[3], "persist_mode", "u")) persistence = static_cast<std::uint32_t>(integer(*value));
+        if (persistence > 2) throw std::runtime_error("invalid screen-sharing persistence");
+        std::optional<Value> restored;
+        if (const auto* value = option(args[3], "restore_data", "(suv)")) {
+            const auto& fields = items(*value);
+            if (string(fields[0]) == "hyprworks" && integer(fields[1]) == 1) {
+                const auto& data = items(fields[2]).front();
+                if (data.signature == "a{sv}") {
+                    const auto* stored_app = option(data, "app_id", "s");
+                    const auto* outputs = option(data, "outputs", "as");
+                    if (stored_app && string(*stored_app) == app && outputs &&
+                        !items(*outputs).empty() && items(*outputs).size() <= 4) {
+                        bool valid = true;
+                        for (const auto& output : items(*outputs)) valid &= !string(output).empty() && string(output).size() <= 255;
+                        if (valid) restored = data;
+                    }
+                }
+            }
+        }
         if (!source_types || (source_types & ~types) || (cursor_mode != 1 && cursor_mode != 2)) {
             require(bus.reply(event.id, response(2)));
             close_session(static_cast<std::size_t>(found - sessions.begin())); return;
         }
         require(bus.reply(event.id, response(0)));
         session.types = source_types; session.cursor = cursor_mode; session.multiple = multiple;
+        if (session.kind == PortalSession::Kind::screen) {
+            session.requested_persistence = persistence; session.restore_data = std::move(restored);
+        }
         session.phase = PortalSession::Phase::selected; changed = true; return;
     }
-    if (session.phase != PortalSession::Phase::selected) throw std::runtime_error("session is not ready to start");
+    if (session.kind != PortalSession::Kind::screen || session.phase != PortalSession::Phase::selected)
+        throw std::runtime_error("session must be started through its owning portal interface");
     const auto& request_path = string(args[0]);
     if (!request_path.starts_with("/org/freedesktop/portal/desktop/request/") || request_path.size() > 1024)
         throw std::runtime_error("invalid portal request identity");
@@ -1794,6 +2004,83 @@ void Portal::screencast_method(const dbus::Event& event) {
     session.parent = std::move(parent); session.request = event.id; session.request_path = std::move(request_object);
     session.phase = PortalSession::Phase::choosing; session.deadline = Clock::now() + request_timeout;
     changed = true;
+}
+
+void Portal::remote_method(const dbus::Event& event) {
+    const auto& args = event.arguments;
+    const bool setup = event.member == "CreateSession" || event.member == "SelectDevices" || event.member == "Start";
+    const auto& session_path = string(args[setup ? 1 : 0]);
+    if (event.member == "CreateSession") {
+        auto& session = create_session(session_path, string(args[2]), PortalSession::Kind::remote);
+        session.types = 0;
+        const auto replied = bus.reply(event.id, response(0));
+        if (!replied) { close_session(sessions.size() - 1); require(replied); }
+        return;
+    }
+    const auto found = std::ranges::find(sessions, session_path, &PortalSession::path);
+    if (found == sessions.end() || found->kind != PortalSession::Kind::remote ||
+        (setup && found->app != string(args[2])))
+        throw std::runtime_error("unknown remote desktop session");
+    auto& session = *found;
+    if (event.member == "SelectDevices") {
+        if (session.requested_devices || (session.phase != PortalSession::Phase::created && session.phase != PortalSession::Phase::selected))
+            throw std::runtime_error("remote desktop devices already selected");
+        const auto available = gui.seats.empty() ? 0U : (gui.virtual_keyboard ? 1U : 0U) | (gui.virtual_pointer ? 2U : 0U);
+        const auto* requested = option(args[3], "types", "u");
+        const auto devices = requested ? integer(*requested) : available;
+        if (!devices || (devices & ~available)) throw std::runtime_error("requested remote devices are unavailable");
+        const auto* persistence = option(args[3], "persist_mode", "u");
+        const auto mode = persistence ? integer(*persistence) : 0;
+        if (mode > 2) throw std::runtime_error("invalid remote desktop persistence");
+        std::optional<Value> restored;
+        if (const auto* value = option(args[3], "restore_data", "(suv)")) {
+            const auto& fields = items(*value);
+            if (string(fields[0]) == "hyprworks" && integer(fields[1]) == 1) {
+                const auto& data = items(fields[2]).front();
+                if (data.signature == "a{sv}") {
+                    const auto* app = option(data, "app_id", "s");
+                    const auto* saved_devices = option(data, "devices", "u");
+                    const auto* outputs = option(data, "outputs", "as");
+                    if (app && string(*app) == session.app && saved_devices &&
+                        integer(*saved_devices) && !(integer(*saved_devices) & ~devices) &&
+                        outputs && items(*outputs).size() <= 4) {
+                        bool valid = true;
+                        for (const auto& output : items(*outputs)) valid &= !string(output).empty() && string(output).size() <= 255;
+                        if (valid) restored = data;
+                    }
+                }
+            }
+        }
+        require(bus.reply(event.id, response(0)));
+        session.requested_devices = static_cast<std::uint32_t>(devices);
+        session.requested_persistence = static_cast<std::uint32_t>(mode);
+        session.restore_data = std::move(restored); changed = true;
+        return;
+    }
+    if (event.member == "Start") {
+        if (!session.requested_devices || (session.phase != PortalSession::Phase::created && session.phase != PortalSession::Phase::selected))
+            throw std::runtime_error("remote desktop session is not ready to start");
+        const auto& request_path = string(args[0]);
+        if (!request_path.starts_with("/org/freedesktop/portal/desktop/request/") || request_path.size() > 1024 ||
+            string(args[3]).size() > 1024) throw std::runtime_error("invalid remote desktop request identity");
+        require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}, request_timeout));
+        session.parent = string(args[3]); session.request_path = request_path; session.request = event.id;
+        session.phase = PortalSession::Phase::choosing; session.deadline = Clock::now() + request_timeout;
+        changed = true;
+        return;
+    }
+    if (!session.remote || session.remote->failed || session.phase != PortalSession::Phase::streaming ||
+        session.remote->zone_set != zone_set || screen_locked || (gui.session_lock && gui.session_lock->active()))
+        throw std::runtime_error("remote desktop session is inactive");
+    auto& remote = *session.remote;
+    if (string(args[1]) != session.app) throw std::runtime_error("remote desktop application identity differs");
+    const int fd = remote.connect();
+    const auto descriptor = dbus::FileDescriptor::duplicate(fd);
+    close(fd);
+    if (!descriptor) { remote.failed = true; throw std::runtime_error(descriptor.error()); }
+    const auto replied = bus.reply(event.id, {{"h", *descriptor}});
+    if (!replied) remote.failed = true;
+    require(replied);
 }
 
 void prepare_portal(Portal& portal, WaitSet& wait) {
@@ -1818,6 +2105,8 @@ void prepare_portal(Portal& portal, WaitSet& wait) {
     if (portal.loop) wait.append({pw_loop_get_fd(portal.loop), POLLIN, 0});
     for (auto& session : portal.sessions) {
         wait.include_deadline(session.deadline);
+        if (session.clipboard) session.clipboard->prepare(wait);
+        if (session.remote) session.remote->prepare(wait);
         if (session.shortcuts) {
             session.shortcuts->wait = session.shortcuts->connection.prepare_wait();
             wait.include_deadline(session.shortcuts->wait.deadline);
@@ -1975,6 +2264,14 @@ void read_portal(Portal& portal, const WaitSet& wait) {
 int dispatch_portal(Portal& portal) {
     if (portal.handle->closed) return 0;
     if (portal.pipewire_failed) throw std::runtime_error("PipeWire connection failed");
+    for (std::size_t i = portal.dialogs.size(); i-- > 0;) {
+        auto& dialog = portal.dialogs[i];
+        if (!dialog.account_lookup || !dialog.account_lookup->done.load(std::memory_order_acquire)) continue;
+        const auto account = std::move(dialog.account_lookup);
+        if (account->failed) { (void)portal.close_dialog(i, 2); continue; }
+        dialog.details = dictionary({{"id", text(account->id)}, {"name", text(account->name)}, {"image", text({})}});
+        ++dialog.revision; portal.changed = true;
+    }
     {
         auto& store = portal.screenshots;
         store.expire();
@@ -2033,15 +2330,25 @@ int dispatch_portal(Portal& portal) {
         if (session.deadline && Clock::now() >= *session.deadline) {
             portal.close_session(i, 2, "Portal session request timed out"); continue;
         }
+        if (session.remote) {
+            if (session.remote->zone_set != portal.zone_set || portal.screen_locked ||
+                (portal.gui.session_lock && portal.gui.session_lock->active())) session.remote->failed = true;
+            session.remote->dispatch();
+            if (session.remote->failed) { portal.close_session(i, 2, "Remote desktop transport or output layout changed"); continue; }
+        }
+        if (session.clipboard) {
+            if (session.clipboard->failed) { portal.close_session(i, 2, "Portal clipboard closed"); continue; }
+            session.clipboard->dispatch();
+        }
         if (session.input && session.input->connect_request && session.input->fd >= 0) {
             auto& input = *session.input;
             const auto descriptor = require(dbus::FileDescriptor::duplicate(input.fd));
             if (!portal.bus.reply(input.connect_request, {{"h", descriptor}})) { portal.close_session(i); continue; }
             close(std::exchange(input.fd, -1)); input.connected = true; input.connect_request = 0; session.deadline.reset();
         }
-        if (session.kind != PortalSession::Kind::screen) continue;
+        if (session.kind != PortalSession::Kind::screen && session.kind != PortalSession::Kind::remote) continue;
         std::string failure;
-        bool ready = !session.streams.empty();
+        bool ready = session.kind == PortalSession::Kind::remote || !session.streams.empty();
         for (auto& stream : session.streams) {
             try {
                 if (auto image = advance_capture(stream->capture)) stream->publish(std::move(image));
@@ -2065,17 +2372,39 @@ int dispatch_portal(Portal& portal) {
                     {"size", {"(ii)", Body{{"i", std::int64_t(stream->width)}, {"i", std::int64_t(stream->height)}}}}});
                 if (stream->type == 1)
                     std::get<Body>(properties.data).push_back({"{sv}", Body{text("position"), {"v", Body{
-                        {"(ii)", Body{{"i", std::int64_t(stream->x)}, {"i", std::int64_t(stream->y)}}}}}}});
+                         {"(ii)", Body{{"i", std::int64_t(stream->x)}, {"i", std::int64_t(stream->y)}}}}}}});
+                if (session.remote && stream->type == 1)
+                    add_field(std::get<Body>(properties.data), "mapping_id", text("output:" + std::to_string(stream->capture.output)));
                 streams.push_back({"(ua{sv})", Body{number(pw_stream_get_node_id(stream->stream)), std::move(properties)}});
             }
-            if (!portal.bus.reply(session.request, {number(0), dictionary({
-                {"streams", {"a(ua{sv})", std::move(streams)}}, {"persist_mode", number(0)}})})) {
+            auto results = dictionary({{"streams", {"a(ua{sv})", std::move(streams)}}, {"persist_mode", number(session.persistence)}});
+            if (session.remote) {
+                add_field(std::get<Body>(results.data), "devices", number(session.remote->devices));
+                add_field(std::get<Body>(results.data), "clipboard_enabled", {"b", session.clipboard_granted});
+                if (session.clipboard_granted) {
+                    try { session.clipboard = std::make_unique<PortalClipboard>(portal, session.path); }
+                    catch (const std::exception& error) { portal.close_session(i, 2, error.what()); continue; }
+                }
+            }
+            if (session.persistence) {
+                Body outputs;
+                for (const auto& name : session.restore_outputs) outputs.push_back(text(name));
+                auto restored = dictionary({{"app_id", text(session.app)}, {"outputs", {"as", std::move(outputs)}}});
+                if (session.remote) add_field(std::get<Body>(restored.data), "devices", number(session.remote->devices));
+                add_field(std::get<Body>(results.data), "restore_data", {"(suv)", Body{text("hyprworks"), number(1), {"v", Body{std::move(restored)}}}});
+            }
+            if (!portal.bus.reply(session.request, {number(0), std::move(results)})) {
                 portal.close_session(i); continue;
             }
             session.request = 0;
             require(portal.bus.unexport(session.request_path, request_interface)); session.request_path.clear();
             session.phase = PortalSession::Phase::streaming; session.deadline.reset(); portal.changed = true;
         }
+    }
+    if (portal.background_revision != portal.gui.windows->revision || portal.background_phase != portal.gui.windows->phase) {
+        require(portal.bus.emit(path, background, "RunningApplicationsChanged", {}));
+        portal.background_revision = portal.gui.windows->revision;
+        portal.background_phase = portal.gui.windows->phase;
     }
     portal.handle->pending |= std::exchange(portal.changed, false);
     auto handle = portal.handle;
@@ -2172,6 +2501,12 @@ int portal_on_change(lua_State* lua) {
 
 int portal_choose(lua_State* lua) {
     const auto token = check_uint64(lua, 2, 1), revision = check_uint64(lua, 3);
+    auto& portal = *portal_handle(lua).portal;
+    const auto session = std::ranges::find(portal.sessions, token, &PortalSession::token);
+    if (session != portal.sessions.end() && session->kind != PortalSession::Kind::screen)
+        throw std::runtime_error("choose requires a screen-sharing session; use respond for remote desktop");
+    const auto persistence = lua_isnoneornil(lua, 5) ? 0 : check_integer(lua, 5);
+    if (persistence < 0 || persistence > 2) throw std::runtime_error("invalid screen-sharing persistence");
     std::vector<std::string> sources;
     lua_pushvalue(lua, 4);
     if (protected_call(lua, [&](lua_State* lua) {
@@ -2186,7 +2521,7 @@ int portal_choose(lua_State* lua) {
         }
         return 0;
     }, 0, 0, 1) < 0) return -1;
-    portal_handle(lua).portal->choose(token, revision, sources);
+    portal_handle(lua).portal->choose(token, revision, sources, static_cast<std::uint32_t>(persistence));
     lua_pushboolean(lua, true); return 1;
 }
 

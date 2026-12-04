@@ -135,6 +135,11 @@ int lock(lua_State* lua) {
     if (!lua_isnoneornil(lua, 2)) id = check_uint64(lua, 2, 1);
     return action(lua, [&](auto& connection) { return connection.lock(id); });
 }
+template<auto method> int hint(lua_State* lua) {
+    luaL_checktype(lua, 2, LUA_TBOOLEAN);
+    const bool value = lua_toboolean(lua, 2);
+    return action(lua, [&](auto& connection) { return (connection.*method)(value); });
+}
 int inhibit(lua_State* lua) {
     std::array<const char*, 4> values{};
     std::array<std::size_t, 4> lengths{};
@@ -164,6 +169,7 @@ void register_logind(lua_State* lua) {
         {"on_result", guarded<subscribe<&LogindBinding::on_result>>},
         {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
         {"perform", guarded<perform>}, {"lock", guarded<lock>},
+        {"set_locked", guarded<hint<&Connection::set_locked>>}, {"set_idle", guarded<hint<&Connection::set_idle>>},
         {"terminate", guarded<object_action<&Connection::terminate>>}, {"activate", guarded<object_action<&Connection::activate>>},
         {"inhibit", guarded<inhibit>},
         {"release", guarded<retire<&Connection::release>>}, {"cancel", guarded<retire<&Connection::cancel>>}, {nullptr, nullptr},

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../native/dbus.hpp"
+#include "gui.hpp"
 #include <array>
 
 namespace hyprworks::lua {
@@ -29,7 +30,7 @@ struct Accessibility {
     sd_bus_slot* registry_watch = nullptr;
     std::vector<sd_bus_slot*> exports;
     std::vector<Action> actions;
-    std::array<Notice, 32> notices;
+    std::array<Notice, regular_surface_limit + lock_surface_limit> notices;
     std::string address, registry, registry_path;
     std::exception_ptr failure;
     std::optional<dbus::Clock::time_point> retry;

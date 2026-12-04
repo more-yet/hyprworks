@@ -168,6 +168,16 @@ struct Connection::State {
         actions.push_back(std::move(action));
         return id;
     }
+    std::uint64_t hint(const char* member, bool value) {
+        if (data.phase != Phase::ready) throw std::runtime_error("logind is not ready");
+        if (actions.size() + results.size() >= operation_limit) throw std::runtime_error("logind action limit reached");
+        const auto& source = current();
+        Action action{.id = allocate_id(), .object = source.id, .source = source.id, .deadline = Clock::now() + 5s};
+        action.call = call(source.path, session_interface, member, {{"b", value}}, 5s);
+        const auto id = action.id;
+        actions.push_back(std::move(action));
+        return id;
+    }
     void retire_session(const std::string& object) {
         const auto found = std::ranges::find(data.sessions, object, &Session::path);
         if (found == data.sessions.end()) return;
@@ -464,6 +474,12 @@ std::expected<std::uint64_t, std::string> Connection::lock(std::optional<std::ui
         const auto& target = state_->same_seat(id.value_or(source.id));
         return state_->submit({.object = target.id, .source = source.id}, "LockSession", {text(target.name)});
     });
+}
+std::expected<std::uint64_t, std::string> Connection::set_locked(bool locked) {
+    return attempt([&] { return state_->hint("SetLockedHint", locked); });
+}
+std::expected<std::uint64_t, std::string> Connection::set_idle(bool idle) {
+    return attempt([&] { return state_->hint("SetIdleHint", idle); });
 }
 std::expected<std::uint64_t, std::string> Connection::activate(std::uint64_t id) {
     return attempt([&] {

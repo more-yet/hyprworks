@@ -1,6 +1,6 @@
 # Hyprworks API guide
 
-See [README.md](README.md) for setup and the [runtime architecture](architecture.md)
+See [README.md](README.md) for setup and the [runtime architecture](ARCHITECTURE.md)
 for the ownership and execution contracts.
 
 ## Surfaces and elements
@@ -318,9 +318,8 @@ transport copies and strings returned to Lua are not guaranteed to be erased.
 
 ### Keyring
 
-`hw.keyring()` opens an asynchronous connection to oo7's standard Secret Service
-through libsecret. It works in headless entries and does not open connectivity or
-choose a credential-storage policy.
+`hw.keyring()` opens an asynchronous connection to oo7's Secret Service through
+libsecret. It works in headless entries using the session D-Bus connection.
 
 | Method | Operation |
 |---|---|
@@ -336,15 +335,14 @@ choose a credential-storage policy.
 
 Operations return an action ID or `nil, error`. Attributes are a nonempty table of
 UTF-8 string keys and values; they are lookup metadata, not secret storage.
-Use application-specific attributes to avoid
-matching another application's items. There is no automatic NetworkManager
-mapping, serialization, cache or persistence.
+Use application-specific attributes to identify your items.
 
 Options accept `timeout_ms` from 1 to 120000 (default 30000). Lookup accepts
 `unlock` (default `false`). Store accepts `content_type` (default
 `application/octet-stream`) and `collection` (default `default`, a collection
 alias or object path). Store can invoke Secret Service unlocking or collection
-creation; only lookup guarantees noninteractive access when `unlock=false`.
+creation. Remove does not unlock items, but deletion can prompt.
+Lookup with `unlock=false` never requests unlocking or prompting.
 
 Results use the action-result contract. A successful lookup has `found=false`
 when absent, or `found=true`, `locked=false`, `secret` and `content_type` when
@@ -354,17 +352,18 @@ present empty secret. A matching locked item yields a rejected result with
 matching item; it does not enumerate the keyring. Remove's `found` reports whether
 an unlocked matching item was removed, not whether locked matches exist.
 
+Dismissed prompts report `cancelled`. Remove deletes up to 32 unlocked matches
+per operation; `locked=true` indicates a remaining locked match. Cancellation,
+failure or the deletion limit can leave earlier deletions applied.
+
 One active operation or undelivered result is admitted per handle. The limits are
 32 attributes, 16 KiB aggregate attribute data and 1 MiB secret data. Secret
-Service owner replacement fails the connection; restart explicitly rather than
-replaying mutations. Closing never returns secret bytes or waits for callbacks.
-Cancelled callbacks retain native state only, with at most eight contexts
-process-wide, including contexts still draining after close.
+Service owner replacement fails the connection; use `restart()` to reconnect.
+Closing returns result metadata. Cancellation and deadlines retire local waiting;
+the handle becomes reusable after native work drains.
 
-Native secret values use libsecret ownership and secure-memory cleanup. Lua
-strings and transport copies cannot be reliably wiped. Do not log result secrets
-or retain them in recurring application snapshots. Secret portal support is
-provided by oo7's existing backend, not by this handle.
+Keep secret strings only as long as needed. Lua strings cannot be reliably wiped.
+The session's Secret portal is provided by oo7.
 
 ### Logind, power profiles and brightness
 
@@ -424,6 +423,8 @@ capability strings.
 | `login:activate(session_id)` | Request `ActivateSessionOnSeat` for a session on the current seat |
 | `login:terminate(session_id)` | End the selected session |
 | `login:inhibit(what, who, why, mode)` | Acquire a logind inhibitor with nonempty scope, owner and reason; mode is `block` or `delay` |
+| `login:set_locked(boolean)` | Publish the current session's locked hint |
+| `login:set_idle(boolean)` | Publish the current session's idle hint |
 
 Session-targeting methods require a current session and reject stale or
 cross-seat identities. `activate` does not lock, wait for a locked hint, select
@@ -460,6 +461,135 @@ The separate C++ connections are declared in
 `dispatch` returns change flags and action results. C++ options accept an optional
 bus `address`; logind and brightness also accept `session`, defaulting to `"auto"`.
 The Lua constructors use the default connection options.
+
+### Session locking and authentication
+
+`hw.session_lock {pam_service = "hyprworks", session = "auto"}` returns the
+invocation's locker and immediately requests an `ext-session-lock-v1` lock.
+Both options are optional. Run this GUI entry with `--no-watch`.
+
+| Method | Contract |
+|---|---|
+| `lock:status()` | `phase`, `authenticated`, optional `reported_locked` and `report_error` |
+| `lock:on_status(callback)` | `(lock)` on state changes, with an initial delivery |
+| `lock:on_surface(callback)` | `(lock, surface, output_id)` for each output, including hotplug |
+| `lock:on_prompt(callback)` | `(lock, prompt_id, messages)` for a PAM conversation |
+| `lock:on_result(callback)` | `(lock, result)` for authentication completion |
+| `lock:authenticate(timeout_ms?)` | Begin authentication of the current UID; default 60000, range 1–120000 ms |
+| `lock:respond(prompt_id, responses)` | One string per message, in order |
+| `lock:cancel_authentication()` | Cancel local authentication; retain the compositor lock |
+| `lock:unlock()` | Explicit unlock after successful authentication for this lock |
+| `lock:lock()` | Acquire another lock after the preceding one ended |
+| `lock:close()` | Close an inactive locker |
+
+Operational methods return `true` or `nil, error`. Callbacks may be removed with
+`nil`. Phases are `locking`, `locked`, `unlocking`, `unlocked`, `finished`, `closed`.
+Only `locked` confirms compositor acceptance. Unlock reaches `unlocked` after a
+Wayland synchronization round trip. Logind reporting has a separate result;
+`reported_locked` is absent until acknowledged.
+
+Lock surfaces use the ordinary scene API and always render an opaque background.
+They cannot be closed independently. Use `surface:on_configure(callback)`,
+`surface:on_close(callback)` and `surface:on_input(callback)` to replace surface
+callbacks. Output removal retires its surface.
+
+PAM messages contain `kind` (`secret`, `text`, `information`, `error`) and `text`.
+Responses for informational/error messages are ignored. Prompt IDs are decimal
+strings identifying the current conversation. A conversation contains at most 16 messages,
+each message/response at most 4096 bytes. Results have `outcome` (`authenticated`,
+`denied`, `failed`, `cancelled`) and optional `error`. Install prompt/result callbacks
+before authenticating. Native response copies are wiped; Lua strings cannot be
+reliably wiped.
+
+Call `unlock()` after successful authentication. Active locks persist through
+reload requests; shutdown or connection loss leaves the compositor locked.
+The installed PAM service includes Arch's `system-auth`.
+
+### Idle and displays
+
+`hw.idle(timeout_ms, callback, seat_id?)` observes `ext-idle-notify-v1`.
+Timeout is an integer in `[0, 4294967295]`; omission of the seat selects the first
+available seat. The callback receives the handle. `idle:status()` returns
+`available`, `idle` and numeric `seat`; seat/protocol removal reports unavailable.
+`idle:close()` or Lua `<close>` releases the notification.
+`surface:inhibit_idle(boolean)` controls a surface-scoped idle inhibitor.
+Applications choose automatic locking, suspension and logind idle hints.
+
+`hw.displays()` returns the invocation's display controller.
+`displays:snapshot()` contains `available`, decimal-string `revision` and `heads`.
+Head records contain decimal-string `id`, `name`, `description`, `make`, `model`,
+`serial_number`, `enabled`, optional physical dimensions in millimeters, and
+`modes`. Enabled heads additionally contain `x`, `y`, `transform`, `scale` and an
+optional `current_mode`. Each mode has decimal-string `id`, integer `width`,
+`height`, optional `refresh_mhz` and boolean `preferred`.
+
+`displays:on_change(callback)` receives the handle, initially and on committed
+snapshots. `displays:test(revision, configuration)` and `apply` require every
+head exactly once:
+
+```lua
+local configuration = {
+    {id = head.id, enabled = true, mode = head.current_mode,
+     x = 0, y = 0, transform = 0, scale = 1},
+}
+local action = assert(displays:test(snapshot.revision, configuration))
+```
+
+For an enabled head, supply either `mode` or
+`custom_mode = {width, height, refresh_mhz?}` using named fields, plus `x`, `y`,
+`transform` (0–7) and `scale` (1/256–256). A disabled head needs only `id` and
+`enabled=false`. Head/mode identities are distinct from `hw.outputs()` IDs.
+Use the current revision and a mode belonging to its head. Argument errors raise
+Lua errors; operational failure returns `nil, error`.
+
+The returned decimal-string action ID completes through
+`displays:on_result(function(displays, result) ... end)`, using the standard
+action-result shape. Test success does not apply a configuration. Apply
+acknowledgment is not persistence; the next snapshot reports compositor state.
+At most eight transactions/results are retained, each with a five-second deadline.
+Compositor cancellation, manager removal and timeout retire transactions.
+
+`displays:set_power(output_id, boolean)` uses the numeric ID from `hw.outputs()`.
+It returns admission, not completion. Observe the output's optional `powered`
+field and `power_available`; unavailable state is distinct from power off.
+
+### Removable storage
+
+`hw.storage()` observes UDisks2 through an independent system-bus connection.
+It provides `snapshot`, `status`, `on_change`, `on_status`, `on_result`, `refresh`,
+`restart`, `cancel` and `close` with the same asynchronous conventions as logind.
+The C++ API is [`storage.hpp`](include/hyprworks/storage.hpp).
+
+Snapshots contain `revision`, `phase`, `owner`, `error`, `drives`, `blocks` and
+`jobs`. IDs and byte sizes are decimal strings. Drives include model/vendor/serial,
+connection bus and removable/media/eject/power-off capabilities. Blocks include
+device path, label/UUID/type/usage, read-only and UDisks hint flags, optional
+drive/crypto-backing/cleartext object paths and optional
+`filesystem = {mount_points = {...}}`. Jobs include operation, object paths,
+initiating UID, cancellation capability and optional progress.
+
+| Method | Result value on success |
+|---|---|
+| `storage:mount(block_id, {filesystem?, options?, interactive?})` | Mount path |
+| `storage:unmount(block_id, interactive?)` | None |
+| `storage:unlock(block_id, passphrase, interactive?)` | Cleartext block object path |
+| `storage:lock(block_id, interactive?)` | None |
+| `storage:eject(drive_id, interactive?)` | None |
+| `storage:power_off(drive_id, interactive?)` | None |
+| `storage:cancel_job(job_id, interactive?)` | None |
+
+Actions return an ID or `nil, error`. The callback result adds optional `value`
+to the standard action-result fields. Interactive authorization defaults to false.
+Lua owns automount, safe-removal sequencing and whether to invoke Polkit.
+Unlock messages use sd-bus sensitive storage; passphrases are never in snapshots.
+Lua passphrase strings remain application-owned.
+
+`cancel(action_id)` abandons local reply tracking; it does not send `Job.Cancel`
+and the operation may have executed. `cancel_job` explicitly requests cancellation
+of an advertised cancellable UDisks job. Owner replacement retires device/job
+identities and outstanding actions; refresh observation before another action.
+Snapshots admit up to 1024 objects and 1 MiB of parsed text/path data, and operations
+plus undelivered results are bounded to 16.
 
 ### D-Bus services
 
@@ -561,8 +691,8 @@ its default is `$XDG_RUNTIME_DIR/hyprworks-screenshots`.
 |---|---|
 | `portal:snapshot()` | Return the current snapshot without consuming results |
 | `portal:on_change(callback)` | Replace the callback receiving this handle and schedule an initial delivery; `nil` removes it |
-| `portal:choose(id, source_revision, source_ids)` | Admit a screen-session selection from the displayed source list |
-| `portal:respond(id, revision, code, results?)` | Admit a dialog or input-capture decision; omitted results mean an empty dictionary |
+| `portal:choose(id, source_revision, source_ids, persist_mode?)` | Admit a screen-session selection; persistence defaults to 0 |
+| `portal:respond(id, revision, code, results?)` | Admit a dialog, input-capture or remote-desktop decision |
 | `portal:dismiss(id)` | Cancel a dialog, stop a session, release an inhibitor or dismiss a notification |
 | `portal:appearance(values)` | Replace all four appearance values |
 | `portal:lockdown(values)` | Publish all seven application-supplied lockdown booleans |
@@ -571,10 +701,9 @@ its default is `$XDG_RUNTIME_DIR/hyprworks-screenshots`.
 | `portal:close()` | Invalidate the handle and cancel its owned work |
 
 Decision and appearance/lockdown methods return `true` on successful admission.
-Portal validation and operation failures raise Lua errors. Admission is not
-completion of asynchronous capture, printing, screenshot storage or application
-activation. Stale identities, revisions and decisions for a nonpending phase are
-rejected. `respond` codes are 0 (accepted), 1 (cancelled/denied), and 2 (other failure).
+Portal argument and operation failures raise Lua errors. Submit decisions for a
+pending request using its current revision. Asynchronous work completes later.
+`respond` codes are 0 (accepted), 1 (cancelled/denied), and 2 (other failure).
 
 #### Snapshots and typed options
 
@@ -583,7 +712,7 @@ A snapshot is a plain Lua table containing:
 - `ready`: whether ownership of the backend bus name has been acknowledged,
   not whether a request or asynchronous operation has completed.
 - `source_revision`: decimal-string revision of the offered source list.
-- `sessions`: screen, shortcut, input-capture and monitor sessions.
+- `sessions`: screen, shortcut, input-capture, remote-desktop and monitor sessions.
 - `sources`: available capture sources.
 - `requests`: dialogs, inhibitors and notifications, distinguished by `kind`.
 - `appearance` and `lockdown`: the currently published application inputs.
@@ -620,18 +749,17 @@ string; `h` uses an owned descriptor. Nested `a{sv}` values contain nested typed
 variants. The signatures below describe these option/result values, not the
 plain outer snapshot fields.
 
+Extra options are ignored. Optional values with an unfamiliar type use their
+default behavior.
+
 Frontend replacement retires its requests, sessions, notifications, inhibitors
 and prepared print tokens. Decisions cannot be replayed against a new owner.
 Native request closure and deadlines also retire identities. Up to 16 dialogs
 may be retained; pending portal requests generally expire after three minutes.
 
-`close()` and Lua `<close>` remove the callback immediately, release protocol
-ownership, and cancel outstanding work. Native owners remain alive while print
-jobs and screenshot copies drain through the event loop. Email helpers are
-cancelled and reaped independently of the portal.
-Opening another backend in the same invocation is rejected until that drain
-completes. Closed handles cannot be reused, and old callbacks cannot reach a
-replacement handle. Consume any needed action results before closing.
+`close()` and Lua `<close>` retire callbacks and cancel outstanding work. Consume
+needed action results before closing. A new backend can open once pending work
+has drained.
 
 #### Appearance and lockdown
 
@@ -676,13 +804,20 @@ The source revision and offered types are checked before starting capture.
 
 The frontend returns a permission-scoped PipeWire remote. Target streams using
 their `pipewire-serial` (`t`) property with `PW_KEY_TARGET_OBJECT`.
-Sessions return `persist_mode = 0`. Streams deliver BGRA
+Streams deliver BGRA
 frames within 4096×4096 and renegotiate dimensions on resize. Each invocation
 supports up to eight portal sessions, with one source per selection or up to four
 when `multiple` is enabled. Snapshots publish up to 512 sources within a 2 MiB
 metadata budget.
 Closing, caller departure, source loss and shutdown release sessions and streams.
 Pending requests expire after three minutes; stream startup has a ten-second deadline.
+
+Sessions expose requested `persist_mode` (0, 1 or 2) and optional validated
+`restore_data`. `choose` may grant no greater persistence than requested.
+Persistence requires monitor sources with available output names. Restore data
+contains `app_id` and `outputs` (names from `hw.outputs()`); native code never
+restores consent automatically. Lua resolves current outputs and decides whether
+to reuse a selection or prompt. Window restoration is unavailable.
 
 #### AppChooser and Access
 
@@ -739,7 +874,7 @@ their terminating NUL.
 
 Accepted results contain `uris` (`as`), choice answers and an optional offered
 `current_filter` (`(sa(us))`); opening may also return `writable` (`b`). Native
-admission normalizes local file URIs and rejects duplicate selections. SaveFile returns one URI;
+admission normalizes local file URIs. SaveFile returns one URI;
 SaveFiles returns one URI per suggested name, in the same order. The UI owns
 browsing, naming and overwrite decisions.
 
@@ -758,6 +893,67 @@ the request. The backend owns zones, up to 64 validated pointer barriers, enable
 disable/release transitions and the EIS connection. `ConnectToEIS` transfers the
 client endpoint once. Output changes invalidate barriers and advance `zone_set`.
 Session closure destroys the compositor session and releases pending descriptors.
+
+If `clipboard_requested` is true, accepting may include
+`clipboard_enabled = {signature="b", value=true}`. Clipboard access exists only
+while the compositor reports an active capture. Disable/release, output changes,
+deactivation and session closure remove access.
+
+#### RemoteDesktop and Clipboard
+
+RemoteDesktop version 2 sessions have `kind="remote"`. `devices` is the requested
+mask: 1 keyboard, 2 pointer. Decisions are made during
+`choosing` through `respond`:
+
+```lua
+portal:respond(session.id, session.revision, 0, {
+    devices = {signature="u", value=3},
+    clipboard_enabled = {signature="b", value=false},
+    sources = {signature="as", value=selected_monitor_ids},
+    source_revision = {signature="t", value=snapshot.source_revision},
+    persist_mode = {signature="u", value=0},
+})
+```
+
+Grant a nonempty subset of requested devices. Sources are optional; a nonempty
+selection requires the current source revision and previously requested monitor
+capture. Remote sessions start through RemoteDesktop, including combined
+ScreenCast sessions. Clients connect through `ConnectToEIS`; native code
+translates EIS events to Wayland virtual keyboard/pointer requests for the first
+seat. The EIS keyboard supplies its keymap.
+
+Session closure releases held keys/buttons. Transport failure, seat/protocol removal, output-layout changes,
+frontend replacement and observed session locking close remote sessions.
+External lockers must report logind's locked hint for this observation.
+
+Persistence uses the same monitor-name representation as ScreenCast, plus
+`devices`. Lua explicitly grants persistence and re-evaluates restore data.
+Clipboard consent is requested and granted separately on every session.
+
+Clipboard version 1 serves approved RemoteDesktop sessions and active
+InputCapture sessions through ext-data-control. Native code forwards owner-change
+and transfer signals and passes owned pipe descriptors to the frontend. There
+are at most 64 MIME types and 16 pending writes per session, each expiring after
+ten seconds. Transfer serials are single-use. Transferred descriptors belong
+to their recipient.
+
+#### Background, Wallpaper and USB
+
+These requests use `respond` and share dialog cancellation, owner checks and
+deadlines:
+
+- `background`: `title` is the application's display name. Accepted results
+  require `result` (`u`): 0 forbid, 1 allow, 2 allow this instance. Native
+  `GetAppState` reports observed mapped windows and focus; window-catalog changes
+   emit `RunningApplicationsChanged`.
+- `wallpaper`: typed options contain local-file `uri` (`s`), `set-on` (`s`:
+  `background`, `lockscreen`, `both`) and `show-preview` (`b`). Lua applies the
+  wallpaper through its chosen rendering/persistence policy, then responds with
+  code 0 and no result fields. Acceptance alone performs no wallpaper mutation.
+- `usb`: `options.devices` has signature `a(sa{sv}a{sv})`, carrying device ID,
+  properties and requested access. Accepted `devices` uses `a(sa{sv})`, with IDs
+   from the offered subset and `writable` (`b`) within the requested access.
+   Up to 64 devices are offered. The frontend opens devices.
 
 #### Inhibit and Notification
 
@@ -787,39 +983,31 @@ with a default action and up to three buttons each.
 - Account dialogs (`account`) supply current user `id`, `name` and `image` defaults
   in typed options, distinct from the outer request ID. Accepted results return
   those three strings (`s`) after user review; a nonempty image is a local file URI.
+  While the native account lookup is pending, options contain `loading=true`
+  instead. Wait for its removal and use the new request revision before accepting.
 - DynamicLauncher dialogs (`launcher`) expose name, icon, launcher type, target
   and name-editability. Accepted results supply the selected `name` (`s`) when
   editable. Native code retains the validated icon; installation is performed by
-  the portal frontend.
-- Email launches the registered mail application asynchronously with escaped
-  recipients, subject and body. Nonempty `attachments` or `attachment_fds` lists
-  are rejected with `org.freedesktop.portal.Error.NotSupported`; empty lists are
-  accepted. Mailto parameters do not provide portable attachment support.
-   Four launches may be outstanding. Each uses the private launch helper and
-   desktop-launch timeout/activation rules; cancellation does not retain the
-   portal or wait for the launched application.
+   the portal frontend.
+- DynamicLauncher `RequestInstallToken` appears as `launcher_token`, carrying
+  `app_id` and an empty request path. Respond with code 0 to authorize, or a
+  nonzero code to reject; token creation belongs to the frontend.
+- Email launches the registered mail application asynchronously with recipients,
+   subject and body through a `mailto:` URI.
 - Print dialogs (`print`) expose `settings`, `page-setup`, `printers`, `prepare`
   and `phase` (`loading`, `choosing`, `printing`) in typed options. Accepted results
   provide `settings` and `page-setup`, each a variant with signature `a{sv}` and
   a dictionary of typed values. Submit only during `choosing`, using the current
-  request revision. Native CUPS work runs off the invocation thread, with four
-  bounded jobs and 256 MiB documents. Admission retains the
-  document descriptor and its byte extent. Print-to-file publishes a new file
+   request revision. Documents can be up to 256 MiB. Print-to-file publishes a new file
   atomically. PreparePrint tokens retain the selected native operation, are
   application-bound and single-use, and expire after five minutes.
 - Screenshot dialogs (`screenshot`) expose interactive/target hints. Accepted
   decisions provide `image` (`h`), a sealed PNG descriptor from `source:encode`.
   The backend retains the descriptor, copies it asynchronously and returns the
   published file `uri` to the frontend. During copying, `options.saving` is
-  `{signature = "b", value = true}`, and the request revision advances. A second
-  acceptance is rejected while saving. The UI can close its descriptor after
-  submitting the decision.
-- Screenshot storage admits four concurrent copy jobs within 32 files/256 MiB. Each input
-  is bounded to 128 MiB and the image dimension budget. Successful results remain
-  available for five minutes; reopening the backend restores their remaining
-  lifetime. Expiry unlinks files while existing readers retain their descriptors.
-  Cancellation and failed delivery remove owned output. Capacity is reserved
-  before copying and released after the copy thread is joined or the file expires.
+   `{signature = "b", value = true}`, and the request revision advances. The UI
+   can close its descriptor after submitting the decision.
+   Published files remain available for five minutes.
 - Color dialogs (`color`) accept `color` (`(ddd)`) with three finite RGB channels
   in `[0,1]`.
 

@@ -1,5 +1,6 @@
 #include "invocation.hpp"
 #include "../gui/gui.hpp"
+#include "../gui/session_lock.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -25,6 +26,7 @@ void active_connections(InvocationState& state, Visit visit) {
     if (auto& b = state.keyring; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.logind; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.power_profiles; b && !b->closed) visit(*b, b->connection);
+    if (auto& b = state.storage; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.brightness; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.audio; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.media; b && !b->closed) visit(*b, b->connection);
@@ -92,6 +94,8 @@ int quit(lua_State* lua) {
 int reload(lua_State* lua) {
     auto& state = invocation(lua);
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
+    if (state.gui && state.gui->session_lock && state.gui->session_lock->active())
+        return luaL_error(lua, "cannot reload an active session locker");
     state.requests.fetch_or(SignalSource::reload, std::memory_order_release);
     wake(state);
     return 0;
@@ -114,6 +118,7 @@ int open_module(lua_State* lua) {
     register_keyring(lua);
     register_logind(lua);
     register_power_profiles(lua);
+    register_storage(lua);
     register_brightness(lua);
     register_audio(lua);
     register_mpris(lua);
@@ -137,7 +142,8 @@ int read_signals(InvocationState& state) noexcept {
         }
         if (!bytes) return EPIPE;
     }
-    const auto pending = state.signals->pending.exchange(0, std::memory_order_relaxed);
+    auto pending = state.signals->pending.exchange(0, std::memory_order_relaxed);
+    if (state.gui && state.gui->session_lock && state.gui->session_lock->active()) pending &= ~SignalSource::reload;
     state.requests.fetch_or(pending, std::memory_order_release);
     return 0;
 }
@@ -145,6 +151,8 @@ int read_signals(InvocationState& state) noexcept {
 void interrupt_hook(lua_State* lua, lua_Debug*) {
     auto& state = invocation(lua);
     if (read_signals(state)) luaL_error(lua, "cannot read runtime signal descriptor");
+    if (state.gui && state.gui->session_lock && state.gui->session_lock->active())
+        state.requests.fetch_and(~SignalSource::reload, std::memory_order_acq_rel);
     if (state.closing || state.requests.load(std::memory_order_relaxed)) {
         lua_pushlightuserdata(lua, &interrupted);
         lua_error(lua);
@@ -301,6 +309,7 @@ void Invocation::close() noexcept {
     state.keyring.reset();
     state.logind.reset();
     state.power_profiles.reset();
+    state.storage.reset();
     state.brightness.reset();
     state.loaded = false;
 }
@@ -348,6 +357,8 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
 }
 
 bool Invocation::running() const noexcept {
+    if (state_->gui && state_->gui->session_lock && state_->gui->session_lock->active())
+        state_->requests.fetch_and(~SignalSource::reload, std::memory_order_acq_rel);
     return state_->loaded && !state_->closing && !state_->requests.load(std::memory_order_acquire);
 }
 
@@ -492,6 +503,8 @@ void Invocation::dispatch() {
         status = deliver_results(state.lua, *state.logind, push_action_result);
     if (status >= 0 && state.power_profiles)
         status = deliver_results(state.lua, *state.power_profiles, push_action_result);
+    if (status >= 0 && state.storage)
+        status = deliver_results(state.lua, *state.storage, push_storage_result);
     if (status >= 0 && state.brightness)
         status = deliver_results(state.lua, *state.brightness, push_action_result);
     if (status >= 0 && state.audio)

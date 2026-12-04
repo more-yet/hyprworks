@@ -8,6 +8,7 @@
 #include <hyprworks/keyring.hpp>
 #include <hyprworks/logind.hpp>
 #include <hyprworks/power_profiles.hpp>
+#include <hyprworks/storage.hpp>
 #include <hyprworks/brightness.hpp>
 #include <hyprworks/desktop.hpp>
 #include <hyprworks/hyprland/shortcuts.hpp>
@@ -358,6 +359,21 @@ struct PowerProfilesBinding {
     bool closed = false, change_pending = false, status_pending = false;
 };
 
+struct StorageBinding {
+    storage::Connection connection;
+    storage::WaitSet wait;
+    std::size_t offset = 0;
+    bool pending() const { return status_pending || change_pending || (on_result >= 0 && !results.empty()); }
+    void retain(storage::Update update) {
+        status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
+        for (auto& result : update.results) results.push_back(std::move(result));
+    }
+    std::vector<storage::Result> results;
+    int handle = LUA_NOREF, on_change = LUA_NOREF, on_status = LUA_NOREF, on_result = LUA_NOREF;
+    std::uint64_t generation = 0;
+    bool closed = false, change_pending = false, status_pending = false;
+};
+
 struct BrightnessBinding {
     brightness::Connection connection;
     brightness::WaitSet wait;
@@ -423,6 +439,7 @@ struct InvocationState {
     std::optional<KeyringBinding> keyring;
     std::optional<LogindBinding> logind;
     std::optional<PowerProfilesBinding> power_profiles;
+    std::optional<StorageBinding> storage;
     std::optional<BrightnessBinding> brightness;
     std::unique_ptr<Gui> gui;
     std::optional<PolkitBinding> polkit;
@@ -543,6 +560,8 @@ void register_keyring(lua_State* lua);
 int dispatch_keyring(lua_State* lua, KeyringBinding& binding);
 void register_logind(lua_State* lua);
 void register_power_profiles(lua_State* lua);
+void register_storage(lua_State* lua);
+void push_storage_result(lua_State* lua, const storage::Result& result);
 void register_brightness(lua_State* lua);
 
 void register_audio(lua_State* lua);

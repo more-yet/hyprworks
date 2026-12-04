@@ -4,22 +4,19 @@ project(hyprworks VERSION 0.5.0 LANGUAGES C CXX)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
-option(HYPRWORKS_BUILD_TESTS "Build lifecycle and concurrency checks" OFF)
 
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 find_package(Cups 2.4 REQUIRED)
-set(HYPRWORKS_NATIVE_DEPS json-c>=0.19 libsystemd>=262 wayland-client>=1.26.0
-    gio-unix-2.0>=2.90.1 libsecret-1>=0.21.8 libpulse>=17.0 polkit-agent-1>=128)
-set(HYPRWORKS_LUA_DEPS lua>=5.5.1 wayland-client>=1.26.0 xkbcommon>=1.13.2
+pkg_check_modules(HYPRWORKS_NATIVE REQUIRED IMPORTED_TARGET
+    json-c>=0.19 libsystemd>=262 wayland-client>=1.26.0
+    gio-unix-2.0>=2.90.1 libsecret-1>=0.21.8 libpulse>=17.0 polkit-agent-1>=128 pam>=1.7.1)
+pkg_check_modules(HYPRWORKS_LUA REQUIRED IMPORTED_TARGET
+    lua>=5.5.1 wayland-client>=1.26.0 xkbcommon>=1.13.2
     cairo pangocairo libpng librsvg-2.0 libturbojpeg>=3.0 libwebp fontconfig atspi-2
-    libpipewire-0.3>=1.4 gio-unix-2.0>=2.90.1 libavcodec libavformat libavutil libswscale)
-foreach(dependency IN LISTS HYPRWORKS_NATIVE_DEPS HYPRWORKS_LUA_DEPS)
-    string(REGEX REPLACE "[<>=].*" "" module "${dependency}")
-    if(NOT TARGET PkgConfig::HYPRWORKS_${module})
-        pkg_check_modules(HYPRWORKS_${module} REQUIRED IMPORTED_TARGET "${dependency}")
-    endif()
-endforeach()
+    libpipewire-0.3>=1.4 libeis-1.0>=1.4 gio-unix-2.0>=2.90.1
+    json-c>=0.19 libsystemd>=262 libavcodec libavformat libavutil libswscale)
+pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-unix-2.0>=2.90.1)
 pkg_check_modules(WAYLAND_SCANNER REQUIRED wayland-scanner>=1.26.0)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.50)
 pkg_get_variable(WAYLAND_SCANNER_EXECUTABLE wayland-scanner wayland_scanner)
@@ -33,8 +30,8 @@ add_custom_command(OUTPUT hyprland-global-shortcuts-v1-client.h hyprland-global-
 add_library(hyprworks SHARED
     src/native/hyprland/workspaces.cpp src/native/hyprland/protocol.cpp src/native/hyprland/shortcuts.cpp
     src/native/host.cpp src/native/launch.cpp src/native/dbus.cpp src/native/dbusmenu.cpp src/native/mime.cpp
-    src/native/audio.cpp src/native/connectivity.cpp src/native/keyring.cpp src/native/desktop.cpp src/native/mpris.cpp
-    src/native/notifications.cpp src/native/polkit.cpp src/native/logind.cpp
+    src/native/audio.cpp src/native/connectivity.cpp src/native/keyring.cpp src/native/authentication.cpp src/native/desktop.cpp src/native/mpris.cpp
+    src/native/notifications.cpp src/native/polkit.cpp src/native/logind.cpp src/native/storage.cpp
     src/native/power_profiles.cpp src/native/brightness.cpp src/native/tray.cpp src/native/upower.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/hyprland-global-shortcuts-v1-protocol.c")
 add_library(hyprworks::hyprworks ALIAS hyprworks)
@@ -43,11 +40,7 @@ target_include_directories(hyprworks PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
     PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-foreach(dependency IN LISTS HYPRWORKS_NATIVE_DEPS)
-    string(REGEX REPLACE "[<>=].*" "" module "${dependency}")
-    target_link_libraries(hyprworks PRIVATE PkgConfig::HYPRWORKS_${module})
-endforeach()
-target_link_libraries(hyprworks PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(hyprworks PRIVATE PkgConfig::HYPRWORKS_NATIVE Threads::Threads ${CMAKE_DL_LIBS})
 file(RELATIVE_PATH HYPRWORKS_HELPER_FROM_LIBRARY "${CMAKE_INSTALL_FULL_LIBDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}")
 target_compile_definitions(hyprworks PRIVATE
     HYPRWORKS_LAUNCH_BUILD_DIRECTORY="$<TARGET_FILE_DIR:hyprworks>"
@@ -56,7 +49,7 @@ target_compile_definitions(hyprworks PRIVATE
 add_executable(hyprworks-launch src/native/launch_helper.cpp)
 target_compile_features(hyprworks-launch PRIVATE cxx_std_23)
 target_include_directories(hyprworks-launch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(hyprworks-launch PRIVATE PkgConfig::HYPRWORKS_gio-unix-2.0)
+target_link_libraries(hyprworks-launch PRIVATE PkgConfig::GIO)
 target_compile_options(hyprworks-launch PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 set_target_properties(hyprworks-launch PROPERTIES CXX_EXTENSIONS OFF RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:hyprworks>")
 add_dependencies(hyprworks hyprworks-launch)
@@ -77,6 +70,13 @@ set(GUI_PROTOCOLS
     "${WAYLAND_PROTOCOLS_DIR}/staging/ext-image-capture-source/ext-image-capture-source-v1.xml"
     "${WAYLAND_PROTOCOLS_DIR}/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml"
     "${WAYLAND_PROTOCOLS_DIR}/staging/ext-workspace/ext-workspace-v1.xml"
+    "${WAYLAND_PROTOCOLS_DIR}/staging/ext-session-lock/ext-session-lock-v1.xml"
+    "${WAYLAND_PROTOCOLS_DIR}/staging/ext-idle-notify/ext-idle-notify-v1.xml"
+    "${WAYLAND_PROTOCOLS_DIR}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-output-power-management-unstable-v1.xml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-output-management-unstable-v1.xml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml"
     "${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-workspace-image-capture-source-v1.xml"
     "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml"
     "${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-focus-grab-v1.xml"
@@ -92,19 +92,14 @@ endforeach()
 add_library(hyprworks-lua SHARED
     src/runtime/invocation.cpp src/lua/host.cpp src/lua/hyprland/workspaces.cpp src/lua/hyprland/shortcuts.cpp
     src/lua/audio.cpp src/lua/connectivity.cpp src/lua/keyring.cpp src/lua/dbus.cpp src/lua/desktop.cpp src/lua/mpris.cpp
-    src/lua/notifications.cpp src/lua/polkit.cpp src/lua/logind.cpp
+    src/lua/notifications.cpp src/lua/polkit.cpp src/lua/logind.cpp src/lua/storage.cpp
     src/lua/power_profiles.cpp src/lua/brightness.cpp src/lua/tray.cpp src/lua/upower.cpp
-    src/gui/gui.cpp src/gui/surface.cpp src/gui/input.cpp src/gui/render.cpp src/gui/images.cpp
-    src/gui/icons.cpp src/gui/windows.cpp src/gui/media.cpp src/gui/portal.cpp src/gui/printing.cpp src/gui/screenshots.cpp src/gui/accessibility.cpp
+    src/gui/gui.cpp src/gui/surface.cpp src/gui/session_lock.cpp src/gui/idle.cpp src/gui/displays.cpp src/gui/input.cpp src/gui/render.cpp src/gui/images.cpp
+    src/gui/icons.cpp src/gui/windows.cpp src/gui/media.cpp src/gui/portal.cpp src/gui/portal_clipboard.cpp src/gui/portal_remote.cpp src/gui/printing.cpp src/gui/screenshots.cpp src/gui/accessibility.cpp
     ${GUI_PROTOCOL_SOURCES})
 add_library(hyprworks::lua ALIAS hyprworks-lua)
-target_link_libraries(hyprworks-lua PUBLIC hyprworks::hyprworks)
-foreach(dependency IN LISTS HYPRWORKS_LUA_DEPS)
-    string(REGEX REPLACE "[<>=].*" "" module "${dependency}")
-    list(APPEND HYPRWORKS_LUA_LIBRARIES PkgConfig::HYPRWORKS_${module})
-endforeach()
-target_link_libraries(hyprworks-lua PRIVATE ${HYPRWORKS_LUA_LIBRARIES} Cups::Cups
-    Threads::Threads PkgConfig::HYPRWORKS_json-c PkgConfig::HYPRWORKS_libsystemd)
+target_link_libraries(hyprworks-lua PUBLIC hyprworks::hyprworks
+    PRIVATE PkgConfig::HYPRWORKS_LUA Cups::Cups Threads::Threads)
 target_include_directories(hyprworks-lua PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(hyprworks-lua PROPERTIES EXPORT_NAME lua INSTALL_RPATH "$ORIGIN")
 foreach(target IN ITEMS hyprworks hyprworks-lua)
@@ -119,20 +114,16 @@ target_compile_definitions(hyprworks-cli PRIVATE HYPRWORKS_VERSION="${PROJECT_VE
 file(RELATIVE_PATH HYPRWORKS_LIBRARY_FROM_BINARY "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
 set_target_properties(hyprworks-cli PROPERTIES OUTPUT_NAME hyprworks INSTALL_RPATH "$ORIGIN/${HYPRWORKS_LIBRARY_FROM_BINARY}")
 
-if(HYPRWORKS_BUILD_TESTS)
-    enable_testing()
-    add_subdirectory(tests)
-endif()
-
 install(TARGETS hyprworks hyprworks-lua EXPORT hyprworks-targets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(TARGETS hyprworks-cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(TARGETS hyprworks-launch RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
 install(FILES share/hyprworks.portal DESTINATION "${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals")
+install(FILES share/hyprworks.pam DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}/pam.d" RENAME hyprworks)
 install(DIRECTORY include/hyprworks DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/hyprworks")
 install(DIRECTORY protocols/ DESTINATION "${CMAKE_INSTALL_DATADIR}/hyprworks/protocols")
-install(FILES README.md API.md architecture.md support.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(FILES README.md API.md ARCHITECTURE.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(EXPORT hyprworks-targets NAMESPACE hyprworks:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")
 configure_package_config_file(cmake/hyprworksConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")

@@ -451,7 +451,7 @@ Box paint_buffer(Surface& surface, Buffer& buffer) {
     const int bottom = std::clamp(static_cast<int>(std::ceil((pending.y + pending.h) * sy)) + 1, 0, buffer.height);
     const std::unique_ptr<cairo_t, decltype(&cairo_destroy)> cr(cairo_create(buffer.cairo), cairo_destroy);
     cairo_rectangle(cr.get(), left, top, right - left, bottom - top); cairo_clip(cr.get());
-    cairo_set_operator(cr.get(), CAIRO_OPERATOR_SOURCE); cairo_set_source_rgba(cr.get(), 0, 0, 0, 0); cairo_paint(cr.get());
+    cairo_set_operator(cr.get(), CAIRO_OPERATOR_SOURCE); cairo_set_source_rgba(cr.get(), 0, 0, 0, surface.lock ? 1 : 0); cairo_paint(cr.get());
     cairo_set_operator(cr.get(), CAIRO_OPERATOR_OVER);
     cairo_scale(cr.get(), sx, sy);
     paint(surface, cr.get(), {left / sx, top / sy, (right - left) / sx, (bottom - top) / sy});

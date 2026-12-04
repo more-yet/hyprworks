@@ -1,6 +1,7 @@
 #include "../runtime/invocation.hpp"
 #include "gui.hpp"
 #include "media.hpp"
+#include "session_lock.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -104,6 +105,7 @@ Surface::~Surface() {
         }
     }
     if (frame) wl_callback_destroy(frame);
+    if (idle_inhibitor) zwp_idle_inhibitor_v1_destroy(idle_inhibitor);
     activation.reset();
     if (imported_parent) zxdg_imported_v2_destroy(imported_parent);
     if (dialog) xdg_dialog_v1_destroy(dialog);
@@ -111,6 +113,7 @@ Surface::~Surface() {
     if (toplevel) xdg_toplevel_destroy(toplevel);
     if (xdg) xdg_surface_destroy(xdg);
     if (layer) zwlr_layer_surface_v1_destroy(layer);
+    if (lock) ext_session_lock_surface_v1_destroy(lock);
     if (fractional) wp_fractional_scale_v1_destroy(fractional);
     if (viewport) wp_viewport_destroy(viewport);
     if (native) wl_surface_destroy(native);
@@ -130,6 +133,7 @@ void retire_surface(std::unique_ptr<Surface>& slot) {
 void close_surface(Surface& surface) {
     if (surface.closed) return;
     surface.activation.reset();
+    if (surface.idle_inhibitor) zwp_idle_inhibitor_v1_destroy(std::exchange(surface.idle_inhibitor, nullptr));
     cancel_surface_input(surface);
     surface.closed = true;
     surface.gui->focus_pending = true;
@@ -1036,8 +1040,9 @@ int create_surface(lua_State* lua) {
         return 0;
     }, 0, 0, 1) < 0) return -1;
     if (gui.owner.closing) throw std::runtime_error("runtime is stopping");
-    auto slot = std::ranges::find_if(gui.surfaces, [](const auto& item) { return !item; });
-    if (slot == gui.surfaces.end()) throw std::runtime_error("surface limit reached (32); closed surfaces retire at the next loop turn");
+    auto slots = std::span(gui.surfaces).first(regular_surface_limit);
+    auto slot = std::ranges::find_if(slots, [](const auto& item) { return !item; });
+    if (slot == slots.end()) throw std::runtime_error("surface limit reached (32); closed surfaces retire at the next loop turn");
     Surface* parent = nullptr;
     if constexpr (role == SurfaceRole::popup) {
         parent = find_surface(gui, surface->parent);
@@ -1122,8 +1127,33 @@ int surface_close(lua_State* lua) {
     const auto identity = handle(lua, 1, surface_type);
     auto& state = invocation(lua);
     if (!state.closing && state.gui)
-        if (auto* surface = find_surface(*state.gui, identity.surface)) close_surface(*surface);
+        if (auto* surface = find_surface(*state.gui, identity.surface)) {
+            if (surface->lock) throw std::runtime_error("lock surfaces are owned by the session lock");
+            close_surface(*surface);
+        }
     lua_pushboolean(lua, true); return 1;
+}
+
+template<int Surface::* member> int surface_subscribe(lua_State* lua) {
+    auto& surface = live_surface(gui_state(lua), handle(lua, 1, surface_type));
+    const bool installed = replace_callback(lua, 2, surface.*member, surface.closed);
+    if constexpr (member == &Surface::on_configure) surface.configure_pending |= installed;
+    return 0;
+}
+
+int inhibit_idle(lua_State* lua) {
+    luaL_checktype(lua, 2, LUA_TBOOLEAN);
+    const bool inhibit = lua_toboolean(lua, 2);
+    auto& surface = live_surface(gui_state(lua), handle(lua, 1, surface_type));
+    if (inhibit && !surface.idle_inhibitor) {
+        if (!surface.gui->idle_inhibit_manager) throw std::runtime_error("compositor does not support idle inhibition");
+        surface.idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(surface.gui->idle_inhibit_manager, surface.native);
+        if (!surface.idle_inhibitor) throw std::runtime_error("cannot create idle inhibitor");
+    }
+    if (!inhibit && surface.idle_inhibitor)
+        zwp_idle_inhibitor_v1_destroy(std::exchange(surface.idle_inhibitor, nullptr));
+    lua_pushboolean(lua, true);
+    return 1;
 }
 
 int activate(lua_State* lua) {
@@ -1392,6 +1422,34 @@ int notify_element(Surface& surface, int index, const char* kind, std::shared_pt
     return result;
 }
 
+Surface& create_lock_surface(Gui& gui, ext_session_lock_v1* lock, Output& output) {
+    auto slots = std::span(gui.surfaces).subspan(regular_surface_limit);
+    const auto slot = std::ranges::find_if(slots, [](const auto& item) { return !item; });
+    if (slot == slots.end()) throw std::runtime_error("lock surface limit reached (128)");
+    auto surface = std::make_unique<Surface>(gui);
+    surface->output = output.id;
+    surface->native = wl_compositor_create_surface(gui.compositor);
+    if (!surface->native) throw std::runtime_error("cannot create lock surface");
+    wl_surface_add_listener(surface->native, &surface_listener, surface.get());
+    surface->viewport = wp_viewporter_get_viewport(gui.viewporter, surface->native);
+    surface->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(gui.fractions, surface->native);
+    if (!surface->viewport || !surface->fractional) throw std::runtime_error("cannot create lock surface scaling");
+    wp_fractional_scale_v1_add_listener(surface->fractional, &scale_listener, surface.get());
+    surface->lock = ext_session_lock_v1_get_lock_surface(lock, surface->native, output.native);
+    if (!surface->lock) throw std::runtime_error("cannot assign lock surface role");
+    static const ext_session_lock_surface_v1_listener listener{
+        .configure = [](void* data, ext_session_lock_surface_v1* lock, std::uint32_t serial,
+            std::uint32_t width, std::uint32_t height) {
+            auto& surface = *static_cast<Surface*>(data);
+            ext_session_lock_surface_v1_ack_configure(lock, serial);
+            set_configure(surface, width, height);
+        }
+    };
+    ext_session_lock_surface_v1_add_listener(surface->lock, &listener, surface.get());
+    *slot = std::move(surface);
+    return **slot;
+}
+
 void register_surfaces(lua_State* lua) {
     luaL_newmetatable(lua, surface_type);
     const luaL_Reg surfaces[] = {
@@ -1400,7 +1458,12 @@ void register_surfaces(lua_State* lua) {
         {"reposition", operation_call<popup_reposition>},
         {"activate", operation_call<activate>}, {"activation_token", operation_call<request_activation>},
         {"grab_focus", operation_call<grab_focus>}, {"release_focus", operation_call<release_focus>},
-        {"set_input_region", operation_call<input_region>}, {nullptr, nullptr}
+        {"set_input_region", operation_call<input_region>},
+        {"inhibit_idle", operation_call<inhibit_idle>},
+        {"on_configure", guarded<surface_subscribe<&Surface::on_configure>>},
+        {"on_input", guarded<surface_subscribe<&Surface::on_input>>},
+        {"on_close", guarded<surface_subscribe<&Surface::on_close>>},
+        {"on_focus_change", guarded<surface_subscribe<&Surface::on_focus_change>>}, {nullptr, nullptr}
     };
     luaL_setfuncs(lua, surfaces, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
     lua_pushcfunction(lua, operation_call<surface_close>); lua_setfield(lua, -2, "__close");

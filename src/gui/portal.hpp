@@ -3,6 +3,8 @@
 #include "windows.hpp"
 #include "printing.hpp"
 #include "screenshots.hpp"
+#include "portal_clipboard.hpp"
+#include "portal_remote.hpp"
 #include "../native/launch.hpp"
 #include <hyprworks/dbus.hpp>
 #include <hyprworks/hyprland/shortcuts.hpp>
@@ -10,6 +12,7 @@
 #include "hyprland-input-capture-v1-client.h"
 #include <pipewire/pipewire.h>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -58,11 +61,14 @@ struct PortalStream {
 };
 
 struct PortalSession {
-    enum class Kind { screen, shortcuts, input, monitor } kind = Kind::screen;
+    enum class Kind { screen, shortcuts, input, monitor, remote } kind = Kind::screen;
     enum class Phase { created, selected, choosing, starting, streaming } phase = Phase::created;
     std::string path, app, parent, request_path;
     std::uint64_t token = 0, request = 0;
     std::uint32_t types = 1, cursor = 1;
+    std::uint32_t requested_persistence = 0, persistence = 0;
+    std::optional<dbus::Value> restore_data;
+    std::vector<std::string> restore_outputs;
     bool multiple = false;
     std::optional<dbus::Clock::time_point> deadline;
     std::vector<std::unique_ptr<PortalStream>> streams;
@@ -74,6 +80,10 @@ struct PortalSession {
     };
     std::unique_ptr<Shortcuts> shortcuts;
     std::unique_ptr<struct PortalInput> input;
+    bool clipboard_requested = false, clipboard_granted = false;
+    std::unique_ptr<PortalClipboard> clipboard;
+    std::optional<std::uint32_t> requested_devices;
+    std::unique_ptr<PortalRemote> remote;
 };
 
 struct PortalInput {
@@ -142,6 +152,15 @@ struct PortalFilter {
     bool operator==(const PortalFilter&) const = default;
 };
 
+struct PortalAccount {
+    int wake_fd = -1;
+    std::atomic<bool> done{false};
+    bool failed = true;
+    std::string id, name;
+    static std::shared_ptr<PortalAccount> start(int wake_fd);
+    ~PortalAccount();
+};
+
 struct PortalFiles {
     enum class Mode { open, save, save_multiple } mode = Mode::open;
     bool multiple = false, directory = false;
@@ -155,7 +174,8 @@ struct PortalFiles {
 };
 
 struct PortalDialog {
-    enum class Kind { application, access, files, account, launcher, print, screenshot, color } kind = Kind::application;
+    enum class Kind { application, access, files, account, launcher, print, screenshot, color,
+        background, wallpaper, usb, launcher_token } kind = Kind::application;
     std::uint64_t token = 0, revision = 1, request = 0;
     std::string path, app, parent, title, subtitle, body;
     std::string last_choice, content_type, uri, filename, activation_token;
@@ -164,9 +184,12 @@ struct PortalDialog {
     std::vector<std::string> applications;
     std::vector<PortalChoice> choices;
     std::optional<PortalFiles> files;
+    std::shared_ptr<PortalAccount> account_lookup;
     dbus::Value details{"a{sv}", dbus::Body{}};
     dbus::Value launcher_icon{"v", dbus::Body{}};
     bool editable_name = true;
+    struct UsbDevice { std::string id; bool writable; };
+    std::vector<UsbDevice> usb_devices;
     struct Print {
         enum class Phase { loading, choosing, printing } phase = Phase::loading;
         dbus::Value settings{"a{sv}", dbus::Body{}}, page{"a{sv}", dbus::Body{}};
@@ -187,7 +210,7 @@ struct Portal {
     std::size_t bus_offset = 0, stream_bytes = 0;
     std::string frontend;
     std::uint64_t frontend_query = 0, next_token = 0, revision = 0;
-    std::uint32_t types = 0;
+    std::uint32_t types = 0, available_devices = 0;
     struct Zone {
         int x, y, width, height;
         bool operator==(const Zone&) const = default;
@@ -220,11 +243,14 @@ struct Portal {
     };
     std::vector<PrintToken> print_tokens;
     std::uint32_t next_print_token = 0;
+    std::uint32_t next_clipboard_serial = 0;
     bool monitor_dirty = false, screen_locked = false;
     std::uint32_t session_state = 1;
     PortalAppearance appearance;
     PortalLockdown restrictions;
     unsigned appearance_changed = 0;
+    std::uint64_t background_revision = 0;
+    WindowCatalog::Phase background_phase = WindowCatalog::Phase::stopped;
     pw_loop* loop = nullptr;
     pw_context* context = nullptr;
     pw_core* core = nullptr;
@@ -240,7 +266,7 @@ struct Portal {
     void refresh_sources();
     dbus::Body snapshot() const;
     void method(const dbus::Event& event);
-    void choose(std::uint64_t token, std::uint64_t revision, const std::vector<std::string>& sources);
+    void choose(std::uint64_t token, std::uint64_t revision, const std::vector<std::string>& sources, std::uint32_t persistence);
     void dismiss(std::uint64_t token);
     void set_appearance(const PortalAppearance& next);
     void set_lockdown(const PortalLockdown& next);
@@ -259,6 +285,8 @@ struct Portal {
     void print_method(const dbus::Event& event);
     void print_decision(PortalDialog& dialog, const dbus::Value& results);
     void dialog_method(const dbus::Event& event);
+    void clipboard_method(const dbus::Event& event);
+    void remote_method(const dbus::Event& event);
     void respond(std::uint64_t token, std::uint64_t revision, std::uint32_t code, const dbus::Value& results);
 };
 

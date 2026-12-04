@@ -3,6 +3,9 @@
 #include "accessibility.hpp"
 #include "media.hpp"
 #include "portal.hpp"
+#include "session_lock.hpp"
+#include "idle.hpp"
+#include "displays.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -107,9 +110,14 @@ const wl_registry_listener registry_listener{
             bind(gui.cursors, wp_cursor_shape_manager_v1_interface, 1);
             bind(gui.text_input, zwp_text_input_manager_v3_interface, 1);
             bind(gui.data, wl_data_device_manager_interface, 3);
-            bind(gui.data_control, ext_data_control_manager_v1_interface, 1);
+            if (bind(gui.data_control, ext_data_control_manager_v1_interface, 1)) gui.data_control_name = name;
+            if (bind(gui.virtual_keyboard, zwp_virtual_keyboard_manager_v1_interface, 1)) gui.virtual_keyboard_name = name;
+            if (bind(gui.virtual_pointer, zwlr_virtual_pointer_manager_v1_interface, 2)) gui.virtual_pointer_name = name;
             bind(gui.focus_grabs, hyprland_focus_grab_manager_v1_interface, 1);
             bind(gui.output_manager, zxdg_output_manager_v1_interface, 3);
+            if (bind(gui.lock_manager, ext_session_lock_manager_v1_interface, 1)) gui.lock_manager_name = name;
+            if (bind(gui.idle_notifier, ext_idle_notifier_v1_interface, 1)) gui.idle_notifier_name = name;
+            if (bind(gui.idle_inhibit_manager, zwp_idle_inhibit_manager_v1_interface, 1)) gui.idle_inhibit_manager_name = name;
             if (bind(gui.input_capture_manager, hyprland_input_capture_manager_v1_interface, 2)) {
                 gui.input_capture_manager_name = name;
                 if (gui.portal && !gui.portal->handle->closed) {
@@ -119,6 +127,7 @@ const wl_registry_listener registry_listener{
                 }
             }
             bind_captures(gui, registry, name, interface);
+            bind_displays(gui, registry, name, interface, version);
             if (!std::strcmp(interface, wl_output_interface.name) && version >= 4) {
                 if (gui.outputs.size() >= 128) throw std::runtime_error("output limit reached");
                 auto& output = gui.outputs.emplace_back(std::make_unique<Output>());
@@ -126,6 +135,8 @@ const wl_registry_listener registry_listener{
                 output->native = static_cast<wl_output*>(wl_registry_bind(registry, name, &wl_output_interface, 4));
                 if (!output->native) throw std::runtime_error("cannot bind output");
                 wl_output_add_listener(output->native, &output_listener, output.get());
+                attach_output_power(*output);
+                if (gui.session_lock) gui.session_lock->add_output(*output);
             }
             if (!std::strcmp(interface, wl_seat_interface.name) && version >= 8) {
                 if (gui.seats.size() >= 8) throw std::runtime_error("seat limit reached");
@@ -146,6 +157,37 @@ const wl_registry_listener registry_listener{
     },
     .global_remove = [](void* data, wl_registry*, std::uint32_t name) {
         auto& gui = *static_cast<Gui*>(data);
+        if (name == gui.virtual_keyboard_name || name == gui.virtual_pointer_name) {
+            if (gui.portal) for (auto& session : gui.portal->sessions)
+                if (session.remote) session.remote->failed = true;
+            if (name == gui.virtual_keyboard_name) {
+                zwp_virtual_keyboard_manager_v1_destroy(std::exchange(gui.virtual_keyboard, nullptr));
+                gui.virtual_keyboard_name = 0;
+            }
+            if (name == gui.virtual_pointer_name) {
+                zwlr_virtual_pointer_manager_v1_destroy(std::exchange(gui.virtual_pointer, nullptr));
+                gui.virtual_pointer_name = 0;
+            }
+        }
+        if (name == gui.data_control_name) {
+            if (gui.portal) for (auto& session : gui.portal->sessions)
+                if (session.clipboard) session.clipboard->failed = true;
+            ext_data_control_manager_v1_destroy(std::exchange(gui.data_control, nullptr));
+            gui.data_control_name = 0;
+        }
+        if (name == gui.idle_notifier_name) {
+            ext_idle_notifier_v1_destroy(std::exchange(gui.idle_notifier, nullptr));
+            gui.idle_notifier_name = 0;
+        }
+        if (name == gui.idle_inhibit_manager_name) {
+            zwp_idle_inhibit_manager_v1_destroy(std::exchange(gui.idle_inhibit_manager, nullptr));
+            gui.idle_inhibit_manager_name = 0;
+        }
+        if (name == gui.lock_manager_name) {
+            ext_session_lock_manager_v1_destroy(gui.lock_manager);
+            gui.lock_manager = nullptr;
+            gui.lock_manager_name = 0;
+        }
         if (name == gui.input_capture_manager_name) {
             if (gui.portal) for (std::size_t i = gui.portal->sessions.size(); i-- > 0;)
                 if (gui.portal->sessions[i].kind == PortalSession::Kind::input) gui.portal->close_session(i);
@@ -158,17 +200,24 @@ const wl_registry_listener registry_listener{
             }
         }
         remove_capture_global(gui, name);
+        remove_display_global(gui, name);
         std::erase_if(gui.outputs, [&](auto& output) {
             if (output->id != name) return false;
             for (auto& surface : gui.surfaces) if (surface) {
-                if (surface->layer && surface->output == name) request_surface_close(*surface, "output_removed");
+                if ((surface->layer || surface->lock) && surface->output == name) request_surface_close(*surface, "output_removed");
                 if (std::erase(surface->outputs, name)) surface->configure_pending = true;
             }
             if (output->logical) zxdg_output_v1_destroy(output->logical);
+            if (output->power) zwlr_output_power_v1_destroy(output->power);
             wl_output_release(output->native); gui.outputs_pending = true; return true;
         });
         std::erase_if(gui.seats, [&](auto& seat) {
             if (seat->id != name) return false;
+            remove_idle_seat(gui, name);
+            if (gui.portal) for (auto& session : gui.portal->sessions)
+                if (session.remote && session.remote->seat == name) session.remote->failed = true;
+            if (gui.portal) for (auto& session : gui.portal->sessions)
+                if (session.clipboard && session.clipboard->seat == name) session.clipboard->failed = true;
             for (auto& surface : gui.surfaces)
                 if (surface && surface->popup_grab_seat == name) request_surface_close(*surface, "seat_removed");
             enqueue(*seat, {.type = Input::Type::blur, .surface = seat->keyboard_surface});
@@ -230,9 +279,10 @@ void synchronize(Gui& gui) {
 
 int outputs(lua_State* lua) {
     auto& gui = gui_state(lua);
-    struct Record { std::uint32_t id; OutputState state; };
+    struct Record { std::uint32_t id; OutputState state; bool power_available; std::optional<bool> powered; };
     std::vector<Record> records;
-    for (const auto& output : gui.outputs) if (output->ready) records.push_back({output->id, output->state});
+    for (const auto& output : gui.outputs) if (output->ready)
+        records.push_back({output->id, output->state, output->power != nullptr, output->powered});
     return protected_call(lua, [&](lua_State* lua) {
         lua_createtable(lua, static_cast<int>(records.size()), 0);
         for (std::size_t i = 0; i < records.size(); ++i) {
@@ -242,6 +292,8 @@ int outputs(lua_State* lua) {
             string_field(lua, "name", value.name); string_field(lua, "description", value.description);
             string_field(lua, "make", value.make); string_field(lua, "model", value.model);
             lua_pushinteger(lua, record.id); lua_setfield(lua, -2, "id");
+            lua_pushboolean(lua, record.power_available); lua_setfield(lua, -2, "power_available");
+            if (record.powered) { lua_pushboolean(lua, *record.powered); lua_setfield(lua, -2, "powered"); }
             lua_pushinteger(lua, value.scale); lua_setfield(lua, -2, "scale");
             lua_pushinteger(lua, value.transform); lua_setfield(lua, -2, "transform");
             lua_pushinteger(lua, value.pixel_width); lua_setfield(lua, -2, "pixel_width");
@@ -269,7 +321,7 @@ int on_outputs(lua_State* lua) {
 
 }
 
-Gui::Gui(InvocationState& state) : owner(state) {}
+Gui::Gui(InvocationState& state) : owner(state), displays(std::make_unique<Displays>(*this)) {}
 
 void start_gui(InvocationState& state) {
     state.gui = std::make_unique<Gui>(state);
@@ -300,6 +352,10 @@ void start_gui(InvocationState& state) {
 
 void close_gui(Gui& gui) noexcept {
     if (gui.stopping) return;
+    if (gui.session_lock && gui.session_lock->phase == SessionLock::Phase::unlocking) {
+        try { synchronize(gui); }
+        catch (...) { gui.owner.exit_code = 1; }
+    }
     gui.stopping = true;
     gui.accessibility.reset();
     auto& state = gui.owner;
@@ -313,17 +369,26 @@ void close_gui(Gui& gui) noexcept {
         unref(state.lua, gui.windows->on_change); unref(state.lua, gui.windows->on_status);
     }
     close_captures(gui);
+    close_idle(gui);
+    if (gui.idle_notifier) ext_idle_notifier_v1_destroy(gui.idle_notifier);
+    if (gui.idle_inhibit_manager) zwp_idle_inhibit_manager_v1_destroy(gui.idle_inhibit_manager);
     for (auto& surface : gui.surfaces) if (surface) retire_surface(surface);
+    gui.session_lock.reset();
+    if (gui.lock_manager) ext_session_lock_manager_v1_destroy(gui.lock_manager);
     gui.clipboard.close(state.lua);
     for (auto& seat : gui.seats) destroy_seat(*seat);
     gui.seats.clear();
     for (auto& output : gui.outputs) {
+        if (output->power) zwlr_output_power_v1_destroy(output->power);
         if (output->logical) zxdg_output_v1_destroy(output->logical);
         if (output->native) wl_output_release(output->native);
     }
     gui.outputs.clear();
+    gui.displays.reset();
     unref(state.lua, gui.on_outputs);
     if (gui.data_control) ext_data_control_manager_v1_destroy(gui.data_control);
+    if (gui.virtual_keyboard) zwp_virtual_keyboard_manager_v1_destroy(gui.virtual_keyboard);
+    if (gui.virtual_pointer) zwlr_virtual_pointer_manager_v1_destroy(gui.virtual_pointer);
     if (gui.focus_grabs) hyprland_focus_grab_manager_v1_destroy(gui.focus_grabs);
     if (gui.output_manager) zxdg_output_manager_v1_destroy(gui.output_manager);
     if (gui.data) wl_data_device_manager_destroy(gui.data);
@@ -355,6 +420,7 @@ void begin_gui_shutdown(Gui& gui) {
     gui.images.request_stop();
     if (gui.accessibility) gui.accessibility->stop();
     if (gui.portal) gui.portal->stop();
+    if (gui.session_lock) gui.session_lock->authentication.cancel();
 }
 
 bool advance_gui_shutdown(Gui& gui) {
@@ -378,6 +444,8 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
     gui.clipboard.prepare(wait);
     if (gui.accessibility) gui.accessibility->prepare(wait);
     if (gui.event_count || gui.outputs_pending || gui.focus_pending) wait.include_deadline(Clock::time_point::min());
+    for (const auto& idle : gui.idle_notifications)
+        if (idle && idle->pending) wait.include_deadline(Clock::time_point::min());
     for (const auto& seat : gui.seats) wait.include_deadline(seat->repeat_at);
     for (const auto& surface : gui.surfaces) if (surface) {
         if (surface->activation)
@@ -393,9 +461,11 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
         }
     }
     if (gui.windows) prepare_windows(*gui.windows, wait);
+    prepare_displays(*gui.displays, wait);
     prepare_captures(gui, wait);
     prepare_media(gui, wait);
     if (gui.portal) prepare_portal(*gui.portal, wait);
+    if (gui.session_lock && !gui.session_lock->closed) prepare_session_lock(*gui.session_lock, wait);
     if (wl_display_prepare_read(gui.display) == 0) gui.read_prepared = true;
     else wait.include_deadline(Clock::time_point::min());
     if (wl_display_flush(gui.display) < 0) {
@@ -424,11 +494,15 @@ void read_gui(Gui& gui, const WaitSet& wait) {
     check_display(gui);
     if (gui.windows) read_windows(*gui.windows, wait);
     if (gui.portal) read_portal(*gui.portal, wait);
+    if (gui.session_lock && !gui.session_lock->closed) read_session_lock(*gui.session_lock, wait);
 }
 
 int dispatch_gui(Gui& gui) {
     auto& state = gui.owner;
     check_display(gui);
+    if (gui.session_lock && !gui.session_lock->closed && dispatch_session_lock(*gui.session_lock) < 0) return -1;
+    if (dispatch_idle(gui) < 0) return -1;
+    if (dispatch_displays(*gui.displays) < 0) return -1;
     if (gui.portal && dispatch_portal(*gui.portal) < 0) return -1;
     if (gui.portal && gui.portal->handle->closed && gui.portal->stopped()) gui.portal.reset();
     for (auto& surface : gui.surfaces)
@@ -508,6 +582,9 @@ int dispatch_gui(Gui& gui) {
 void open_gui(lua_State* lua) {
     register_portal(lua);
     register_surfaces(lua);
+    register_session_lock(lua);
+    register_idle(lua);
+    register_displays(lua);
     register_clipboard(lua);
     register_media(lua);
     const luaL_Reg functions[] = {

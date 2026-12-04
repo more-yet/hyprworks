@@ -1,62 +1,47 @@
 # Hyprworks
 
-A native runtime for building your own Hyprland desktop in Lua.
+A native runtime for building your Hyprland desktop in Lua.
 
-Create bars, docks, launchers, settings windows and desktop services. Lua defines
+Build bars, docks, launchers, settings windows and desktop services. Lua defines
 the layout, appearance and behavior; Hyprworks provides rendering, input and
 connections to the operating system.
 
-## What you can build with it
+## Features
 
-- **Desktop UI:** windows, layer-shell panels, popups, text, images, buttons,
-  inputs, scrolling, keyboard focus and AT-SPI2 accessibility.
-- **Compositor tools:** workspace and window observers, global shortcuts,
-  previews and focus control.
-- **System controls:** audio, networking, Bluetooth, power, brightness and
-  login-session actions.
-- **Desktop services:** notifications, tray menus, media controls, application
-  discovery, clipboard transfers, keyring access and Polkit authentication.
-- **Capture and sharing:** screenshots, recordings, PipeWire streams and an
-  `xdg-desktop-portal` backend with Lua-driven dialogs.
-- **Application infrastructure:** timers, asynchronous processes, file watching,
-  atomic file updates and D-Bus clients and services.
+- Windows, panels, popups, text, images, controls, scrolling and accessibility.
+- Workspace/window observers, global shortcuts, previews and focus control.
+- Audio, networking, Bluetooth, power, brightness, displays and removable storage.
+- PAM session locking, idle notifications and output power control.
+- Notifications, tray menus, media controls, application launching, secrets and Polkit.
+- Screenshots, recording, PipeWire sharing, remote input and portal dialogs.
+- Timers, processes, files, watches and D-Bus clients and services.
 
-## Requirements
+## Install
 
-Use Linux with systemd, D-Bus and a current Hyprland session. GUI startup checks
-the required Wayland protocols.
+Hyprworks targets current Hyprland on Arch Linux with systemd and a user D-Bus
+session. All build dependencies are required:
 
-Building requires a C++23 compiler, CMake 4.5+, pkg-config and these development
-libraries:
+- A C++23 compiler, CMake 4.5+, Ninja and pkg-config.
+- Lua, json-c, libsystemd, GIO, libsecret, libpulse, polkit-agent and PAM.
+- Wayland client, scanner and protocols; xkbcommon.
+- Cairo, Pango, Fontconfig, libpng, librsvg, libturbojpeg and libwebp.
+- AT-SPI2, PipeWire, libeis, FFmpeg with libx264 encoding, and CUPS.
 
-- Lua, json-c, libsystemd, GIO, libsecret, libpulse and polkit-agent
-- Wayland client, scanner and protocols; xkbcommon
-- Cairo, Pango, Fontconfig, libpng, librsvg, libturbojpeg and libwebp
-- AT-SPI2, PipeWire, FFmpeg with libx264 encoding, and CUPS
-
-[CMakeLists.txt](CMakeLists.txt) specifies minimum versions. All integrations are
-built together. Runtime integrations use NetworkManager, BlueZ, UPower,
-power-profiles-daemon, logind, Polkit, PulseAudio-compatible audio, PipeWire, CUPS
-and the AT-SPI2 bus. Keyring integration requires oo7's Secret Service.
-Portal integration uses `xdg-desktop-portal`, the Hyprworks backend and oo7's
-Secret backend. See the [supported stack](support.md) for service activation and
-portal selection.
-
-## Build and install
+[CMakeLists.txt](CMakeLists.txt) specifies minimum versions.
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_SYSCONFDIR=/etc
 cmake --build build
 sudo cmake --install build
 ```
 
-Set `CMAKE_INSTALL_PREFIX` when configuring to choose an installation directory.
-The installation includes the `hyprworks` executable, C++ libraries and headers,
-the private launch helper, and portal metadata.
+The installation provides `hyprworks`, C++ libraries and headers, portal metadata
+and the `hyprworks` PAM service. Packagers can stage installation with `DESTDIR`.
 
-## Create your desktop
+## Create an application
 
-Create a directory for your Lua files and save this as `main.lua`:
+Create `~/.config/my-desktop/main.lua`:
 
 ```lua
 local hw = require("hyprworks")
@@ -78,25 +63,113 @@ end))
 assert(hw.on_clock_change(function() minute:start(0) end))
 ```
 
-Run it inside Hyprland with an absolute configuration path:
+Run it inside Hyprland:
 
 ```sh
-HYPRWORKS_CONFIG_DIR="$HOME/my-desktop" hyprworks
+HYPRWORKS_CONFIG_DIR="$HOME/.config/my-desktop" hyprworks
 ```
 
-Modules resolve from your configuration directory. Local Lua edits reload the
-application automatically. Use `--entry FILE` for another entry point,
-`--no-watch` to disable source watching, and `--headless` for services that do
-not need Wayland.
+`HYPRWORKS_CONFIG_DIR` is an absolute directory. Local modules load from that
+directory, and editing them reloads the application.
 
-Your Lua code chooses the process layout, theme, preferences and service
-lifetimes. Work that must survive UI reloads belongs in a separate persistent
-process; D-Bus connects it to your UI.
+| Option | Use |
+|---|---|
+| `--entry FILE` | Select an entry other than `main.lua` |
+| `--no-watch` | Run a persistent entry without source watching |
+| `--headless` | Run a service entry without a display connection |
+| `-- ARGUMENT ...` | Pass arguments to Lua |
 
-## Learn more
+Use separate persistent entries for portal dialogs, agents and locking so they
+can run independently of UI reloads. Your application chooses the theme,
+preferences, consent dialogs and automatic actions.
 
-- [API guide](API.md): UI elements, native services, portals and asynchronous work.
-- [Runtime architecture](architecture.md): ownership, execution and shutdown.
-- [Supported stack](support.md): providers, deployment requirements and remaining gaps.
-- [C++ embedding](API.md#embedding): use `hyprworks::hyprworks` or
-  `hyprworks::lua` from CMake.
+## Set up the desktop session
+
+Install and configure the desktop providers:
+
+| Integration | Provider |
+|---|---|
+| Audio and sharing | PipeWire, pipewire-pulse, WirePlumber |
+| Network and Bluetooth | NetworkManager, BlueZ |
+| Power and storage | logind, UPower, power-profiles-daemon, UDisks2 |
+| Authentication | Polkit and the `hyprworks` PAM service |
+| Secrets | oo7-daemon and oo7-portal |
+| Application portals | xdg-desktop-portal and your Hyprworks portal entry |
+| Printing | CUPS |
+| Accessibility and input | AT-SPI2 and a Wayland IME such as Fcitx5 |
+
+Run Hyprland in a logind session. A session manager such as UWSM can manage its
+systemd user environment. Import the compositor environment before starting GUI
+services:
+
+```sh
+dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE
+```
+
+### Persistent services
+
+For a portal entry at `~/.config/my-desktop/portal.lua`, create
+`~/.config/systemd/user/my-desktop-portal.service`:
+
+```ini
+[Unit]
+Description=My desktop portal
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.hyprworks
+Environment=HYPRWORKS_CONFIG_DIR=%h/.config/my-desktop
+ExecStart=/usr/bin/hyprworks --no-watch --entry portal.lua
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+The entry creates `hw.portal` and handles decisions in `on_change`; see the
+[portal API](API.md#desktop-portals). Reload user units with
+`systemctl --user daemon-reload`, then enable the unit with
+`systemctl --user enable --now my-desktop-portal.service` inside the session.
+
+For D-Bus activation, create
+`~/.local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.hyprworks.service`:
+
+```ini
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.hyprworks
+Exec=/usr/bin/systemctl --user start my-desktop-portal.service
+SystemdService=my-desktop-portal.service
+```
+
+### Portals and secrets
+
+Select the backends in `~/.config/xdg-desktop-portal/hyprland-portals.conf`:
+
+```ini
+[preferred]
+default=hyprworks
+org.freedesktop.impl.portal.Secret=oo7-portal
+```
+
+Use the desktop name from `XDG_CURRENT_DESKTOP` for the filename prefix. Arrange
+for oo7's `oo7-daemon.service` and `oo7-portal.service` to run in the user session.
+`hw.keyring()` accesses oo7 through libsecret; the portal frontend uses oo7's
+Secret backend. Login-time keyring unlocking is configured in the login manager.
+
+### Locking and idle policy
+
+Run the locker entry with `--no-watch`. Create `hw.session_lock`, draw each
+supplied output surface, answer PAM prompts, and call `unlock()` after successful
+authentication. The installed PAM service uses Arch's `system-auth`; select
+another configured service with `pam_service`.
+
+For automatic suspension, wait for the lock's `locked` phase before suspending.
+Use logind delay inhibitors during suspend preparation. A terminated locker
+leaves the compositor locked, so configure the session's locker recovery.
+
+## Reference
+
+- [API.md](API.md): Lua UI, services, portals and C++ embedding.
+- [ARCHITECTURE.md](ARCHITECTURE.md): source layout, execution and ownership.

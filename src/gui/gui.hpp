@@ -29,12 +29,19 @@
 #include "text-input-unstable-v3-client.h"
 #include "hyprland-focus-grab-v1-client.h"
 #include "hyprland-input-capture-v1-client.h"
+#include "ext-session-lock-v1-client.h"
+#include "ext-idle-notify-v1-client.h"
+#include "idle-inhibit-unstable-v1-client.h"
+#include "wlr-output-power-management-unstable-v1-client.h"
+#include "virtual-keyboard-unstable-v1-client.h"
+#include "wlr-virtual-pointer-unstable-v1-client.h"
 
 namespace hyprworks::lua {
 
 inline constexpr char surface_type[] = "hyprworks.surface";
 inline constexpr char element_type[] = "hyprworks.element";
 inline constexpr std::size_t max_text = 16384, max_content = 1024 * 1024;
+inline constexpr std::size_t regular_surface_limit = 32, lock_surface_limit = 128;
 struct Handle { std::uint64_t surface, revision; int element; };
 
 struct InvocationState;
@@ -117,6 +124,8 @@ struct Surface {
     std::string activation_token;
     xdg_popup* popup = nullptr;
     zwlr_layer_surface_v1* layer = nullptr;
+    ext_session_lock_surface_v1* lock = nullptr;
+    zwp_idle_inhibitor_v1* idle_inhibitor = nullptr;
     wp_viewport* viewport = nullptr;
     wp_fractional_scale_v1* fractional = nullptr;
     hyprland_focus_grab_v1* grab = nullptr;
@@ -176,6 +185,9 @@ struct Output {
     Gui* gui = nullptr;
     wl_output* native = nullptr;
     zxdg_output_v1* logical = nullptr;
+    zwlr_output_power_v1* power = nullptr;
+    std::optional<bool> powered;
+    bool power_failed = false;
     std::uint32_t id = 0;
     OutputState state, pending;
     bool ready = false;
@@ -306,15 +318,27 @@ struct Gui {
     zwp_text_input_manager_v3* text_input = nullptr;
     wl_data_device_manager* data = nullptr;
     ext_data_control_manager_v1* data_control = nullptr;
+    zwp_virtual_keyboard_manager_v1* virtual_keyboard = nullptr;
+    zwlr_virtual_pointer_manager_v1* virtual_pointer = nullptr;
+    std::uint32_t virtual_keyboard_name = 0, virtual_pointer_name = 0;
+    std::uint32_t data_control_name = 0;
     Clipboard clipboard;
     hyprland_focus_grab_manager_v1* focus_grabs = nullptr;
     xkb_context* xkb = nullptr;
     xkb_compose_table* compose = nullptr;
     PangoFontMap* fonts = nullptr;
     PangoContext* text_context = nullptr;
-    std::array<std::unique_ptr<Surface>, 32> surfaces;
+    std::array<std::unique_ptr<Surface>, regular_surface_limit + lock_surface_limit> surfaces;
     std::unique_ptr<WindowCatalog> windows;
     std::unique_ptr<struct Portal> portal;
+    std::unique_ptr<struct SessionLock> session_lock;
+    std::unique_ptr<struct Displays> displays;
+    ext_session_lock_manager_v1* lock_manager = nullptr;
+    std::uint32_t lock_manager_name = 0;
+    ext_idle_notifier_v1* idle_notifier = nullptr;
+    zwp_idle_inhibit_manager_v1* idle_inhibit_manager = nullptr;
+    std::uint32_t idle_notifier_name = 0, idle_inhibit_manager_name = 0;
+    std::vector<std::shared_ptr<struct IdleNotification>> idle_notifications;
     std::unique_ptr<struct Accessibility> accessibility;
     hyprland_input_capture_manager_v1* input_capture_manager = nullptr;
     std::uint32_t input_capture_manager_name = 0;

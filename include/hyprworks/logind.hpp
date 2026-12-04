@@ -65,6 +65,8 @@ public:
     Update dispatch(const WaitSet& ready);
     std::expected<std::uint64_t, std::string> perform(Operation operation);
     std::expected<std::uint64_t, std::string> lock(std::optional<std::uint64_t> session = std::nullopt);
+    std::expected<std::uint64_t, std::string> set_locked(bool locked);
+    std::expected<std::uint64_t, std::string> set_idle(bool idle);
     std::expected<std::uint64_t, std::string> activate(std::uint64_t session);
     std::expected<std::uint64_t, std::string> terminate(std::uint64_t session);
     std::expected<std::uint64_t, std::string> inhibit(std::string_view what, std::string_view who,

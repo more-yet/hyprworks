@@ -2,7 +2,6 @@
 #include <libsecret/secret.h>
 #include <atomic>
 #include <cerrno>
-#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -45,7 +44,9 @@ struct KeyringService {
     AsyncLifetime* lifetime;
 };
 
-using KeyringServiceClass = SecretServiceClass;
+struct KeyringServiceClass {
+    SecretServiceClass parent;
+};
 
 G_DEFINE_TYPE(KeyringService, keyring_service, SECRET_TYPE_SERVICE)
 
@@ -73,10 +74,10 @@ void finish_prompt(GTask* task) {
     g_object_ref(task);
     g_dbus_connection_signal_unsubscribe(g_dbus_proxy_get_connection(G_DBUS_PROXY(call.prompt)),
         std::exchange(call.subscription, 0));
-    if ((call.seen && call.dismissed) || (!call.value && !call.error)) {
-        g_clear_error(&call.error);
+    if (!call.error && call.seen && call.dismissed) {
         call.error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED, "keyring prompt dismissed");
-        if (auto* cancellable = g_task_get_cancellable(task)) g_cancellable_cancel(cancellable);
+    } else if (!call.error && !call.value) {
+        call.error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED, "keyring prompt returned no result");
     } else if (!call.error && call.expected && !g_variant_is_of_type(call.value, call.expected)) {
         call.error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "invalid keyring prompt result");
     }
@@ -103,9 +104,12 @@ void prompt_async(SecretService* service, SecretPrompt* prompt, const GVariantTy
             auto& call = *static_cast<PromptCall*>(g_task_get_task_data(task));
             if (call.seen) return;
             call.seen = true;
-            gboolean dismissed = true;
-            if (g_variant_is_of_type(parameters, G_VARIANT_TYPE("(bv)")))
+            gboolean dismissed = false;
+            if (g_variant_is_of_type(parameters, G_VARIANT_TYPE("(bv)"))) {
                 g_variant_get_child(parameters, 0, "b", &dismissed);
+            } else if (!call.error) {
+                call.error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "invalid keyring prompt signal");
+            }
             call.dismissed = dismissed;
             finish_prompt(task);
         }, g_object_ref(task), g_object_unref);
@@ -114,22 +118,21 @@ void prompt_async(SecretService* service, SecretPrompt* prompt, const GVariantTy
             auto* task = G_TASK(data);
             auto& call = *static_cast<PromptCall*>(g_task_get_task_data(task));
             call.lifetime->retain(G_OBJECT(result));
-            call.value = secret_prompt_perform_finish(SECRET_PROMPT(object), result, &call.error);
+            GError* error = nullptr;
+            call.value = secret_prompt_perform_finish(SECRET_PROMPT(object), result, &error);
+            if (error) {
+                g_clear_error(&call.error);
+                call.error = error;
+            }
             call.finished = true;
             finish_prompt(task);
             g_object_unref(task);
         }, task);
 }
 
-GObject* service_constructor(GType type, guint count, GObjectConstructParam* properties) {
-    auto* proxy_class = G_OBJECT_CLASS(g_type_class_peek(G_TYPE_DBUS_PROXY));
-    return proxy_class->constructor(type, count, properties);
-}
-
 void keyring_service_class_init(KeyringServiceClass* klass) {
-    G_OBJECT_CLASS(klass)->constructor = service_constructor;
-    klass->prompt_async = prompt_async;
-    klass->prompt_finish = [](SecretService*, GAsyncResult* result, GError** error) {
+    klass->parent.prompt_async = prompt_async;
+    klass->parent.prompt_finish = [](SecretService*, GAsyncResult* result, GError** error) {
         return static_cast<GVariant*>(g_task_propagate_pointer(G_TASK(result), error));
     };
 }
@@ -145,14 +148,11 @@ std::expected<void, std::string> validate(std::span<const Attribute> attributes,
     if (attributes.empty() || attributes.size() > 32)
         return std::unexpected("keyring requires between 1 and 32 attributes");
     std::size_t bytes = 0;
-    for (std::size_t i = 0; i < attributes.size(); ++i) {
-        const auto& attribute = attributes[i];
+    for (const auto& attribute : attributes) {
         bytes += attribute.name.size() + attribute.value.size();
         if (attribute.name.empty() || !valid_text(attribute.name, 256) ||
             !valid_text(attribute.value, 4096) || bytes > 16384)
             return std::unexpected("invalid keyring attributes or attribute budget exceeded");
-        for (std::size_t j = 0; j < i; ++j)
-            if (attributes[j].name == attribute.name) return std::unexpected("duplicate keyring attribute");
     }
     if (options.timeout < std::chrono::milliseconds(1) || options.timeout > std::chrono::minutes(2))
         return std::unexpected("keyring timeout must be between 1 and 120000 milliseconds");
@@ -185,7 +185,7 @@ std::string_view Secret::content_type() const noexcept {
 
 struct Connection::State {
     enum class Kind { lookup, store, remove };
-    enum class Stage { queued, lookup_pending, store_pending, search_ready, search_pending, delete_ready, delete_pending, complete };
+    enum class Stage { queued, search_ready, unlock_ready, load_ready, delete_ready, pending, complete };
     struct Operation {
         Kind kind;
         Stage stage = Stage::queued;
@@ -216,18 +216,15 @@ struct Connection::State {
     GMainContext* context = nullptr;
     AsyncLifetime lifetime;
     GCancellable* opening_cancel = nullptr;
-    GDBusConnection* bus = nullptr;
     SecretService* service = nullptr;
-    guint owner_watch = 0;
-    gulong closed_handler = 0;
+    gulong owner_handler = 0;
     std::string owner;
     int fd = -1;
     Status status{Phase::connecting, {}};
     std::unique_ptr<Operation> operation;
     std::optional<Result> result;
     std::optional<Clock::time_point> opening_deadline = Clock::now() + std::chrono::seconds(10);
-    bool opening = true, opening_cancel_requested = false, stopping = false, done = false;
-    bool watch_live = false, bus_closing = false, bus_closed = false, close_finished = false;
+    bool opening = true, opening_cancel_requested = false, stopping = false, done = false, reserved = true;
 
     State() {
         if (active_contexts.fetch_add(1) >= 8) {
@@ -247,7 +244,7 @@ struct Connection::State {
         g_clear_object(&opening_cancel);
         g_main_context_unref(context);
         ::close(fd);
-        active_contexts.fetch_sub(1);
+        if (reserved) active_contexts.fetch_sub(1);
     }
 
     void notify() noexcept {
@@ -306,75 +303,29 @@ struct Connection::State {
         state.finish_open(success);
     }
 
-    static void service_ready(GObject* object, GAsyncResult* result, void* data) {
+    static void service_ready(GObject*, GAsyncResult* result, void* data) {
         auto& state = *static_cast<State*>(data);
         state.lifetime.retain(G_OBJECT(result));
-        state.service = SECRET_SERVICE(g_async_initable_new_finish(G_ASYNC_INITABLE(object), result, nullptr));
+        state.service = secret_service_open_finish(result, nullptr);
         if (!state.service || !state.opening_live()) {
             state.finish_open(false);
             return;
         }
         auto* proxy = G_DBUS_PROXY(state.service);
-        if (g_dbus_proxy_get_connection(proxy) != state.bus ||
-            g_strcmp0(g_dbus_proxy_get_name(proxy), state.owner.c_str()) ||
-            g_strcmp0(g_dbus_proxy_get_object_path(proxy), "/org/freedesktop/secrets") ||
-            g_strcmp0(g_dbus_proxy_get_interface_name(proxy), "org.freedesktop.Secret.Service")) {
-            state.finish_open(false, "cannot bind Secret Service to its unique owner");
+        g_dbus_connection_set_exit_on_close(g_dbus_proxy_get_connection(proxy), false);
+        std::unique_ptr<gchar, decltype(&g_free)> owner(g_dbus_proxy_get_name_owner(proxy), g_free);
+        if (!owner) {
+            state.finish_open(false);
             return;
         }
+        state.owner = owner.get();
+        state.owner_handler = g_signal_connect(proxy, "notify::g-name-owner", G_CALLBACK((+[](GObject* object, GParamSpec*, void* data) {
+            auto& state = *static_cast<State*>(data);
+            std::unique_ptr<gchar, decltype(&g_free)> owner(g_dbus_proxy_get_name_owner(G_DBUS_PROXY(object)), g_free);
+            if (!owner || state.owner != owner.get()) state.fail("Secret Service owner changed");
+        })), &state);
         reinterpret_cast<KeyringService*>(state.service)->lifetime = &state.lifetime;
         secret_service_ensure_session(state.service, state.opening_cancel, session_ready, &state);
-    }
-
-    static void name_appeared(GDBusConnection* bus, const char*, const char* owner, void* data) {
-        auto& state = *static_cast<State*>(data);
-        if (!state.owner.empty()) {
-            if (state.owner != owner) state.fail("Secret Service owner changed");
-            return;
-        }
-        if (!state.opening_live()) {
-            state.finish_open(false);
-            return;
-        }
-        if (!g_dbus_is_unique_name(owner)) {
-            state.finish_open(false, "invalid Secret Service owner");
-            return;
-        }
-        state.owner = owner;
-        g_async_initable_new_async(keyring_service_get_type(), G_PRIORITY_DEFAULT, state.opening_cancel,
-            service_ready, &state, "g-connection", bus, "g-bus-type", G_BUS_TYPE_NONE,
-            "g-name", owner, "g-object-path", "/org/freedesktop/secrets",
-            "g-interface-name", "org.freedesktop.Secret.Service", "g-flags", G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START,
-            "flags", SECRET_SERVICE_NONE, nullptr);
-    }
-
-    static void name_vanished(GDBusConnection*, const char*, void* data) {
-        auto& state = *static_cast<State*>(data);
-        if (state.owner.empty()) state.finish_open(false);
-        else state.fail("Secret Service owner changed");
-    }
-
-    static void bus_ready(GObject*, GAsyncResult* result, void* data) {
-        auto& state = *static_cast<State*>(data);
-        state.lifetime.retain(G_OBJECT(result));
-        state.bus = g_dbus_connection_new_for_address_finish(result, nullptr);
-        if (!state.bus || !state.opening_live()) {
-            state.finish_open(false);
-            return;
-        }
-        g_dbus_connection_set_exit_on_close(state.bus, false);
-        state.closed_handler = g_signal_connect(state.bus, "closed", G_CALLBACK(+[](GDBusConnection*, gboolean, GError*, void* data) {
-            auto& state = *static_cast<State*>(data);
-            state.bus_closed = true;
-            state.fail("Secret Service connection closed");
-        }), &state);
-        state.watch_live = true;
-        state.owner_watch = g_bus_watch_name_on_connection(state.bus, "org.freedesktop.secrets",
-            G_BUS_NAME_WATCHER_FLAGS_AUTO_START, name_appeared, name_vanished, &state, [](void* data) {
-                auto& state = *static_cast<State*>(data);
-                state.watch_live = false;
-                g_main_context_wakeup(state.context);
-            });
     }
 
     bool operation_live() {
@@ -411,47 +362,15 @@ struct Connection::State {
         }
     }
 
-    static void completed(GObject* object, GAsyncResult* result, void* data) {
+    static void stored(GObject* object, GAsyncResult* result, void* data) {
         auto& state = *static_cast<State*>(data);
         state.lifetime.retain(G_OBJECT(result));
-        auto& operation = *state.operation;
         Result completed;
         completed.outcome = ActionOutcome::acknowledged;
         GError* error = nullptr;
-        if (operation.kind == Kind::lookup) {
-            const auto free_items = [](GList* items) { g_list_free_full(items, g_object_unref); };
-            const std::unique_ptr<GList, decltype(free_items)> items(
-                secret_service_search_finish(SECRET_SERVICE(object), result, &error), free_items);
-            if (!error && state.operation_live()) {
-                completed.found = bool(items);
-                if (items) {
-                    auto* item = SECRET_ITEM(items->data);
-                    completed.locked = bool(secret_item_get_locked(item));
-                    if (*completed.locked) {
-                        completed.outcome = ActionOutcome::rejected;
-                        completed.error = "keyring item is locked";
-                    } else {
-                        auto* value = secret_item_get_secret(item);
-                        if (value) {
-                            Secret secret(value);
-                            if (secret.bytes().size() > max_secret_bytes || !valid_text(secret.content_type(), 256)) {
-                                completed.outcome = ActionOutcome::failed;
-                                completed.error = "keyring secret or content type exceeds its limit";
-                            } else {
-                                completed.secret = std::move(secret);
-                            }
-                        } else {
-                            completed.outcome = ActionOutcome::failed;
-                            completed.error = "Secret Service returned no value for an existing item";
-                        }
-                    }
-                }
-            }
-        } else {
-            if (!secret_service_store_finish(SECRET_SERVICE(object), result, &error) && !error) {
-                completed.outcome = ActionOutcome::rejected;
-                completed.error = "keyring store was not accepted";
-            }
+        if (!secret_service_store_finish(SECRET_SERVICE(object), result, &error) && !error) {
+            completed.outcome = ActionOutcome::rejected;
+            completed.error = "keyring store was not accepted";
         }
         if (error) {
             set_error(completed, error);
@@ -460,7 +379,7 @@ struct Connection::State {
         state.finish_operation(std::move(completed));
     }
 
-    static void remove_searched(GObject* object, GAsyncResult* result, void* data) {
+    static void searched(GObject* object, GAsyncResult* result, void* data) {
         auto& state = *static_cast<State*>(data);
         state.lifetime.retain(G_OBJECT(result));
         GError* error = nullptr;
@@ -473,7 +392,20 @@ struct Connection::State {
             set_error(completed, error);
             g_error_free(error);
         } else if (state.operation_live()) {
-            if (items && !secret_item_get_locked(SECRET_ITEM(items->data))) {
+            const bool locked = items && secret_item_get_locked(SECRET_ITEM(items->data));
+            if (state.operation->kind == Kind::lookup) {
+                completed.found = bool(items);
+                if (items) {
+                    if (!locked || state.operation->unlock) {
+                        state.operation->item = SECRET_ITEM(g_object_ref(items->data));
+                        state.operation->stage = locked ? Stage::unlock_ready : Stage::load_ready;
+                        return;
+                    }
+                    completed.outcome = ActionOutcome::rejected;
+                    completed.locked = true;
+                    completed.error = "keyring item is locked";
+                }
+            } else if (items && !locked) {
                 if (state.operation->removed < 32) {
                     state.operation->item = SECRET_ITEM(g_object_ref(items->data));
                     state.operation->stage = Stage::delete_ready;
@@ -484,6 +416,58 @@ struct Connection::State {
             } else {
                 completed.found = state.operation->removed != 0;
                 if (items) completed.locked = true;
+            }
+        }
+        state.finish_operation(std::move(completed));
+    }
+
+    static void unlocked(GObject* object, GAsyncResult* result, void* data) {
+        auto& state = *static_cast<State*>(data);
+        state.lifetime.retain(G_OBJECT(result));
+        GError* error = nullptr;
+        const int count = secret_service_unlock_finish(SECRET_SERVICE(object), result, nullptr, &error);
+        Result completed;
+        if (error || count < 0) {
+            set_error(completed, error);
+            g_clear_error(&error);
+        } else if (state.operation_live()) {
+            if (!secret_item_get_locked(state.operation->item)) {
+                state.operation->stage = Stage::load_ready;
+                return;
+            }
+            completed.outcome = ActionOutcome::rejected;
+            completed.found = true;
+            completed.locked = true;
+            completed.error = "keyring item is locked";
+        }
+        state.finish_operation(std::move(completed));
+    }
+
+    static void loaded(GObject* object, GAsyncResult* result, void* data) {
+        auto& state = *static_cast<State*>(data);
+        state.lifetime.retain(G_OBJECT(result));
+        GError* error = nullptr;
+        Result completed;
+        if (!secret_item_load_secret_finish(SECRET_ITEM(object), result, &error)) {
+            set_error(completed, error);
+            g_clear_error(&error);
+            if (completed.locked) completed.found = true;
+        } else if (state.operation_live()) {
+            completed.found = true;
+            completed.locked = false;
+            auto* value = secret_item_get_secret(SECRET_ITEM(object));
+            if (value) {
+                Secret secret(value);
+                if (secret.bytes().size() > max_secret_bytes || !valid_text(secret.content_type(), 256)) {
+                    completed.outcome = ActionOutcome::failed;
+                    completed.error = "keyring secret or content type exceeds its limit";
+                } else {
+                    completed.outcome = ActionOutcome::acknowledged;
+                    completed.secret = std::move(secret);
+                }
+            } else {
+                completed.outcome = ActionOutcome::failed;
+                completed.error = "Secret Service returned no value for an existing item";
             }
         }
         state.finish_operation(std::move(completed));
@@ -508,15 +492,8 @@ struct Connection::State {
 
     void run() {
         g_main_context_push_thread_default(context);
-        const auto* address = g_getenv("DBUS_SESSION_BUS_ADDRESS");
-        if (!address || !*address || strnlen(address, 65537) > 65536) {
-            finish_open(false, "session bus address is unavailable");
-        } else {
-            g_dbus_connection_new_for_address(address,
-                static_cast<GDBusConnectionFlags>(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
-                    G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
-                nullptr, opening_cancel, bus_ready, this);
-        }
+        secret_service_open(keyring_service_get_type(), nullptr, SECRET_SERVICE_NONE,
+            opening_cancel, service_ready, this);
         for (;;) {
             GCancellable* cancel_opening = nullptr;
             GCancellable* cancel_request = nullptr;
@@ -534,17 +511,13 @@ struct Connection::State {
                         cancel_operation(ActionOutcome::failed, "keyring operation timed out");
                     if (operation->cancel_requested && !g_cancellable_is_cancelled(operation->cancellable))
                         cancel_request = G_CANCELLABLE(g_object_ref(operation->cancellable));
-                    const bool ready = operation->stage == Stage::queued || operation->stage == Stage::search_ready ||
-                        operation->stage == Stage::delete_ready;
+                    const bool ready = operation->stage != Stage::pending && operation->stage != Stage::complete;
                     if (ready && (shutting_down || operation->terminal)) operation->stage = Stage::complete;
-                    else if (ready && status.phase == Phase::ready) {
+                    else if (ready && status.phase == Phase::ready && !lifetime.pending) {
                         request = operation.get();
-                        if (operation->stage == Stage::delete_ready) issue = Stage::delete_pending;
-                        else if (operation->stage == Stage::search_ready || operation->kind == Kind::remove)
-                            issue = Stage::search_pending;
-                        else issue = operation->kind == Kind::lookup ? Stage::lookup_pending : Stage::store_pending;
-                        operation->stage = issue;
-                        operation->submitted |= issue != Stage::search_pending;
+                        issue = operation->stage;
+                        operation->stage = Stage::pending;
+                        operation->submitted |= operation->kind != Kind::remove || issue == Stage::delete_ready;
                     }
                     if (operation->stage == Stage::complete && !lifetime.pending) {
                         released = std::move(operation);
@@ -557,46 +530,32 @@ struct Connection::State {
             if (cancel_opening) { g_cancellable_cancel(cancel_opening); g_object_unref(cancel_opening); }
             if (cancel_request) { g_cancellable_cancel(cancel_request); g_object_unref(cancel_request); }
             if (request) {
-                if (issue == Stage::lookup_pending) {
-                    const auto flags = static_cast<SecretSearchFlags>(SECRET_SEARCH_LOAD_SECRETS |
-                        (request->unlock ? SECRET_SEARCH_UNLOCK : 0));
-                    secret_service_search(service, nullptr, request->attributes, flags, request->cancellable, completed, this);
-                } else if (issue == Stage::store_pending) {
+                if (issue == Stage::queued && request->kind == Kind::store) {
                     secret_service_store(service, nullptr, request->attributes, request->collection.c_str(),
-                        request->label.c_str(), request->value->value_, request->cancellable, completed, this);
+                        request->label.c_str(), request->value->value_, request->cancellable, stored, this);
                     request->value.reset();
-                } else if (issue == Stage::search_pending) {
+                } else if (issue == Stage::queued || issue == Stage::search_ready) {
                     secret_service_search(service, nullptr, request->attributes, SECRET_SEARCH_NONE,
-                        request->cancellable, remove_searched, this);
-                } else if (issue == Stage::delete_pending) {
+                        request->cancellable, searched, this);
+                } else if (issue == Stage::unlock_ready) {
+                    GList item{request->item, nullptr, nullptr};
+                    secret_service_unlock(service, &item, request->cancellable, unlocked, this);
+                } else if (issue == Stage::load_ready) {
+                    secret_item_load_secret(request->item, request->cancellable, loaded, this);
+                } else if (issue == Stage::delete_ready) {
                     secret_item_delete(request->item, request->cancellable, removed, this);
                 }
             }
-            if (shutting_down && bus && !bus_closing) {
-                bus_closing = true;
-                g_dbus_connection_close(bus, nullptr, [](GObject* object, GAsyncResult* result, void* data) {
-                    auto& state = *static_cast<State*>(data);
-                    state.lifetime.retain(G_OBJECT(result));
-                    g_dbus_connection_close_finish(G_DBUS_CONNECTION(object), result, nullptr);
-                    state.bus_closed = g_dbus_connection_is_closed(G_DBUS_CONNECTION(object));
-                    state.close_finished = true;
-                }, this);
-            }
-            if (finished && (!bus || (close_finished && bus_closed)) && !lifetime.pending) break;
+            if (finished && !lifetime.pending) break;
             g_main_context_iteration(context, true);
         }
-        if (owner_watch) g_bus_unwatch_name(std::exchange(owner_watch, 0));
         if (service) {
+            if (owner_handler) g_signal_handler_disconnect(service, owner_handler);
             lifetime.retain(G_OBJECT(service));
             g_clear_object(&service);
         }
-        if (bus) {
-            if (closed_handler) g_signal_handler_disconnect(bus, std::exchange(closed_handler, 0));
-            lifetime.retain(G_OBJECT(bus));
-            g_clear_object(&bus);
-        }
         g_clear_object(&opening_cancel);
-        while (watch_live || lifetime.pending) g_main_context_iteration(context, true);
+        while (lifetime.pending) g_main_context_iteration(context, true);
         bool drained = false;
         auto* barrier = g_idle_source_new();
         g_source_set_priority(barrier, G_PRIORITY_LOW);
@@ -610,6 +569,8 @@ struct Connection::State {
         g_main_context_pop_thread_default(context);
         {
             std::lock_guard lock(mutex);
+            reserved = false;
+            active_contexts.fetch_sub(1);
             done = true;
             notify();
         }
@@ -681,7 +642,8 @@ WaitSet Connection::prepare_wait() {
     if (state_->operation && state_->operation->deadline &&
         (!wait.deadline || state_->operation->deadline < wait.deadline))
         wait.deadline = state_->operation->deadline;
-    if (state_->result || status_ != state_->status) wait.deadline = Clock::time_point::min();
+    if ((state_->result && (!state_->operation || state_->operation->cancel_requested)) || status_ != state_->status)
+        wait.deadline = Clock::time_point::min();
     return wait;
 }
 
@@ -704,7 +666,8 @@ Update Connection::dispatch(const WaitSet& ready) {
     Update update;
     update.status_changed = status_ != state_->status;
     status_ = state_->status;
-    update.result = std::exchange(state_->result, {});
+    if (!state_->operation || state_->operation->cancel_requested)
+        update.result = std::exchange(state_->result, {});
     return update;
 }
 
