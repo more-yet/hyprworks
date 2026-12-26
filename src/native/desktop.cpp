@@ -258,6 +258,11 @@ Update DesktopEntries::dispatch(const WaitSet& ready) {
 
 std::expected<std::uint64_t, std::string> DesktopEntries::launch(std::string_view id, std::span<const std::string_view> uris,
     std::string_view action, std::string_view activation_token) {
+    return launch(id, uris, action, activation_token, {});
+}
+
+std::expected<std::uint64_t, std::string> DesktopEntries::launch(std::string_view id, std::span<const std::string_view> uris,
+    std::string_view action, std::string_view activation_token, std::string_view scope) {
     auto& state = *state_;
     if (state.status.phase != Phase::ready) return std::unexpected("desktop entries are not ready");
     if (state.launch || state.result) return std::unexpected("a desktop launch or result is pending");
@@ -270,7 +275,7 @@ std::expected<std::uint64_t, std::string> DesktopEntries::launch(std::string_vie
             return std::unexpected("unknown desktop action");
     }
     auto launch = std::make_unique<State::Launch>();
-    const auto started = launch->job.start({native::LaunchKind::desktop, found->filename, uris, action, activation_token});
+    const auto started = launch->job.start({native::LaunchKind::desktop, found->filename, uris, action, activation_token, scope});
     if (!started) return std::unexpected(started.error());
     launch->id = state.next_action + 1;
     state.launch = std::move(launch);

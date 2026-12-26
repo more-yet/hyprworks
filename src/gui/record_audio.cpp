@@ -43,7 +43,8 @@ void AudioMix::connect(const std::array<std::string, 2>& sources) {
         if (sources[i].empty()) continue;
         auto& stream = inputs[i].stream;
         stream = pa_stream_new(context, "Capture", &spec, nullptr);
-        const auto flags = static_cast<pa_stream_flags_t>(PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_INTERPOLATE_TIMING);
+        const auto flags = static_cast<pa_stream_flags_t>(PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE |
+            PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_DONT_MOVE);
         if (!stream || pa_stream_connect_record(stream, sources[i].c_str(), &buffer, flags) < 0)
             throw std::runtime_error("cannot connect recording source");
     }
@@ -55,11 +56,17 @@ void AudioMix::connect(const std::array<std::string, 2>& sources) {
     }
 }
 
-void AudioMix::collect() {
-    if (pa_mainloop_iterate(loop, 0, nullptr) < 0) throw std::runtime_error("audio dispatch failed");
+bool AudioMix::collect() {
+    const auto dispatched = pa_mainloop_iterate(loop, 0, nullptr);
+    if (pa_context_get_state(context) != PA_CONTEXT_READY) return false;
+    if (dispatched < 0) throw std::runtime_error("audio dispatch failed");
+    bool connected = true;
     for (auto& input : inputs) {
         if (!input.stream) continue;
-        if (pa_stream_get_state(input.stream) != PA_STREAM_READY) throw std::runtime_error("recording source disconnected");
+        if (pa_stream_get_state(input.stream) != PA_STREAM_READY) {
+            connected = false;
+            continue;
+        }
         const auto bytes = pa_stream_readable_size(input.stream);
         if (bytes == static_cast<std::size_t>(-1)) throw std::runtime_error("cannot query recording buffer");
         if (!bytes) continue;
@@ -87,6 +94,7 @@ void AudioMix::collect() {
             if (pa_stream_drop(input.stream) < 0) throw std::runtime_error("cannot release recording fragment");
         }
     }
+    return connected;
 }
 
 void AudioMix::read(std::uint8_t* output, int frames) {

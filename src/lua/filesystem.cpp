@@ -27,7 +27,8 @@ void register_filesystem(lua_State* lua) {
     lua_pop(lua, 1);
     const luaL_Reg trash[] = {
         {"put", operation_call<one_argument<fs::trash>>}, {"enumerate", operation_call<query<fs::list_trash>>},
-        {"restore", operation_call<one_argument<fs::restore>>}, {"empty", operation_call<query<fs::empty_trash>>}, {nullptr, nullptr}};
+        {"restore", operation_call<one_argument<fs::restore>>}, {"remove", operation_call<one_argument<fs::remove_trash>>},
+        {"empty", operation_call<query<fs::empty_trash>>}, {nullptr, nullptr}};
     luaL_newlib(lua, trash);
     lua_setfield(lua, -2, "trash");
     const luaL_Reg archive[] = {

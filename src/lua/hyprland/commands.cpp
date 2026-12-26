@@ -1,4 +1,5 @@
 #include "../operation.hpp"
+#include "../../native/hyprland/protocol.hpp"
 #include "../../native/hyprland/windows.hpp"
 
 namespace hyprworks::lua {
@@ -13,6 +14,29 @@ int option(lua_State* lua) {
 
 void binds(Operation& job) { hyprland::inspect(job, "j/binds"); }
 void reload(Operation& job) { hyprland::command(job, "/reload"); }
+
+hyprland::WorkspaceKey workspace_target(lua_State* lua, int index) {
+    if (lua_isinteger(lua, index)) {
+        const auto number = lua_tointeger(lua, index);
+        luaL_argcheck(lua, number > 0 && number <= INT32_MAX, index, "invalid workspace number");
+        return {hyprland::WorkspaceType::normal, std::to_string(number)};
+    }
+    auto address = argument(lua, index);
+    if (address == "special") address = "special:special";
+    if (address.starts_with("special:")) return {hyprland::WorkspaceType::special, std::string(address)};
+    if (address.starts_with("name:")) {
+        address.remove_prefix(5);
+        luaL_argcheck(lua, address.find_first_not_of("0123456789") != address.npos, index, "invalid workspace name");
+    }
+    return {hyprland::WorkspaceType::normal, std::string(address)};
+}
+
+int workspace(lua_State* lua) {
+    luaL_checktype(lua, 2, LUA_TFUNCTION);
+    auto request = hyprland::protocol::encode_switch(workspace_target(lua, 1));
+    if (!request) throw std::runtime_error(request.error().message);
+    return run_operation(lua, 2, [request = std::move(*request)](Operation& job) { hyprland::command(job, request); });
+}
 
 int window(lua_State* lua) {
     const auto address = argument(lua, 1);
@@ -44,9 +68,9 @@ int window(lua_State* lua) {
         break;
     case 5: {
         dispatcher = "window.move";
-        const auto number = check_integer(lua, 3);
-        luaL_argcheck(lua, number > 0 && number <= INT32_MAX, 3, "invalid workspace number");
-        parameters = ",follow=false,workspace=" + std::to_string(number);
+        const auto selector = hyprland::protocol::workspace_selector(workspace_target(lua, 3));
+        if (!selector) throw std::runtime_error(selector.error().message);
+        parameters = ",follow=false,workspace=" + *selector;
         callback = 4;
         break;
     }
@@ -61,6 +85,7 @@ int window(lua_State* lua) {
 void register_commands(lua_State* lua) {
     const luaL_Reg methods[] = {
         {"clients", operation_call<query<hyprland::list_windows>>}, {"window", operation_call<window>},
+        {"workspace", operation_call<workspace>},
         {"option", operation_call<option>}, {"bindings", operation_call<query<binds>>},
         {"reload", operation_call<query<reload>>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, methods, 0);

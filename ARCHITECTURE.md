@@ -64,6 +64,10 @@ Handshake attempts advance only after command replies and are bounded to 16;
 there is no periodic retry timer. Wayland initialization polls the display,
 runtime wake descriptor and signal source together so quit/reload interrupts it.
 
+Workspace observers check snapshot membership at admission and before sending
+a switch. Direct focus and window moves can target new workspaces. All three
+paths use the same selector encoding and command size limit.
+
 Input conversion checks the fields an operation consumes. Extra table fields
 are ignored. Optional portal values of an unfamiliar type use the absent-value
 behavior. Identity, permission, size and protocol checks protect actual resource
@@ -87,6 +91,8 @@ bindings use the same image userdata conversion. FFmpeg encoding and image
 publication run in bounded background jobs. Recording uses a monotonic time
 origin for video and latency-adjusted PulseAudio samples. The mixer keeps two
 seconds of stereo samples and delays publication by 120 ms for input skew.
+Audio source loss closes frame admission and drains the mixer and encoder
+through the normal stop path. A warning accompanies successful publication.
 Portal printing runs CUPS in a private child process;
 the print worker polls its descriptors and a cancellation event. Cancellation
 terminates the helper instead of waiting on blocking CUPS calls. CUPS owns printer
@@ -119,6 +125,18 @@ Both private helpers exit when their parent dies.
 Managed child processes stay tracked while draining. Independent scope launches
 execute `systemd-run --user --scope` without a shell. The user manager owns
 the resulting scope and accepts resource changes over D-Bus.
+For scoped desktop launches, systemd-run enters the scope and executes the
+private helper before the parent authorizes GIO submission. The helper uses
+the desktop command so spawned children inherit the scope.
+
+GSettings reads and writes run on finite workers. Key watches share a private
+GLib context polled by the invocation. Change signals mark a key for delivery;
+Lua receives the latest typed value during callback dispatch.
+GLib's keyfile backend binds its file monitor to the context that created it.
+Hyprworks opens a fresh keyfile backend for each watch and finite operation
+so reloads retire the old monitors. It serializes keyfile writes within the
+process because each writer replaces the whole file.
+
 The standalone clipboard client links only the Wayland client library and
 uses ext-data-control. Its foreground process owns the offered bytes.
 

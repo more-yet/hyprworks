@@ -6,6 +6,7 @@
 #include <charconv>
 #include <csignal>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -97,7 +98,7 @@ GDBusMessage* activation_message(GDBusConnection*, GDBusMessage* message, gboole
     return copy;
 }
 
-void run() {
+void run(bool scoped) {
     const auto bytes = read_payload();
     std::string_view remaining(bytes);
     const auto word = [&]() {
@@ -149,6 +150,27 @@ void run() {
         throw std::runtime_error("unsupported launch kind");
     }
     if (!app) throw std::runtime_error("launch application is unavailable");
+    if (scoped) {
+        if (!G_IS_DESKTOP_APP_INFO(app)) throw std::runtime_error("scoped launch requires a desktop entry");
+        auto* desktop = G_DESKTOP_APP_INFO(app);
+        const bool activatable = g_desktop_app_info_get_boolean(desktop, G_KEY_FILE_DESKTOP_KEY_DBUS_ACTIVATABLE);
+        if (activatable || !action.empty()) {
+            const auto* filename = g_desktop_app_info_get_filename(desktop);
+            std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> file(g_key_file_new(), g_key_file_unref);
+            if (!filename || !g_key_file_load_from_file(file.get(), filename, G_KEY_FILE_NONE, nullptr))
+                throw std::runtime_error("cannot load scoped desktop entry");
+            if (!action.empty() && !g_key_file_has_key(file.get(), ("Desktop Action " + action).c_str(), "Exec", nullptr))
+                throw std::runtime_error("scoped desktop action requires an Exec command");
+            if (activatable) {
+                auto* local = g_desktop_app_info_new_from_keyfile(file.get());
+                if (!local) throw std::runtime_error("cannot launch desktop entry in a scope");
+                g_object_unref(app);
+                app = G_APP_INFO(local);
+            }
+        }
+        if (action.empty() && !g_app_info_get_commandline(app))
+            throw std::runtime_error("scoped launch requires an Exec command");
+    }
     if (!action.empty() && (!G_IS_DESKTOP_APP_INFO(app) ||
         !g_strv_contains(g_desktop_app_info_list_actions(G_DESKTOP_APP_INFO(app)), action.c_str())))
         throw std::runtime_error("unknown desktop action");
@@ -194,13 +216,13 @@ void run() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 125;
+    if (argc != 2 && !(argc == 3 && std::string_view(argv[2]) == "--scoped")) return 125;
     pid_t parent;
     const std::string_view argument(argv[1]);
     const auto parsed = std::from_chars(argument.data(), argument.data() + argument.size(), parent);
     if (parsed.ec != std::errc{} || parsed.ptr != argument.data() + argument.size() || parent <= 0 ||
         prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) return 125;
     if (fcntl(request_fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(reply_fd, F_SETFD, FD_CLOEXEC) < 0) return 125;
-    try { run(); }
+    try { run(argc == 3); }
     catch (const std::exception& error) { finish(Message::failed, error.what()); }
 }

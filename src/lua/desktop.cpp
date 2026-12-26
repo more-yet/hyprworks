@@ -144,6 +144,7 @@ int desktop_launch(lua_State* lua) {
     const auto id = check_view(lua, 2);
     const auto action = lua_isnoneornil(lua, 4) ? std::string_view{} : check_view(lua, 4);
     const auto token = lua_isnoneornil(lua, 5) ? std::string_view{} : check_view(lua, 5);
+    const auto scope = lua_isnoneornil(lua, 6) ? std::string_view{} : argument(lua, 6);
     std::array<std::string_view, 256> uris;
     std::size_t count = 0;
     if (!lua_isnoneornil(lua, 3)) {
@@ -157,7 +158,17 @@ int desktop_launch(lua_State* lua) {
     }
     auto& binding = desktop_handle(lua);
     if (binding.result) return request_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
-    return request_result(lua, binding.entries.launch(id, std::span(uris).first(count), action, token));
+    return request_result(lua, binding.entries.launch(id, std::span(uris).first(count), action, token, scope));
+}
+
+int open_uri(lua_State* lua) {
+    const auto uri = argument(lua, 1);
+    const int callback = lua_isfunction(lua, 2) ? 2 : 3;
+    const auto scope = callback == 2 || lua_isnil(lua, 2) ? std::string_view{} : argument(lua, 2);
+    luaL_checktype(lua, callback, LUA_TFUNCTION);
+    return run_operation(lua, callback, [uri = std::string(uri), scope = std::string(scope)](Operation& job) {
+        desktop::open_uri(job, uri, scope);
+    });
 }
 
 int desktop_cancel(lua_State* lua) {
@@ -203,7 +214,7 @@ void register_desktop(lua_State* lua) {
         {"associate", operation_call<two_arguments<desktop::associate>>},
         {"dissociate", operation_call<two_arguments<desktop::dissociate>>},
         {"set_default", operation_call<two_arguments<desktop::set_default>>},
-        {"open_uri", operation_call<one_argument<desktop::open_uri>>},
+        {"open_uri", operation_call<open_uri>},
         {"startup", operation_call<query<desktop::startup>>},
         {"enable_startup", operation_call<one_argument<desktop::enable_startup>>},
         {"disable_startup", operation_call<one_argument<desktop::disable_startup>>}, {nullptr, nullptr}};

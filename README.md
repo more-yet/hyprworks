@@ -15,7 +15,7 @@ connections to the operating system.
 - Notifications, tray menus, media controls, application launching, secrets, Polkit and GnuPG pinentry.
 - Screenshots, mixed audio and video recording, PipeWire sharing, remote input and portal dialogs.
 - Asynchronous file operations, trash, ZIP creation, archive extraction and thumbnails.
-- Monitoring, systemd application scopes, startup entries, printing, account and locale settings.
+- Monitoring, systemd application scopes, startup entries, GSettings, printing, account and locale settings.
 - Timers, processes, watches, clipboard transfers and D-Bus clients and services.
 
 ## Install
@@ -47,6 +47,8 @@ and recording use `hw.fs`, `hw.process`, `hw.desktop`, `hw.clipboard` and
 `hw.media`. See the [API guide](API.md) for current names and operation lifetimes.
 Trash browsing requires the GVfs trash backend. User profiles use AccountsService,
 and audio recording accepts PulseAudio sources, including PipeWire-Pulse sources.
+`hw.gsettings` uses GIO and the schemas installed on the system. For GNOME
+appearance keys such as `color-scheme`, install `gsettings-desktop-schemas`.
 
 ## Create an application
 

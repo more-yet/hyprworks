@@ -118,7 +118,7 @@ std::expected<std::uint64_t, Error> WorkspaceConnection::switch_workspace(const 
     const auto workspace = std::ranges::lower_bound(snapshot_->workspaces, key, {}, &Workspace::key);
     if (workspace == snapshot_->workspaces.end() || workspace->key != key)
         return std::unexpected(Error{ErrorCode::unknown_workspace, "switch", "workspace is not in the published snapshot"});
-    auto command = protocol::encode_switch(*workspace);
+    auto command = protocol::encode_switch(key);
     if (!command)
         return std::unexpected(command.error());
     if (last_request_id_ == UINT64_MAX)

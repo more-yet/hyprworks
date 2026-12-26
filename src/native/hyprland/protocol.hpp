@@ -24,7 +24,8 @@ std::expected<SocketPhase, Error> advance_request(int fd, short events, SocketPh
 
 std::expected<Snapshot, Error> parse_snapshot(std::string_view reply);
 std::expected<Workspace, Error> parse_workspace_identity(json_object* object);
-std::expected<std::string, Error> encode_switch(const Workspace& workspace);
+std::expected<std::string, Error> workspace_selector(const WorkspaceKey& key);
+std::expected<std::string, Error> encode_switch(const WorkspaceKey& key);
 bool invalidates_workspaces(std::string_view line);
 
 }

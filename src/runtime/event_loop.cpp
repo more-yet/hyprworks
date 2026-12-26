@@ -58,6 +58,7 @@ int deliver_events(lua_State* lua, Binding& binding, Push push_event) {
 
 int dispatch_callbacks(InvocationState& state) {
     auto* lua = state.lua;
+    if (state.settings && state.settings->dispatch(lua, state.wait) < 0) return -1;
     if (dispatch_workspaces(lua, state) < 0) return -1;
     for (auto bus : std::span(state.buses))
         if (bus && deliver_events(lua, *bus, push_bus_event) < 0) return -1;
@@ -158,6 +159,7 @@ void Invocation::close() noexcept {
     state.buses.clear();
     state.timers.clear(); state.processes.clear(); state.watches.clear();
     state.desktop.reset();
+    state.settings.reset();
     state.shortcuts.reset();
     state.tray.reset(); state.menus.clear();
     state.notifications.reset();
@@ -207,6 +209,7 @@ void Invocation::prepare_wait() {
     wait.fds.clear(); wait.deadline.reset();
     wait.fds.push_back({state.wake_fd, POLLIN, 0});
     if (state.signals) wait.fds.push_back({state.signals->fd, POLLIN, 0});
+    if (state.settings) state.settings->prepare(wait);
     const auto append_wait = [&](auto& binding, auto& connection) {
         binding.wait = connection.prepare_wait();
         binding.offset = wait.fds.size();

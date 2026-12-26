@@ -50,6 +50,7 @@ The table omits the final callback. Paths are Linux byte strings without NUL.
 | `hw.trash.put(path)` | Move to the desktop trash through GIO. |
 | `hw.trash.enumerate()` | `entry` with opaque `name`, `original`, `deleted` and `size`. |
 | `hw.trash.restore(name)` | Return an entry to its original location without replacing existing files. |
+| `hw.trash.remove(name)` | Permanently delete one item using its opaque `name` from `enumerate()`. Emits `removed` with `name`. |
 | `hw.trash.empty()` | Permanently delete all trash entries, emitting `removed` with `name`. |
 | `hw.archive.enumerate(path)` | `entry` with `path`, `type` and `size` for formats recognized by libarchive. |
 | `hw.archive.create_zip(directory, path)` | Write a new ZIP outside the source tree, emitting `entry` with `path`. |
@@ -60,7 +61,8 @@ Recursive operations have a depth limit of 128. Copies preserve symlinks and
 ordinary permission bits. Ownership, ACLs, hard-link relationships and extended
 attributes are outside this copy contract. Regular file publication is atomic;
 tree changes can be partial after cancellation or failure. Trash browsing,
-restoration and emptying require a working `trash:///` backend such as GVfs.
+restoration and permanent deletion require a working `trash:///` backend such as GVfs.
+Pass the exact entry name to `restore` and `remove`, never the original path or a URI.
 
 ### Applications, system settings and monitoring
 
@@ -70,7 +72,7 @@ These functions also take the final operation callback:
 |---|---|
 | `hw.desktop.handlers(type)` | `handler` with desktop file `id`, `name` and boolean `default`. Use a MIME type or `x-scheme-handler/SCHEME`. |
 | `hw.desktop.associate(type, id)`, `dissociate(type, id)`, `set_default(type, id)` | Update the user's GIO application associations. |
-| `hw.desktop.open_uri(uri)` | Submit an absolute URI to its registered handler. |
+| `hw.desktop.open_uri(uri [, scope])` | Submit an absolute URI to its registered handler. An optional short scope name launches the handler in its own systemd user scope. |
 | `hw.desktop.startup()` | XDG autostart `startup` entries with `id`, `path` and boolean `hidden`, in directory precedence order. |
 | `hw.desktop.enable_startup(id)`, `disable_startup(id)` | Write the user autostart entry with `Hidden` cleared or set. Existing desktop conditions still apply. |
 | `hw.monitor.sample()` | Linux `cpu`, `memory`, `disk`, `network` and `gpu` records. CPU values are cumulative ticks, with `ticks_per_second`. Memory keys follow `/proc/meminfo` in bytes. Disk and network counters include `read_bytes`/`written_bytes` and `rx_bytes`/`tx_bytes`. DRM exposes driver-specific fields such as `gpu_busy_percent` and `mem_info_vram_used` when available. |
@@ -89,6 +91,32 @@ Sample counters at a chosen interval with `hw.timer` and compute rates from
 successive readings using `hw.monotonic()`. System settings follow the service's
 authorization policy and can trigger an interactive authorization prompt.
 
+### GSettings
+
+`hw.gsettings.get(schema, key, callback)` emits a `setting` record with the
+current `value`. `hw.gsettings.set(schema, key, value, callback)` and
+`hw.gsettings.reset(schema, key, callback)` flush pending writes before
+completion. Reset removes the user override. Wait for completion before
+submitting another write that depends on it.
+
+Use an installed, fixed-path schema and a string, boolean, signed or unsigned
+32-bit integer, or double key. Pass strings directly without GVariant quoting.
+The schema defines allowed ranges and enum values. For example, use
+`"prefer-dark"` for `org.gnome.desktop.interface`'s `color-scheme`.
+
+`hw.gsettings.watch(schema, key, callback)` returns a persistent watch or
+`nil, error`. It calls `callback(watch, value)` initially and on changes,
+coalescing notifications to the latest value. `watch:close()` or Lua `<close>`
+ends delivery. Up to 64 watches share the invocation's event loop.
+
+```lua
+local hw = require("hyprworks")
+local schema = "org.gnome.desktop.interface"
+local watch = assert(hw.gsettings.watch(schema, "color-scheme", function(_, scheme)
+    print("Color scheme:", scheme)
+end))
+```
+
 ### Headless Hyprland IPC
 
 These operations work without a GUI. Supply the final callback as above.
@@ -97,10 +125,18 @@ These operations work without a GUI. Supply the final callback as above.
   `class`, `title`, `width`, `height`, `output`, optional `workspace`, and
   boolean `mapped` and `focused` flags. Use current addresses for commands;
   addresses can be reused after a window closes.
+- `hw.hyprland.workspace(target)` focuses a workspace, asking Hyprland to
+  create it if absent. `workspaces:switch(type, address)` still requires
+  an existing workspace in the observer snapshot.
 - `hw.hyprland.window(address, action, ...)` accepts `"focus"`, `"close"`,
   `"move", x, y`, `"resize", width, height`, `"fullscreen", boolean` or
-  `"workspace", number`. Coordinates are absolute. Workspace moves leave
+  `"workspace", target`. Coordinates are absolute. Workspace moves leave
   focus on the current workspace. Completion reports the compositor reply.
+- Both commands accept an integer from 1 through 2147483647, a numeric address such as
+  `"3"`, a name such as `"dev"` or `"name:dev"`, or a special workspace such
+  as `"special:notes"` or `"special"`. Names are literal; `name:` disambiguates
+  names that start with a reserved prefix. All-digit names are reserved for
+  numbered workspaces. Hyprland controls how long an empty workspace survives.
 - `hw.hyprland.option(name)` emits `option`; `hw.hyprland.bindings()` emits
   `binding` for each binding. Scalar fields use the compositor's names such
   as `option`, `int`, `set`, `key`, `modmask`, `dispatcher` and `arg`.
@@ -262,7 +298,7 @@ and is an empty string when absent. Metadata changes update the snapshot revisio
 Discovery and monitoring use GIO. Entries are sorted by desktop ID and retain
 non-visible metadata; applications choose visibility filtering and ranking.
 
-`entries:launch(id, uris, action, activation_token)` returns an asynchronous action ID. Omit
+`entries:launch(id [, uris, action, activation_token, scope])` returns an asynchronous action ID. Omit
 `action` for a normal launch with up to 256 URIs. A desktop action accepts no URIs.
 `entries:on_result(callback)` delivers `(entries, result)` using the action-result
 contract. Acknowledgment means GIO completed launch submission, not that a window
@@ -270,6 +306,17 @@ appeared. Desktop actions cannot report execution success through GIO's void API
 The optional token comes from `surface:activation_token`; it is forwarded as
 `XDG_ACTIVATION_TOKEN` for spawned applications and `activation-token` for D-Bus
 application activation.
+
+Pass a unique short scope name to `entries:launch(id, nil, nil, token, scope)`
+or `hw.desktop.open_uri(uri, scope, callback)` to run the desktop command in
+`app-hyprworks-NAME.scope`. The name follows `hw.process.scope` rules and
+works with `hw.process.scopes()`, `limit()` and `stop()`. The scope survives
+the launcher while it has processes. Scoped launches use the desktop entry's
+`Exec` command, including for D-Bus activatable apps. Those apps use an
+in-memory desktop entry, so the `%k` desktop filename is unavailable.
+An already-running single-instance application can handle the request in its
+existing process, which stays in its original scope. Omit the scope for normal
+GIO activation.
 
 Only one launch or undelivered result is admitted. `cancel(id)` requests
 cancellation; it cannot undo a submitted launch. `close()` returns an outstanding
@@ -1503,6 +1550,24 @@ monitor source captures its playback. Two sources mix at equal gain into a
 48 kHz stereo PCM track. Audio and video use the same monotonic clock, with
 latency correction and silence for missing samples. Omit `output` and `window`
 for audio-only Matroska. Recording currently requires a GUI invocation.
+
+If an audio source or the audio server disconnects after setup, capture stops
+and the recorder finalizes queued frames and buffered audio. A saved file has
+`success = true` and `warning = "recording source disconnected"`. Check
+`warning` to distinguish an early finish from `stop()`. Setup, encoding and
+publication errors still report failure.
+
+For example, pass the destination and monitor source after `--`, optionally
+followed by an output name and a microphone source:
+
+```lua
+local hw = require("hyprworks")
+local sources = {path = arg[1], monitor = arg[2], output = arg[3], microphone = arg[4]}
+local recording = assert(hw.media.record(sources, function(_, result)
+    print(result.path, result.bytes, result.warning or result.error)
+    hw.quit(result.success and 0 or 1)
+end))
+```
 
 PNG and recording operations expose `status()`, `stop()` and `close()`.
 `stop()` finalizes a recording; `close()` cancels and suppresses delivery.

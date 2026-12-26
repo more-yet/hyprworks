@@ -26,7 +26,7 @@ struct AudioMix {
     ~AudioMix();
     AudioMix(const AudioMix&) = delete;
     void connect(const std::array<std::string, 2>& sources);
-    void collect();
+    bool collect();
     void read(std::uint8_t* output, int frames);
 };
 

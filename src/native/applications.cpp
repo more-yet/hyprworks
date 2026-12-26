@@ -101,10 +101,10 @@ void dissociate(Operation&, const std::string& type, const std::string& id) {
     change(type, id, g_app_info_remove_supports_type);
 }
 
-void open_uri(Operation& job, const std::string& uri) {
+void open_uri(Operation& job, const std::string& uri, const std::string& scope) {
     if (!g_uri_is_valid(uri.c_str(), G_URI_FLAGS_NONE, nullptr)) throw std::runtime_error("invalid URI");
     native::LaunchJob launch;
-    auto result = launch.start({native::LaunchKind::uri, uri, {}, {}, {}});
+    auto result = launch.start({native::LaunchKind::uri, uri, {}, {}, {}, scope});
     if (!result) throw std::runtime_error(result.error());
     for (;;) {
         job.check();

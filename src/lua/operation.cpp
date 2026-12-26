@@ -49,6 +49,13 @@ void register_operations(lua_State* lua) {
     lua_pop(lua, 1);
 }
 
+void push_field(lua_State* lua, const Field& value) {
+    if (const auto* text = std::get_if<std::string>(&value)) lua_pushlstring(lua, text->data(), text->size());
+    else if (const auto* flag = std::get_if<bool>(&value)) lua_pushboolean(lua, *flag);
+    else if (const auto* number = std::get_if<double>(&value)) lua_pushnumber(lua, *number);
+    else lua_pushinteger(lua, std::get<std::int64_t>(value));
+}
+
 int dispatch_operations(InvocationState& state) {
     for (auto& slot : state.operations) {
         const auto binding = slot;
@@ -58,10 +65,7 @@ int dispatch_operations(InvocationState& state) {
             if (dispatch_callback(state.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
                 lua_createtable(lua, 0, static_cast<int>(event.size()));
                 for (const auto& [name, value] : event) {
-                    if (const auto* text = std::get_if<std::string>(&value)) lua_pushlstring(lua, text->data(), text->size());
-                    else if (const auto* flag = std::get_if<bool>(&value)) lua_pushboolean(lua, *flag);
-                    else if (const auto* number = std::get_if<double>(&value)) lua_pushnumber(lua, *number);
-                    else lua_pushinteger(lua, std::get<std::int64_t>(value));
+                    push_field(lua, value);
                     lua_setfield(lua, -2, name.c_str());
                 }
                 return 1;

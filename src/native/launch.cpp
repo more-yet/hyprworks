@@ -1,6 +1,7 @@
 #include "launch.hpp"
 #include "launch_protocol.hpp"
 #include "reaper.hpp"
+#include "system.hpp"
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -100,7 +101,15 @@ std::expected<void, std::string> LaunchJob::start(const LaunchRequest& request) 
     bool have_actions = false, have_attributes = false;
     try {
         const auto data = payload(request);
-        const auto executable = helper_path();
+        std::vector<std::string> arguments{helper_path(), std::to_string(getpid())};
+        if (!request.scope.empty()) {
+            arguments.emplace_back("--scoped");
+            system::scope_command(request.scope, arguments);
+        }
+        std::vector<char*> argv;
+        argv.reserve(arguments.size() + 1);
+        for (auto& argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
         input = memfd_create("hyprworks-launch", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         check(input, "create launch payload");
         move_fd(input);
@@ -128,9 +137,7 @@ std::expected<void, std::string> LaunchJob::start(const LaunchRequest& request) 
         spawn_check(posix_spawnattr_setsigdefault(&attributes, &defaults));
         spawn_check(posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
         reaper_slot_ = host::detail::reserve_child();
-        const auto parent = std::to_string(getpid());
-        char* const argv[]{const_cast<char*>(executable.c_str()), const_cast<char*>(parent.c_str()), nullptr};
-        spawn_check(pidfd_spawn(&pidfd_, executable.c_str(), &actions, &attributes, argv, environ));
+        spawn_check(pidfd_spawn(&pidfd_, argv.front(), &actions, &attributes, argv.data(), environ));
         channel_ = std::exchange(sockets[0], -1);
         ++generation_;
         posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);
@@ -164,6 +171,7 @@ std::optional<ActionResult> LaunchJob::dispatch(const LaunchWait& ready) {
                 if (count < 0 && errno == EINTR) continue;
                 if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
                 check(static_cast<int>(count), "read launch reply");
+                if (!count && !authorized_) throw std::runtime_error("launch helper exited before authorization");
                 if (count < static_cast<ssize_t>(sizeof(Packet)) || count > static_cast<ssize_t>(buffer.size()))
                     throw std::runtime_error("launch helper closed its channel or returned an invalid reply");
                 Packet packet;

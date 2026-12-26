@@ -1,5 +1,4 @@
 #include "system.hpp"
-#include <hyprworks/host.hpp>
 
 namespace hyprworks::system {
 namespace {
@@ -51,10 +50,10 @@ std::string user_path(Operation& job, const std::string& name) {
     return path;
 }
 
-std::string unit(const std::string& name) {
+std::string unit(std::string_view name) {
     if (name.empty() || name.size() > 128 || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != name.npos)
         throw std::runtime_error("invalid application scope name");
-    return "app-hyprworks-" + name + ".scope";
+    return "app-hyprworks-" + std::string(name) + ".scope";
 }
 
 Variant locale_entries(Operation& job) {
@@ -148,10 +147,10 @@ void set_timezone(Operation& job, const std::string& timezone) {
     call(job, timedated, timedated.name, "SetTimezone", g_variant_new("(sb)", text(timezone), TRUE), "()");
 }
 
-std::expected<void, std::string> launch_scope(const std::string& name, std::vector<std::string> arguments, const std::string& directory) {
-    if (arguments.empty() || arguments.front().empty()) return std::unexpected("expected an executable");
-    arguments.insert(arguments.begin(), {"/usr/bin/systemd-run", "--user", "--scope", "--collect", "--unit=" + unit(name), "--"});
-    return host::launch(arguments, directory);
+void scope_command(std::string_view name, std::vector<std::string>& arguments) {
+    if (arguments.empty() || arguments.front().empty()) throw std::runtime_error("expected an executable");
+    arguments.insert(arguments.begin(), {"/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet",
+        "--expand-environment=no", "--unit=" + unit(name), "--"});
 }
 
 void scopes(Operation& job) {

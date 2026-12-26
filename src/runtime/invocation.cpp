@@ -84,6 +84,7 @@ int open_module(lua_State* lua) {
     register_notifications(lua);
     register_tray(lua);
     register_desktop(lua);
+    register_gsettings(lua);
     register_system(lua);
     register_polkit(lua);
     register_pinentry(lua);

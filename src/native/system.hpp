@@ -1,7 +1,7 @@
 #pragma once
 
 #include "operation.hpp"
-#include <expected>
+#include <string_view>
 
 namespace hyprworks::system {
 
@@ -24,7 +24,7 @@ void locale(Operation&);
 void set_language(Operation&, const std::string& language);
 void set_timezone(Operation&, const std::string& timezone);
 void scopes(Operation&);
-std::expected<void, std::string> launch_scope(const std::string& name, std::vector<std::string> arguments, const std::string& directory);
+void scope_command(std::string_view name, std::vector<std::string>& arguments);
 void limit(Operation&, const std::string& name, const std::string& property, std::uint64_t value);
 void stop(Operation&, const std::string& name);
 

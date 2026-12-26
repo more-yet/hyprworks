@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.7.0 LANGUAGES C CXX)
+project(hyprworks VERSION 0.7.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 include(GNUInstallDirs)
@@ -36,7 +36,7 @@ endfunction()
 generate_protocol("${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-global-shortcuts-v1.xml")
 add_library(hyprworks SHARED
     src/native/hyprland/windows.cpp src/native/applications.cpp
-    src/native/system.cpp src/native/printers.cpp src/native/monitor.cpp
+    src/native/system.cpp src/native/gsettings.cpp src/native/printers.cpp src/native/monitor.cpp
     src/native/archive.cpp src/native/thumbnail.cpp
     src/native/hyprland/workspaces.cpp src/native/hyprland/protocol.cpp src/native/hyprland/shortcuts.cpp
     src/native/host.cpp src/native/files.cpp src/native/filesystem.cpp src/native/operation.cpp
@@ -112,7 +112,7 @@ target_link_libraries(hyprworks-clipboard PRIVATE PkgConfig::WAYLAND)
 
 add_library(hyprworks-lua SHARED
     src/gui/record_audio.cpp
-    src/lua/hyprland/commands.cpp src/lua/system.cpp
+    src/lua/hyprland/commands.cpp src/lua/system.cpp src/lua/gsettings.cpp
     src/lua/operation.cpp src/lua/filesystem.cpp
     src/runtime/invocation.cpp src/runtime/signals.cpp src/runtime/event_loop.cpp src/lua/host.cpp src/lua/hyprland/workspaces.cpp src/lua/hyprland/shortcuts.cpp
     src/lua/audio.cpp src/lua/connectivity.cpp src/lua/keyring.cpp src/lua/dbus.cpp src/lua/desktop.cpp src/lua/mpris.cpp

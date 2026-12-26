@@ -151,6 +151,20 @@ void check_error(GError* error) {
     throw std::runtime_error(error->message);
 }
 
+Object<GFile> trash_item(const std::string& name) {
+    if (name.empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0'))
+        throw std::runtime_error("invalid trash item name");
+    Object<GFile> root(g_file_new_for_uri("trash:///"), g_object_unref);
+    return {g_file_get_child(root.get(), name.c_str()), g_object_unref};
+}
+
+void delete_item(Operation& job, GFile* file, const std::string& name) {
+    GError* error = nullptr;
+    g_file_delete(file, job.cancellation(), &error);
+    check_error(error);
+    job.send({{"kind", "removed"}, {"name", name}});
+}
+
 void trash_entries(Operation& job, bool empty) {
     Object<GFile> root(g_file_new_for_uri("trash:///"), g_object_unref);
     GError* error = nullptr;
@@ -164,9 +178,7 @@ void trash_entries(Operation& job, bool empty) {
         if (!info) return;
         const std::string name = g_file_info_get_name(info);
         if (empty) {
-            g_file_delete(file, job.cancellation(), &error);
-            check_error(error);
-            job.send({{"kind", "removed"}, {"name", name}});
+            delete_item(job, file, name);
         } else {
             const auto* original = g_file_info_get_attribute_byte_string(info, G_FILE_ATTRIBUTE_TRASH_ORIG_PATH);
             const auto* date = g_file_info_get_attribute_string(info, G_FILE_ATTRIBUTE_TRASH_DELETION_DATE);
@@ -230,10 +242,13 @@ void trash(Operation& job, const std::string& path) {
 void list_trash(Operation& job) { trash_entries(job, false); }
 void empty_trash(Operation& job) { trash_entries(job, true); }
 
+void remove_trash(Operation& job, const std::string& name) {
+    const auto file = trash_item(name);
+    delete_item(job, file.get(), name);
+}
+
 void restore(Operation& job, const std::string& name) {
-    if (target(name) != name || name.contains('/')) throw std::runtime_error("invalid trash item name");
-    Object<GFile> root(g_file_new_for_uri("trash:///"), g_object_unref);
-    Object<GFile> file(g_file_get_child(root.get(), name.c_str()), g_object_unref);
+    const auto file = trash_item(name);
     GError* error = nullptr;
     Object<GFileInfo> info(g_file_query_info(file.get(), G_FILE_ATTRIBUTE_TRASH_ORIG_PATH,
         G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, job.cancellation(), &error), g_object_unref);

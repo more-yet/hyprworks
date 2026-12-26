@@ -84,6 +84,8 @@ public:
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
     std::expected<std::uint64_t, std::string> launch(std::string_view id, std::span<const std::string_view> uris = {},
         std::string_view action = {}, std::string_view activation_token = {});
+    std::expected<std::uint64_t, std::string> launch(std::string_view id, std::span<const std::string_view> uris,
+        std::string_view action, std::string_view activation_token, std::string_view scope);
     std::expected<void, std::string> cancel(std::uint64_t action);
 private:
     struct State;

@@ -37,9 +37,9 @@ struct MediaJob {
         int stride = 0;
     };
     Kind kind;
-    std::string path, error;
+    std::string path, error, warning;
     dbus::FileDescriptor encoded;
-    std::atomic<bool> cancelled{false}, done{false};
+    std::atomic<bool> cancelled{false}, done{false}, finishing{false};
     std::atomic<std::uint64_t> bytes{0}, frames{0};
     std::mutex mutex;
     std::condition_variable changed;
@@ -47,7 +47,6 @@ struct MediaJob {
     std::thread thread;
     std::chrono::steady_clock::time_point started;
     std::int64_t finish_timestamp = 0;
-    bool finishing = false;
     MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_ptr<Image> image = {}, dbus::FileDescriptor input = {},
         std::array<std::string, 2> sources = {});
     ~MediaJob();

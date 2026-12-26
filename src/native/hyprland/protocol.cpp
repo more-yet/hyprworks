@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -246,27 +247,46 @@ std::expected<Snapshot, Error> parse_snapshot(std::string_view reply) {
     }
 }
 
-std::expected<std::string, Error> encode_switch(const Workspace& workspace) {
-    std::string command = "/dispatch hl.dsp.focus({workspace=\"";
-    if (workspace.key.type == WorkspaceType::normal && !workspace.number)
-        command += "name:";
-    for (const char character : workspace.key.address) {
+std::expected<std::string, Error> workspace_selector(const WorkspaceKey& key) {
+    const std::string_view address = key.address;
+    if (address.empty() || address.contains('\0'))
+        return std::unexpected(Error{ErrorCode::invalid_target, "workspace", "invalid workspace address"});
+    std::string selector = "\"";
+    if (key.type == WorkspaceType::special) {
+        if (!address.starts_with("special:") || address.size() == 8)
+            return std::unexpected(Error{ErrorCode::invalid_target, "workspace", "invalid special workspace address"});
+    } else if (address.find_first_not_of("0123456789") == address.npos) {
+        std::int32_t number;
+        if (std::from_chars(address.begin(), address.end(), number).ec != std::errc{} || number <= 0)
+            return std::unexpected(Error{ErrorCode::invalid_target, "workspace", "invalid workspace number"});
+        return std::to_string(number);
+    } else selector += "name:";
+    for (const char character : address) {
         const auto byte = static_cast<unsigned char>(character);
         if (byte == '"' || byte == '\\') {
-            command += '\\';
-            command += static_cast<char>(byte);
+            selector += '\\';
+            selector += static_cast<char>(byte);
         } else if (byte < 32 || byte == 127) {
-            command += '\\';
-            command += static_cast<char>('0' + byte / 100);
-            command += static_cast<char>('0' + byte / 10 % 10);
-            command += static_cast<char>('0' + byte % 10);
+            selector += '\\';
+            selector += static_cast<char>('0' + byte / 100);
+            selector += static_cast<char>('0' + byte / 10 % 10);
+            selector += static_cast<char>('0' + byte % 10);
         } else {
-            command += static_cast<char>(byte);
+            selector += static_cast<char>(byte);
         }
-        if (command.size() + 3 > max_command_bytes)
-            return std::unexpected(Error{ErrorCode::limit_exceeded, "switch", "encoded command exceeds byte limit"});
+        if (selector.size() + 1 > max_command_bytes)
+            return std::unexpected(Error{ErrorCode::limit_exceeded, "workspace", "encoded workspace exceeds byte limit"});
     }
-    command += "\"})";
+    selector += '"';
+    return selector;
+}
+
+std::expected<std::string, Error> encode_switch(const WorkspaceKey& key) {
+    const auto selector = workspace_selector(key);
+    if (!selector) return std::unexpected(selector.error());
+    auto command = "/dispatch hl.dsp.focus({workspace=" + *selector + "})";
+    if (command.size() > max_command_bytes)
+        return std::unexpected(Error{ErrorCode::limit_exceeded, "switch", "encoded command exceeds byte limit"});
     return command;
 }
 

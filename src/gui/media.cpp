@@ -167,7 +167,6 @@ struct Video {
         if (!packet) throw std::bad_alloc();
     }
     void append_audio(std::int64_t until) {
-        mix->collect();
         const auto end = until * AudioMix::rate / 1000000;
         while (mix->position < end) {
             const auto frames = static_cast<int>(std::min<std::int64_t>(960, end - mix->position));
@@ -220,23 +219,31 @@ void record(MediaJob& job, int fps, const std::array<std::string, 2>& sources) {
     if (!fps) video.open(nullptr, 0, sources);
     MediaJob::Frame latest;
     std::int64_t finish_timestamp = 0;
+    bool disconnected = false;
     for (;;) {
         MediaJob::Frame frame;
+        bool last;
         {
             std::unique_lock lock(job.mutex);
             const auto ready = [&] { return job.cancelled || job.finishing || !job.queue.empty(); };
             if (video.audio) job.changed.wait_for(lock, std::chrono::milliseconds(10), ready);
             else job.changed.wait(lock, ready);
             if (job.cancelled) throw std::runtime_error("recording cancelled");
-            if (job.queue.empty() && job.finishing) { finish_timestamp = job.finish_timestamp; break; }
             if (!job.queue.empty()) { frame = std::move(job.queue.front()); job.queue.pop_front(); }
+            last = job.finishing && job.queue.empty();
+            if (last) finish_timestamp = job.finish_timestamp;
         }
         if (frame.image) {
             if (!video.format) video.open(frame.image.get(), fps, sources);
             video.append(frame);
             latest = std::move(frame);
         }
-        if (video.audio) {
+        if (video.audio && !disconnected && !video.mix->collect()) {
+            disconnected = true;
+            job.finish();
+        }
+        if (last) break;
+        if (video.audio && !disconnected) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - job.started).count();
             video.append_audio(elapsed - 120000);
         }
@@ -247,6 +254,7 @@ void record(MediaJob& job, int fps, const std::array<std::string, 2>& sources) {
         latest.timestamp = finish_timestamp; video.append(latest);
     }
     video.finish();
+    if (disconnected) job.warning = "recording source disconnected";
 }
 
 const std::shared_ptr<Image>& checked_image(lua_State* lua, int index) {
@@ -305,6 +313,7 @@ int media_status(lua_State* lua) {
     identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");
     identifier(lua, binding->dropped); lua_setfield(lua, -2, "dropped");
     if (done) string_field(lua, "error", binding->error.empty() ? job.error : binding->error);
+    if (done && binding->error.empty() && !job.warning.empty()) string_field(lua, "warning", job.warning);
     return 1;
 }
 
@@ -563,6 +572,7 @@ int dispatch_media(Gui& gui) {
         auto binding = slot;
         if (!binding) continue;
         auto& job = binding->job;
+        if (job.finishing) binding->capture.reset();
         if (binding->capture) {
             try {
                 if (auto image = advance_capture(*binding->capture)) {
@@ -583,6 +593,7 @@ int dispatch_media(Gui& gui) {
             lua_createtable(lua, 0, 6);
             string_field(lua, "path", job.path);
             string_field(lua, "error", binding->error.empty() ? job.error : binding->error);
+            if (binding->error.empty() && !job.warning.empty()) string_field(lua, "warning", job.warning);
             lua_pushboolean(lua, job.error.empty() && binding->error.empty()); lua_setfield(lua, -2, "success");
             identifier(lua, job.bytes.load()); lua_setfield(lua, -2, "bytes");
             identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");

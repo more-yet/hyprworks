@@ -159,6 +159,7 @@ void inspect(Operation& job, const std::string& query) {
 }
 
 void command(Operation& job, const std::string& command) {
+    if (command.size() > protocol::max_command_bytes) throw std::runtime_error("encoded command exceeds byte limit");
     const auto reply = request(job, command);
     if (reply != "ok") throw std::runtime_error(reply.empty() ? "empty compositor reply" : reply);
 }

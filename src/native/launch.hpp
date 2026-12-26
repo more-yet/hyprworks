@@ -19,6 +19,7 @@ struct LaunchRequest {
     std::string_view target;
     std::span<const std::string_view> uris;
     std::string_view action, activation_token;
+    std::string_view scope{};
 };
 
 struct LaunchWait {

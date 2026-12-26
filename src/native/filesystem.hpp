@@ -14,6 +14,7 @@ void permissions(Operation&, const std::string& path, unsigned mode);
 void trash(Operation&, const std::string& path);
 void list_trash(Operation&);
 void restore(Operation&, const std::string& name);
+void remove_trash(Operation&, const std::string& name);
 void empty_trash(Operation&);
 void list_archive(Operation&, const std::string& path);
 void archive_directory(Operation&, const std::string& directory, const std::string& destination);

@@ -4,6 +4,7 @@
 #include "operation.hpp"
 #include "host.hpp"
 #include "desktop.hpp"
+#include "gsettings.hpp"
 #include "hyprland/shortcuts.hpp"
 #include "hyprland/workspaces.hpp"
 #include "tray.hpp"

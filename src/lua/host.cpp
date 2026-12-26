@@ -328,8 +328,8 @@ int launch_application(lua_State* lua) {
         }
         return 0;
     }, 0, 0, 2) < 0) return -1;
-    const auto result = system::launch_scope(std::string(name), std::move(arguments), directory);
-    return operation_result(lua, result);
+    system::scope_command(name, arguments);
+    return operation_result(lua, host::launch(arguments, directory));
 }
 
 std::string_view file_path(lua_State* lua, int index) {

@@ -13,6 +13,7 @@ struct ProcessBinding;
 struct WatchBinding;
 struct MimeBinding;
 struct DesktopBinding;
+struct SettingsWatches;
 struct ShortcutBinding;
 struct WorkspaceBinding;
 struct TrayBinding;
@@ -50,6 +51,7 @@ struct InvocationState : RuntimeContext {
     std::vector<std::shared_ptr<BusBinding>> buses;
     std::optional<host::Clock::time_point> reload_at;
     std::unique_ptr<DesktopBinding> desktop;
+    std::unique_ptr<SettingsWatches> settings;
     std::array<std::shared_ptr<MimeBinding>, 4> mime_jobs;
     std::unique_ptr<ShortcutBinding> shortcuts;
     std::unique_ptr<TrayBinding> tray;
