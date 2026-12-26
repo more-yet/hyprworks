@@ -45,11 +45,13 @@ void start_signals() {
 int main(int argc, char** argv) {
     bool gui = true;
     bool watch = true;
+    bool check = false;
     const char* entry_name = "main.lua";
     int entry = 1;
     while (entry < argc) {
         const std::string_view option(argv[entry]);
         if (option == "--headless") gui = false;
+        else if (option == "--check") check = true;
         else if (option == "--no-watch") watch = false;
         else if (option == "--entry") {
             if (++entry == argc || !*argv[entry] || std::string_view(argv[entry]).contains('/') ||
@@ -66,6 +68,7 @@ int main(int argc, char** argv) {
                       << "Load main.lua from $HYPRWORKS_CONFIG_DIR (required absolute directory).\n"
                       << "Reload automatically when the entry file or a required local Lua module changes.\n\n"
                       << "      --entry FILE   Select a filename in the configuration directory (main.lua)\n"
+                      << "      --check        Check entry syntax without running Lua or connecting to a display\n"
                       << "      --headless     Run without a display connection\n"
                       << "      --no-watch     Disable source watching\n"
                       << "  -v, --version      Print the version\n"
@@ -85,6 +88,13 @@ int main(int argc, char** argv) {
         if (!directory || !std::filesystem::path(directory).is_absolute())
             throw std::runtime_error("set HYPRWORKS_CONFIG_DIR to an absolute directory");
         const auto filename = (std::filesystem::path(directory) / entry_name).lexically_normal().string();
+        if (check) {
+            if (auto result = hyprworks::lua::check_entry(filename); !result) {
+                std::cerr << result.error() << '\n';
+                return 1;
+            }
+            return 0;
+        }
         std::vector<std::string> arguments(argv + entry, argv + argc);
         start_signals();
         for (;;) {

@@ -190,7 +190,10 @@ void paint(Surface& surface, cairo_t* cr, Box damaged) {
         const auto box = element.box;
         const auto clip = element.clip;
         if (clip.w <= 0 || clip.h <= 0 || clip.x >= damaged.x + damaged.w || clip.y >= damaged.y + damaged.h ||
-            clip.x + clip.w <= damaged.x || clip.y + clip.h <= damaged.y) continue;
+            clip.x + clip.w <= damaged.x || clip.y + clip.h <= damaged.y) {
+            index = static_cast<std::size_t>(element.end - 1);
+            continue;
+        }
         const auto background = element.background;
         const bool border = element.border_width > 0 && (element.border_color & 255);
         const bool outline = static_cast<int>(index) == outlined && element.focus_width > 0 && (element.focus_color & 255);
@@ -310,8 +313,9 @@ void damage(Surface& surface, Box box) {
 }
 
 void invalidate_element(Surface& surface, int index, Damage change) {
+    if (change == unchanged) return;
     ++surface.accessible_change;
-    if (index < 0 || change == unchanged) return;
+    if (index < 0 || change == accessibility_changed) return;
     auto& target = surface.elements[static_cast<std::size_t>(index)];
     if (change == shaping_changed) target.text_dirty = true;
     damage(surface, target.clip);
@@ -332,46 +336,46 @@ void dirty(Surface& surface) {
     damage(surface, {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)});
 }
 
-static void measure_tree(Surface& surface) {
+static void measure_intrinsic(Surface& surface, int index) {
     auto& elements = surface.elements;
-    for (int index = static_cast<int>(elements.size()) - 1; index >= 0; --index) {
-        auto& element = elements[static_cast<std::size_t>(index)];
-        if (!element.measure_dirty) continue;
-        double width = 0, height = 0; int count = 0;
-        const bool horizontal = element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
-        const bool vertical = element.kind == Kind::column || (element.kind == Kind::scroll && !element.horizontal);
-        if (!element.font.empty()) {
-            if (!element.layout || element.text_dirty) {
-                text_layout(*surface.gui, element, -1);
-                pango_layout_get_pixel_size(element.layout, &element.natural_text_width, &element.natural_text_height);
-            }
-            width = element.natural_text_width; height = element.natural_text_height;
-        } else if (element.image) {
-            if (element.image->icon_size) {
-                width = height = element.image->icon_size;
-            } else if (element.image->ready() && element.image->surface) {
-                width = element.image->width / surface.scale; height = element.image->height / surface.scale;
-            }
+    auto& element = elements[static_cast<std::size_t>(index)];
+    double width = 0, height = 0; int count = 0;
+    const bool horizontal = element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
+    const bool vertical = element.kind == Kind::column || (element.kind == Kind::scroll && !element.horizontal);
+    if (!element.font.empty()) {
+        if (!element.layout || element.text_dirty) {
+            text_layout(*surface.gui, element, -1);
+            pango_layout_get_pixel_size(element.layout, &element.natural_text_width, &element.natural_text_height);
         }
-        for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
-            const auto& item = elements[static_cast<std::size_t>(child)];
-            if (horizontal) width += item.intrinsic_w; else width = std::max(width, item.intrinsic_w);
-            if (vertical) height += item.intrinsic_h; else height = std::max(height, item.intrinsic_h);
-            ++count;
+        width = element.natural_text_width; height = element.natural_text_height;
+    } else if (element.image) {
+        if (element.image->icon_size) {
+            width = height = element.image->icon_size;
+        } else if (element.image->ready() && element.image->surface) {
+            width = element.image->width / surface.scale; height = element.image->height / surface.scale;
         }
-        if (horizontal) width += std::max(0, count - 1) * element.gap;
-        if (vertical) height += std::max(0, count - 1) * element.gap;
-        element.intrinsic_w = element.width >= 0 ? element.width : width + element.padding * 2;
-        element.intrinsic_h = element.height >= 0 ? element.height : height + element.padding * 2;
     }
-    measure(surface, 0, surface.width);
+    for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
+        const auto& item = elements[static_cast<std::size_t>(child)];
+        if (item.measure_dirty) measure_intrinsic(surface, child);
+        if (horizontal) width += item.intrinsic_w; else width = std::max(width, item.intrinsic_w);
+        if (vertical) height += item.intrinsic_h; else height = std::max(height, item.intrinsic_h);
+        ++count;
+    }
+    if (horizontal) width += std::max(0, count - 1) * element.gap;
+    if (vertical) height += std::max(0, count - 1) * element.gap;
+    element.intrinsic_w = element.width >= 0 ? element.width : width + element.padding * 2;
+    element.intrinsic_h = element.height >= 0 ? element.height : height + element.padding * 2;
 }
 
 void layout(Surface& surface) {
     auto& elements = surface.elements;
     if (elements.empty()) return;
     if (surface.layout_dirty) {
-        if (elements.front().measure_dirty) measure_tree(surface);
+        if (elements.front().measure_dirty) {
+            measure_intrinsic(surface, 0);
+            measure(surface, 0, surface.width);
+        }
         arrange(surface, 0, {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)},
             {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)});
         for (const int index : surface.range_elements) {

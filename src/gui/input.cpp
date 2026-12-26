@@ -575,10 +575,19 @@ void update_ime(Seat& seat) {
     seat.ime_surrounding = surrounding;
 }
 
+void set_selection(Surface& surface, int index, int anchor, int cursor) {
+    auto& element = surface.elements[static_cast<std::size_t>(index)];
+    const bool composing = !element.preedit.empty();
+    if (!composing && element.anchor == anchor && element.cursor == cursor) return;
+    element.anchor = anchor;
+    element.cursor = cursor;
+    element.preedit.clear();
+    ++element.edit_revision;
+    invalidate_element(surface, index, composing ? shaping_changed : paint_changed);
+}
+
 bool replace_text(Surface& surface, Element& element, int begin, int end, std::string_view inserted) {
-    if (!valid_text(inserted) || begin < 0 || end < begin || end > static_cast<int>(element.text.size())) return false;
-    const auto boundary = [&](int index) { return index == static_cast<int>(element.text.size()) || (static_cast<unsigned char>(element.text[static_cast<std::size_t>(index)]) & 0xc0) != 0x80; };
-    if (!boundary(begin) || !boundary(end)) return false;
+    if (!valid_text(inserted) || end < begin || !text_boundary(element.text, begin) || !text_boundary(element.text, end)) return false;
     const auto size = element.text.size() - static_cast<std::size_t>(end - begin) + inserted.size();
     if (size > max_text || surface.content_bytes - element.text.size() + size > max_content) return false;
     const auto previous = element.text.size();
@@ -1130,10 +1139,7 @@ int process_input(Surface& s, Input& event) {
         if (event.before > static_cast<std::uint32_t>(selection_begin) || event.after > element.text.size() - static_cast<std::size_t>(selection_end) ||
             (event.preedit_set && !valid_text(event.preedit))) return -1;
         if (event.preedit_set) {
-            const auto boundary = [&](int index) {
-                return index == -1 || (index >= 0 && index <= static_cast<int>(event.preedit.size()) &&
-                    (index == static_cast<int>(event.preedit.size()) || (static_cast<unsigned char>(event.preedit[static_cast<std::size_t>(index)]) & 0xc0) != 0x80));
-            };
+            const auto boundary = [&](int index) { return index == -1 || text_boundary(event.preedit, index); };
             if (!boundary(event.preedit_cursor) || !boundary(event.preedit_end)) return -1;
         }
         const bool replace_selection = event.commit_set ||
@@ -1188,10 +1194,8 @@ int process_input(Surface& s, Input& event) {
     const int begin = std::min(element.cursor, element.anchor), end = std::max(element.cursor, element.anchor);
     auto* seat = find_seat(gui, event.seat);
     if (event.ctrl && (event.key == XKB_KEY_a || event.key == XKB_KEY_A)) {
-        const bool composing = !element.preedit.empty();
-        element.preedit.clear();
-        element.anchor = 0; element.cursor = static_cast<int>(element.text.size()); ++element.edit_revision;
-        invalidate_element(s, s.focused, composing ? shaping_changed : paint_changed); return -1;
+        set_selection(s, s.focused, 0, static_cast<int>(element.text.size()));
+        return -1;
     }
     if (event.ctrl && seat) {
         if (event.key == XKB_KEY_c || event.key == XKB_KEY_C || event.key == XKB_KEY_x || event.key == XKB_KEY_X) {

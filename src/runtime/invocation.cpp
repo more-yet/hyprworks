@@ -58,7 +58,8 @@ int reload(lua_State* lua) {
 }
 
 int open_module(lua_State* lua) {
-    lua_createtable(lua, 0, 2);
+    lua_createtable(lua, 0, 3);
+    string_field(lua, "version", HYPRWORKS_VERSION);
     lua_pushcfunction(lua, guarded<quit>);
     lua_setfield(lua, -2, "quit");
     lua_pushcfunction(lua, guarded<reload>); lua_setfield(lua, -2, "reload");
@@ -103,8 +104,20 @@ void interrupt_hook(lua_State* lua, lua_Debug*) {
     }
 }
 
+void compile_entry(lua_State* lua, const std::string& filename) {
+    auto source = host::read_file(filename, max_script_bytes);
+    if (!source) throw std::runtime_error(filename + ": " + source.error());
+    if (source->starts_with("\xef\xbb\xbf")) source->erase(0, 3);
+    if (source->starts_with('#')) {
+        const auto end = source->find('\n');
+        std::fill_n(source->begin(), end == std::string::npos ? source->size() : end, ' ');
+    }
+    if (luaL_loadbufferx(lua, source->data(), source->size(), ("@" + filename).c_str(), "t") != LUA_OK)
+        throw std::runtime_error(error_message(lua));
+}
+
 int execute_entry(lua_State* lua, const std::string& path, const std::string& module_path,
-    const std::string& source, const std::string& chunk_name, std::span<const std::string> arguments) {
+    std::span<const std::string> arguments) {
     luaL_openlibs(lua);
     lua_getglobal(lua, "package");
     lua_getfield(lua, -1, "preload");
@@ -132,12 +145,21 @@ int execute_entry(lua_State* lua, const std::string& path, const std::string& mo
         lua_rawseti(lua, -2, index++);
     }
     lua_setglobal(lua, "arg");
-    if (luaL_loadbufferx(lua, source.data(), source.size(), chunk_name.c_str(), "t") != LUA_OK)
-        return lua_error(lua);
     lua_call(lua, 0, 0);
     return 0;
 }
 
+}
+
+std::expected<void, std::string> check_entry(const std::string& entry_file) {
+    try {
+        std::unique_ptr<lua_State, decltype(&lua_close)> lua(luaL_newstate(), lua_close);
+        if (!lua) return std::unexpected("cannot allocate Lua state");
+        compile_entry(lua.get(), entry_file);
+        return {};
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
+    }
 }
 
 InvocationState::InvocationState() = default;
@@ -175,32 +197,25 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
         return std::unexpected("invalid entry path or too many script arguments");
     try {
         const auto path = std::filesystem::absolute(entry_file).lexically_normal();
-        const auto filename = path.string();
-        state.configuration_directory = std::filesystem::weakly_canonical(path.parent_path()).string();
+        state.entry_file = path.string();
         if (watch) {
-            if (auto watched = state.reload_watch.start(filename); !watched) throw std::runtime_error(watched.error());
+            state.configuration_directory = std::filesystem::weakly_canonical(path.parent_path()).string();
+            if (auto watched = state.reload_watch.start(state.entry_file); !watched) throw std::runtime_error(watched.error());
         }
-        auto source = host::read_file(filename, max_script_bytes);
-        if (!source) throw std::runtime_error(filename + ": " + source.error());
-        if (source->starts_with("\xef\xbb\xbf")) source->erase(0, 3);
-        if (source->starts_with('#')) {
-            const auto end = source->find('\n');
-            std::fill_n(source->begin(), end == std::string::npos ? source->size() : end, ' ');
-        }
-        const auto chunk_name = "@" + filename;
+        state.lua = luaL_newstate();
+        if (!state.lua) throw std::runtime_error("cannot allocate Lua state");
+        *static_cast<RuntimeContext**>(lua_getextraspace(state.lua)) = &state;
+        lua_pushcfunction(state.lua, traceback);
+        compile_entry(state.lua, state.entry_file);
         if (state.loop == EventLoop::gui && !start_gui(state)) {
             state.loaded = true;
             return {};
         }
         const auto module_path = path.parent_path().string() + "/?.lua;" + path.parent_path().string() + "/?/init.lua;";
-        state.lua = luaL_newstate();
-        if (!state.lua) throw std::runtime_error("cannot allocate Lua state");
-        *static_cast<RuntimeContext**>(lua_getextraspace(state.lua)) = &state;
         lua_sethook(state.lua, interrupt_hook, LUA_MASKCOUNT, 10000);
-        lua_pushcfunction(state.lua, traceback);
         const int status = protected_call(state.lua, [&](lua_State* lua) {
-            return execute_entry(lua, filename, module_path, *source, chunk_name, arguments);
-        }, 0, 1);
+            return execute_entry(lua, state.entry_file, module_path, arguments);
+        }, 0, 1, 1);
         if (status < 0 && lua_touserdata(state.lua, -1) != &interrupted)
             throw std::runtime_error(error_message(state.lua));
         lua_settop(state.lua, 0);

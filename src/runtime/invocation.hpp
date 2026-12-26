@@ -36,7 +36,7 @@ struct InvocationState : RuntimeContext {
     InvocationState();
     ~InvocationState();
     EventLoop loop = EventLoop::headless;
-    std::string configuration_directory;
+    std::string entry_file, configuration_directory;
     int clock_fd = -1, on_clock_change = LUA_NOREF;
     std::size_t clock_offset = 0, timezone_offset = 0, reload_offset = 0;
     bool clock_pending = false;

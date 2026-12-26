@@ -398,11 +398,11 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
         static const char* roles[] = {"auto", "group", "label", "image", "button", "checkbox", "slider",
             "textbox", "heading", "link", "list", "list_item", "menu", "menu_item", nullptr};
         field(lua, -1, "role");
-        if (!lua_isnil(lua, -1)) patch.strings.push_back({&Element::accessible_role, roles[check_option(lua, -1, nullptr, roles)], unchanged});
+        if (!lua_isnil(lua, -1)) patch.strings.push_back({&Element::accessible_role, roles[check_option(lua, -1, nullptr, roles)], accessibility_changed});
         lua_pop(lua, 1);
-        string(-1, "name", &Element::accessible_name, max_text, unchanged);
-        string(-1, "description", &Element::accessible_description, max_text, unchanged);
-        flag(-1, "hidden", &Element::accessible_hidden, unchanged);
+        string(-1, "name", &Element::accessible_name, max_text, accessibility_changed);
+        string(-1, "description", &Element::accessible_description, max_text, accessibility_changed);
+        flag(-1, "hidden", &Element::accessible_hidden, accessibility_changed);
     }
     lua_pop(lua, 1);
     number("width", &Element::width, 0, 16384, geometry_changed);
@@ -637,7 +637,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
                 next.scroll = previous.scroll;
                 next.scroll_origin = previous.scroll_origin;
             }
-            const bool same_editor = next.text == previous.text && next.password == previous.password;
+            const bool same_editor = next.text == previous.text && next.password == previous.password && next.wrap == previous.wrap;
             next.edit_revision = previous.edit_revision + (same_editor ? 0 : 1);
             if (next.text == previous.text) {
                 next.cursor = previous.cursor; next.anchor = previous.anchor;
@@ -901,15 +901,48 @@ int set_element(lua_State* lua) {
     lua_pushboolean(lua, true); return 1;
 }
 
+int element_set_selection(lua_State* lua) {
+    auto& gui = gui_state(lua);
+    const auto identity = handle(lua, 1, element_type);
+    const auto anchor = check_integer(lua, 2);
+    const auto cursor = lua_isnoneornil(lua, 3) ? anchor : check_integer(lua, 3);
+    auto& surface = live_surface(gui, identity);
+    const auto& element = surface.elements[static_cast<std::size_t>(identity.element)];
+    if (element.kind != Kind::input) throw std::runtime_error("selection requires an input");
+    if (!text_boundary(element.text, anchor) || !text_boundary(element.text, cursor))
+        throw std::runtime_error("selection offsets must be UTF-8 boundaries within the input");
+    set_selection(surface, identity.element, static_cast<int>(anchor), static_cast<int>(cursor));
+    lua_pushboolean(lua, true); return 1;
+}
+
+int element_replace_selection(lua_State* lua) {
+    auto& gui = gui_state(lua);
+    const auto identity = handle(lua, 1, element_type);
+    const auto text = check_view(lua, 2);
+    auto& surface = live_surface(gui, identity);
+    auto& element = surface.elements[static_cast<std::size_t>(identity.element)];
+    if (element.kind != Kind::input) throw std::runtime_error("selection requires an input");
+    const auto [begin, end] = std::minmax(element.anchor, element.cursor);
+    if (!replace_text(surface, element, begin, end, text))
+        throw std::runtime_error("replacement exceeds the text budget or is invalid UTF-8");
+    lua_pushboolean(lua, true); return 1;
+}
+
 int element_state(lua_State* lua) {
     auto& gui = gui_state(lua); const auto identity = handle(lua, 1, element_type);
     auto& surface = live_surface(gui, identity); layout(surface);
     const auto& element = surface.elements[static_cast<std::size_t>(identity.element)];
     const auto text = element.text; const auto box = element.box; const auto value = element.value;
     const auto scroll = element.scroll, limit = element.scroll_limit;
+    const bool input = element.kind == Kind::input;
+    const int anchor = element.anchor, cursor = element.cursor;
     const bool pressed = surface.pressed == identity.element, focused = surface.focused == identity.element;
     return protected_call(lua, [&](lua_State* lua) {
-        lua_createtable(lua, 0, 10); string_field(lua, "text", text);
+        lua_createtable(lua, 0, input ? 12 : 10); string_field(lua, "text", text);
+        if (input) {
+            lua_pushinteger(lua, anchor); lua_setfield(lua, -2, "anchor");
+            lua_pushinteger(lua, cursor); lua_setfield(lua, -2, "cursor");
+        }
         lua_pushnumber(lua, value); lua_setfield(lua, -2, "value");
         lua_pushnumber(lua, box.x); lua_setfield(lua, -2, "x");
         lua_pushnumber(lua, box.y); lua_setfield(lua, -2, "y");
@@ -1476,6 +1509,7 @@ void register_surfaces(lua_State* lua) {
     luaL_newmetatable(lua, element_type);
     const luaL_Reg elements[] = {
         {"set", operation_call<set_element>}, {"state", operation_call<element_state>}, {"focus", operation_call<focus_element>},
+        {"set_selection", operation_call<element_set_selection>}, {"replace_selection", operation_call<element_replace_selection>},
         {"accessibility", operation_call<element_accessibility>},
         {"replace_children", operation_call<replace_children>}, {nullptr, nullptr}
     };

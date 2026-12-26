@@ -47,9 +47,6 @@ std::string helper_path() {
     Dl_info info{};
     if (!dladdr(&anchor, &info) || !info.dli_fname) throw std::runtime_error("cannot locate launch helper library");
     const auto library = std::filesystem::canonical(info.dli_fname).parent_path();
-    std::error_code error;
-    const auto build = std::filesystem::canonical(HYPRWORKS_LAUNCH_BUILD_DIRECTORY, error);
-    if (!error && library == build) return (library / "hyprworks-launch").string();
     return (library / HYPRWORKS_LAUNCH_HELPER_RELATIVE).lexically_normal().string();
 }
 

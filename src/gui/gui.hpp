@@ -389,7 +389,7 @@ void protocol(Gui& gui, Function&& function) noexcept {
 
 void dirty(Surface& surface);
 void damage(Surface& surface, Box box);
-enum Damage { unchanged, paint_changed, placement_changed, geometry_changed, shaping_changed };
+enum Damage { unchanged, accessibility_changed, paint_changed, placement_changed, geometry_changed, shaping_changed };
 void invalidate_element(Surface& surface, int index, Damage change = paint_changed);
 
 inline bool focusable(const Element& element) {
@@ -399,6 +399,12 @@ inline bool focusable(const Element& element) {
 
 inline bool valid_text(std::string_view text) {
     return text.empty() || (text.size() <= max_text && g_utf8_validate(text.data(), static_cast<gssize>(text.size()), nullptr));
+}
+
+inline bool text_boundary(std::string_view text, std::int64_t offset) {
+    if (offset < 0 || static_cast<std::size_t>(offset) > text.size()) return false;
+    const auto index = static_cast<std::size_t>(offset);
+    return index == text.size() || (static_cast<unsigned char>(text[index]) & 0xc0) != 0x80;
 }
 
 Surface* find_surface(Gui& gui, std::uint64_t id);
@@ -436,6 +442,7 @@ int process_input(Surface& surface, Input& event);
 int dispatch_input(Gui& gui);
 int dispatch_clipboard(Gui& gui);
 int dispatch_scroll(Surface& surface);
+void set_selection(Surface& surface, int index, int anchor, int cursor);
 bool replace_text(Surface& surface, Element& element, int begin, int end, std::string_view inserted);
 void transfer_io(Transfer& transfer, short events);
 void register_clipboard(lua_State* lua);

@@ -23,9 +23,6 @@ std::string helper_path() {
     Dl_info info{};
     if (!dladdr(&anchor, &info) || !info.dli_fname) throw std::runtime_error("cannot locate print helper library");
     const auto library = std::filesystem::canonical(info.dli_fname).parent_path();
-    std::error_code error;
-    const auto build = std::filesystem::canonical(HYPRWORKS_PRINT_BUILD_DIRECTORY, error);
-    if (!error && library == build) return (library / "hyprworks-print").string();
     return (library / HYPRWORKS_PRINT_HELPER_RELATIVE).lexically_normal().string();
 }
 

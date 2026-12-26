@@ -3,6 +3,22 @@
 See [README.md](README.md) for setup and the [runtime architecture](ARCHITECTURE.md)
 for the ownership and execution contracts.
 
+## Entry and lifetime
+
+`local hw = require("hyprworks")` loads the runtime API. `hw.version` is the
+runtime version string, also printed by `hyprworks --version`. For optional
+features, check the function you need, for example `if hw.gsettings then`.
+`arg[0]` is the absolute entry path. Arguments following `--` start at `arg[1]`.
+The entry must be a regular Lua source file of at most 4 MiB. Local module
+lookup tries `?.lua` and `?/init.lua` under the entry directory first.
+
+Returning from the entry starts the event loop. `hw.quit(code)` requests
+shutdown with an integer status from 0 to 255. `hw.reload()` requests a fresh
+invocation with the same entry and arguments. Handles and Lua state belong to
+one invocation. An active session lock or pinentry connection prevents reload.
+`--no-watch` disables automatic reloads; SIGHUP still requests a reload.
+SIGINT and SIGTERM request shutdown. Shutdown takes precedence over reload.
+
 ## Finite operations
 
 The asynchronous functions in this section take a final callback and return
@@ -177,6 +193,39 @@ Icons require `theme` and logical `pixels`; themes are resolved through
 surface-scale events for output scaling.
 SVGs use intrinsic dimensions or explicit `pixels`, with `viewBox` aspect ratio.
 Percentage-sized SVGs require `pixels`.
+
+Input `element:state()` includes `anchor` and `cursor`. Both are zero-based
+byte offsets into the committed UTF-8 text. `0` is before the first character
+and `#text` is after the last. Either end can come first.
+
+- `input:set_selection(anchor [, cursor])` selects between offsets. Omitting
+  `cursor` moves the caret to `anchor` and clears the selection.
+- `input:replace_selection(text)` replaces the selected bytes or inserts at the
+  caret, then collapses the selection after the inserted text. Use `""` to delete.
+
+Both methods clear IME preedit without taking focus or calling `on_change`.
+They return `true` or `nil, error` for a stale handle, a non-input element,
+an invalid UTF-8 boundary, invalid text or an exceeded size limit. Failed edits
+leave the input unchanged.
+
+For example, select a filename stem while keeping its extension:
+
+```lua
+local hw = require("hyprworks")
+local window = assert(hw.window {
+    title = "Rename", width = 360, height = 48,
+    on_close = function() hw.quit(0) end,
+})
+local stem = arg[1] or "Résumé"
+assert(window:set_content {
+    kind = "input", id = "filename", text = stem .. ".txt", font = "Sans 12",
+    background = "#202630", color = "#ffffff", padding = 8,
+    selection_color = "#365b91", caret_color = "#ffffff", caret_width = 2,
+})
+local input = assert(window:find("filename"))
+assert(input:focus())
+assert(input:set_selection(0, #stem))
+```
 
 Sliders and scroll containers require a boolean `horizontal`. A slider owns
 normalized range state and positions its direct child marked `thumb = true`.
@@ -1589,6 +1638,9 @@ failure reports that the file was published but durability is uncertain.
 Use `find_package(hyprworks CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
+The shared libraries use full-version SONAMEs. Rebuild native clients for each
+release. `hyprworks::lua::check_entry(path)` returns `std::expected<void,
+std::string>` and performs the same syntax check as `hyprworks --check`.
 
 Native `host::ProcessOptions::stdin_fd` borrows an input descriptor through
 `Process::start()`, which duplicates it into the child. It is mutually exclusive

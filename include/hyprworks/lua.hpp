@@ -11,6 +11,8 @@ namespace hyprworks::lua {
 struct InvocationState;
 enum class EventLoop { headless, gui };
 
+std::expected<void, std::string> check_entry(const std::string& entry_file);
+
 struct SignalSource {
     enum : unsigned { quit = 1, reload = 2 };
     int fd = -1;

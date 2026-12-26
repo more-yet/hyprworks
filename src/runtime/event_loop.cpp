@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <cstdio>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -300,8 +301,12 @@ void Invocation::dispatch() {
     }
     if (state.reload_at && now >= *state.reload_at) {
         state.reload_at.reset();
-        request_reload();
-        return;
+        if (auto checked = check_entry(state.entry_file); !checked) {
+            std::fprintf(stderr, "hyprworks: skipping reload: %s\n", checked.error().c_str());
+        } else {
+            request_reload();
+            return;
+        }
     }
 
     if (dispatch_callbacks(state) < 0 && lua_touserdata(state.lua, -1) != &interrupted)

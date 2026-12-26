@@ -21,6 +21,8 @@ resource lifetimes and asynchronous work.
 
 CMake builds `libhyprworks`, `libhyprworks-lua`, `hyprworks`, `hyprworks-clipboard` and
 the private `hyprworks-launch` and `hyprworks-print` helpers. The native library is independent of Lua.
+The build tree mirrors the relative layout of the installed library and helper
+directories. Each library locates its helper relative to its own loaded path.
 All integrations and dependencies are part of the build. The exported CMake
 targets are `hyprworks::hyprworks` and `hyprworks::lua`.
 
@@ -79,6 +81,9 @@ Surfaces own element trees. Scene replacement commits atomically and retires
 old element handles; explicit element IDs can preserve focus and editing state.
 Layout and rendering share scene geometry. Cairo draws shared-memory Wayland
 buffers, Pango handles text, and frame callbacks schedule updates.
+Geometry changes mark ancestors for measurement. Intrinsic sizing descends
+only into marked branches. Each child is clipped to its parent's content area,
+so painting can skip a whole subtree outside the damaged region.
 
 Wayland seats route pointer, keyboard, touch and drag events. XKB handles keyboard
 state and composition; text-input-v3 integrates the session's IME. AT-SPI2 exposes
@@ -221,8 +226,12 @@ File publication writes a temporary sibling, synchronizes it and renames it
 atomically. Child output is drained with bounded retention until the process is
 reaped. Queues, buffers, descriptors and background work have admission limits.
 
-Reload replaces the invocation. Persistent entries use `--no-watch` and can
-communicate with reloadable UI through D-Bus.
+Reload replaces the invocation. After 50 ms without another watched change,
+the runtime compiles the entry in a temporary Lua state before requesting reload.
+Read and syntax errors leave the current invocation active. Explicit reloads
+bypass this check. The new invocation reads the files again, and only execution
+resolves modules. Persistent entries use `--no-watch` and can communicate with
+reloadable UI through D-Bus.
 
 Shutdown stops admission, retires callbacks, cancels disposable work and drains
 owned jobs through the event loop. Recording finalizes admitted frames. Detached

@@ -15,6 +15,16 @@
 
 namespace {
 
+bool write_all(int fd, std::string_view bytes) {
+    while (!bytes.empty()) {
+        const auto written = write(fd, bytes.data(), bytes.size());
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return false;
+        bytes.remove_prefix(static_cast<std::size_t>(written));
+    }
+    return true;
+}
+
 struct Destinations {
     int count = 0;
     cups_dest_t* data = nullptr;
@@ -43,13 +53,8 @@ void enumerate() {
         copy(printer.description, cupsGetOption("printer-info", destination.num_options, destination.options));
         copy(printer.location, cupsGetOption("printer-location", destination.num_options, destination.options));
         printer.default_printer = destination.is_default != 0;
-        std::size_t offset = 0;
-        while (offset < sizeof(printer)) {
-            const auto written = write(STDOUT_FILENO, reinterpret_cast<const char*>(&printer) + offset, sizeof(printer) - offset);
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) throw std::runtime_error("cannot publish printers");
-            offset += static_cast<std::size_t>(written);
-        }
+        if (!write_all(STDOUT_FILENO, {reinterpret_cast<const char*>(&printer), sizeof(printer)}))
+            throw std::runtime_error("cannot publish printers");
     }
 }
 
@@ -121,7 +126,6 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& error) {
         const std::string_view message(error.what(), strnlen(error.what(), 4096));
-        (void)write(STDERR_FILENO, message.data(), message.size());
-        return 1;
+        return write_all(STDERR_FILENO, message) ? 1 : 125;
     }
 }

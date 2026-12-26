@@ -175,7 +175,7 @@ int property(sd_bus*, const char* name, const char* interface, const char* prope
         if (domain == application) {
             if (key == "Id") return sd_bus_message_append(output, "i", state.application_id);
             return sd_bus_message_append(output, "s", key == "ToolkitName" ? "Hyprworks" :
-                key == "AtspiVersion" ? "2.1" : "0.5.2");
+                key == "AtspiVersion" ? "2.1" : HYPRWORKS_VERSION);
         }
         if (key == "NActions") return sd_bus_message_append(output, "i", 1);
         if (domain == text_interface) {
@@ -511,9 +511,8 @@ int Accessibility::dispatch() {
                     break;
                 case Action::Kind::selection:
                     if (item.edit_revision != command.edit) continue;
-                    if (command.begin > static_cast<int>(item.text.size()) || command.end > static_cast<int>(item.text.size())) continue;
-                    item.anchor = command.begin; item.cursor = command.end; ++item.edit_revision;
-                    break;
+                    set_selection(*node.surface, node.index, command.begin, command.end);
+                    continue;
             }
             invalidate_element(*node.surface, node.index, shaping_changed);
             if (notification && notify_element(*node.surface, node.index, notification) < 0) return -1;
@@ -537,7 +536,7 @@ int Accessibility::dispatch() {
                     const auto& item = surface->elements[n];
                     if (n >= notice.controls.size()) notice.controls.push_back({item.value, item.enabled});
                     auto& previous = notice.controls[n];
-                    if (visible(*surface, static_cast<int>(n))) {
+                    if ((previous.enabled != item.enabled || previous.value != item.value) && visible(*surface, static_cast<int>(n))) {
                         const auto target = path({surface.get(), static_cast<int>(n)});
                         if (previous.enabled != item.enabled)
                             event(*this, target, "StateChanged", "enabled", item.enabled);

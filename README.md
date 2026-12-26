@@ -81,11 +81,17 @@ HYPRWORKS_CONFIG_DIR="$HOME/.config/my-desktop" hyprworks
 ```
 
 `HYPRWORKS_CONFIG_DIR` is an absolute directory. Local modules load from that
-directory, and editing them reloads the application.
+directory, and editing them reloads the application. Run `hyprworks --check`
+with the same environment to check the entry's Lua syntax before starting it.
+The check does not execute code, follow `require` calls or connect to Wayland.
+If the entry is unreadable or has a syntax error during automatic reload,
+Hyprworks reports the error and keeps the current application running.
+Module errors and runtime errors can still stop the new invocation.
 
 | Option | Use |
 |---|---|
 | `--entry FILE` | Select an entry other than `main.lua` |
+| `--check` | Check the selected entry and exit with 0 on success or 1 on failure |
 | `--no-watch` | Run a persistent entry without source watching |
 | `--headless` | Run a service entry without a display connection |
 | `-- ARGUMENT ...` | Pass arguments to Lua |
@@ -219,3 +225,4 @@ arguments from `arg`, render a window, write accepted values to stdout and use
 
 - [API.md](API.md): Lua UI, services, portals and C++ embedding.
 - [ARCHITECTURE.md](ARCHITECTURE.md): source layout, execution and ownership.
+- [Road to 1.0](ROADMAP.md): compatibility goals and release criteria.
