@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "logind.hpp"
+#include "callback.hpp"
 
 namespace hyprworks::lua {
 namespace {
@@ -13,14 +14,7 @@ LogindBinding& handle(lua_State* lua, bool allow_closed = false) {
     return binding;
 }
 int open(lua_State* lua) {
-    auto& state = invocation(lua);
-    if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    if (!state.logind) {
-        state.logind.emplace();
-        const auto started = state.logind->connection.start();
-        state.logind->status_pending = !started;
-    }
-    return retain_handle(lua, *state.logind, metatable);
+    return open_observer(lua, invocation(lua).logind, metatable);
 }
 void id_field(lua_State* lua, const char* key, std::uint64_t value) {
     identifier(lua, value); lua_setfield(lua, -2, key);
@@ -90,30 +84,10 @@ int subscribe(lua_State* lua) {
     return 0;
 }
 int close(lua_State* lua) {
-    auto& binding = handle(lua, true);
-    auto results = binding.connection.stop();
-    for (auto& result : binding.results) results.push_back(std::move(result));
-    binding.results.clear(); binding.closed = true; ++binding.generation;
-    binding.change_pending = binding.status_pending = false;
-    unref(lua, binding.on_change); unref(lua, binding.on_status); unref(lua, binding.on_result);
-    return protected_call(lua, [&](lua_State* lua) {
-        lua_createtable(lua, static_cast<int>(results.size()), 0);
-        lua_Integer index = 1;
-        for (const auto& result : results) { push_action_result(lua, result); lua_rawseti(lua, -2, index++); }
-        return 1;
-    }, 1);
+    return close_queued_observer(lua, handle(lua, true), push_action_result);
 }
 int restart(lua_State* lua) {
-    auto& binding = handle(lua, true);
-    if (!binding.results.empty()) return operation_result(lua, std::unexpected(std::string("logind results await delivery")));
-    const auto before = binding.connection.status();
-    const bool published = bool(binding.connection.snapshot());
-    const auto result = binding.connection.start();
-    if (result || before != binding.connection.status()) {
-        binding.closed = false; ++binding.generation; binding.status_pending = true;
-    }
-    binding.change_pending |= published && !binding.connection.snapshot();
-    return operation_result(lua, result);
+    return restart_queued_observer(lua, handle(lua, true), "logind results await delivery");
 }
 int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 template<class Submit> int action(lua_State* lua, Submit submit) {

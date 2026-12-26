@@ -1,0 +1,107 @@
+#pragma once
+
+#include "../runtime/invocation.hpp"
+#include "dispatch.hpp"
+
+namespace hyprworks::lua {
+
+template<class Binding>
+int open_observer(lua_State* lua, std::unique_ptr<Binding>& slot, const char* metatable) {
+    if (invocation(lua).closing) return luaL_error(lua, "invocation is shutting down");
+    if (!slot) {
+        auto binding = std::make_unique<Binding>();
+        binding->status_pending = !binding->connection.start();
+        slot = std::move(binding);
+    }
+    return retain_handle(lua, *slot, metatable);
+}
+
+template<class Binding, class... Options>
+std::expected<void, std::string> start_observer(Binding& binding, const Options&... options) {
+    const auto before = binding.connection.status();
+    const bool published = bool(binding.connection.snapshot());
+    const auto result = binding.connection.start(options...);
+    if (result || before != binding.connection.status()) {
+        binding.closed = false;
+        ++binding.generation;
+        binding.status_pending = true;
+    }
+    binding.change_pending |= published && !binding.connection.snapshot();
+    return result;
+}
+
+template<class Binding, class... Options>
+std::expected<void, std::string> restart_observer(Binding& binding, const Options&... options) {
+    if (binding.result) return std::unexpected("a result awaits delivery");
+    return start_observer(binding, options...);
+}
+
+template<class Binding>
+int restart_queued_observer(lua_State* lua, Binding& binding, const char* pending_error) {
+    if (!binding.results.empty()) return operation_result(lua, std::unexpected(std::string(pending_error)));
+    return operation_result(lua, start_observer(binding));
+}
+
+template<class Binding, class Push>
+int close_queued_observer(lua_State* lua, Binding& binding, Push push) {
+    const auto stopped = binding.connection.stop();
+    const auto queued = std::exchange(binding.results, {});
+    binding.closed = true;
+    ++binding.generation;
+    binding.change_pending = binding.status_pending = false;
+    unref(lua, binding.on_change);
+    unref(lua, binding.on_status);
+    unref(lua, binding.on_result);
+    return protected_call(lua, [&](lua_State* lua) {
+        lua_createtable(lua, static_cast<int>(stopped.size() + queued.size()), 0);
+        lua_Integer index = 1;
+        for (const auto& result : stopped) { push(lua, result); lua_rawseti(lua, -2, index++); }
+        for (const auto& result : queued) { push(lua, result); lua_rawseti(lua, -2, index++); }
+        return 1;
+    }, 1);
+}
+
+template<class Binding, class Push = decltype(&push_action_result)>
+int deliver_action(lua_State* lua, Binding& binding, Push push = push_action_result) {
+    const auto generation = binding.generation;
+    if (deliver_observer(lua, binding) < 0) return -1;
+    if (!binding.result || binding.on_result < 0) return 0;
+    const auto result = *binding.result;
+    return dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
+        push(lua, result); return 1;
+    }, [&] {
+        binding.result.reset(); return true;
+    });
+}
+
+template<class Binding, class Push>
+int deliver_results(lua_State* lua, Binding& binding, Push push) {
+    const auto generation = binding.generation;
+    if (deliver_observer(lua, binding) < 0) return -1;
+    for (std::size_t count = 0; count < 16 && binding.on_result >= 0 && !binding.results.empty(); ++count) {
+        const auto result = binding.results.front();
+        const int status = dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
+            push(lua, result); return 1;
+        }, [&] {
+            binding.results.erase(binding.results.begin()); return true;
+        });
+        if (status <= 0) return status;
+    }
+    return 0;
+}
+
+template<class Binding, class Push>
+int close_action_observer(lua_State* lua, Binding& binding, Push push_result) {
+    auto result = binding.connection.stop();
+    if (binding.result) result = std::exchange(binding.result, {});
+    ++binding.generation;
+    binding.closed = true;
+    binding.status_pending = binding.change_pending = false;
+    unref(lua, binding.on_status); unref(lua, binding.on_change); unref(lua, binding.on_result);
+    return protected_call(lua, [&](lua_State* lua) {
+        if (result) push_result(lua, *result); else lua_pushnil(lua);
+        return 1;
+    }, 1);
+}
+
+}

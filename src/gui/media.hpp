@@ -17,7 +17,6 @@ struct Gui;
 struct Capture;
 struct WaitSet;
 
-inline constexpr char image_type[] = "hyprworks.image";
 struct ImageLoadBinding {
     static constexpr std::size_t limit = 16;
     Gui& gui;
@@ -30,7 +29,7 @@ struct ImageLoadBinding {
 };
 
 struct MediaJob {
-    enum class Kind { png, encoded_png, copied_png, video };
+    enum class Kind { png, encoded_png, copied_png, recording };
     struct Frame {
         std::shared_ptr<Image> image;
         std::int64_t timestamp = 0;
@@ -49,7 +48,8 @@ struct MediaJob {
     std::chrono::steady_clock::time_point started;
     std::int64_t finish_timestamp = 0;
     bool finishing = false;
-    MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_ptr<Image> image = {}, dbus::FileDescriptor input = {});
+    MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_ptr<Image> image = {}, dbus::FileDescriptor input = {},
+        std::array<std::string, 2> sources = {});
     ~MediaJob();
     bool submit(std::shared_ptr<Image> image);
     void finish();
@@ -65,14 +65,14 @@ struct MediaFileBinding {
     std::uint64_t generation = 0, dropped = 0;
     std::string error;
     bool closed = false;
-    MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image = {}, dbus::FileDescriptor input = {});
+    MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image = {}, dbus::FileDescriptor input = {},
+        std::array<std::string, 2> sources = {});
     ~MediaFileBinding();
     void stop();
     void close();
 };
 
 void register_media(lua_State* lua);
-int push_image(lua_State* lua, const std::shared_ptr<Image>& image);
 void prepare_media(Gui& gui, WaitSet& wait);
 int dispatch_media(Gui& gui);
 void close_media(Gui& gui);

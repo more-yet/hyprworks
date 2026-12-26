@@ -15,6 +15,12 @@
 
 namespace hyprworks::lua {
 
+inline std::string error_message(lua_State* lua) {
+    std::size_t size;
+    const char* text = lua_type(lua, -1) == LUA_TSTRING ? lua_tolstring(lua, -1, &size) : nullptr;
+    return text ? std::string(text, size) : "unrecognized Lua error";
+}
+
 template<int (*Function)(lua_State*)>
 int operation_call(lua_State* lua) {
     char message[1024];

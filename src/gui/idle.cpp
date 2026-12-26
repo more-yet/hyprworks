@@ -1,4 +1,4 @@
-#include "../runtime/invocation.hpp"
+#include "../lua/dispatch.hpp"
 #include "gui.hpp"
 #include "idle.hpp"
 
@@ -7,7 +7,7 @@ namespace {
 constexpr char metatable[] = "hyprworks.idle";
 IdleNotification& handle(lua_State* lua, bool allow_closed = false) {
     auto& binding = **static_cast<std::shared_ptr<IdleNotification>*>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) throw std::runtime_error("invocation is shutting down");
+    if (context(lua).closing) throw std::runtime_error("invocation is shutting down");
     if (binding.closed && !allow_closed) throw std::runtime_error("idle notification is closed");
     return binding;
 }

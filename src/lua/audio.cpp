@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "audio.hpp"
+#include "callback.hpp"
 
 #include <array>
 #include <utility>
@@ -16,14 +17,7 @@ AudioBinding& audio_handle(lua_State* lua, bool allow_closed = false) {
 }
 
 int audio_open(lua_State* lua) {
-    auto& state = invocation(lua);
-    if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    if (!state.audio) {
-        state.audio.emplace();
-        const auto started = state.audio->connection.start();
-        state.audio->status_pending = !started;
-    }
-    return retain_handle(lua, *state.audio, audio_metatable);
+    return open_observer(lua, invocation(lua).audio, audio_metatable);
 }
 
 void push_audio_devices(lua_State* lua, const std::vector<audio::Device>& devices) {

@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "pinentry.hpp"
+#include "callback.hpp"
 #include <unistd.h>
 
 namespace hyprworks::lua {
@@ -18,7 +19,8 @@ int open(lua_State* lua) {
     if (state.closing) throw std::runtime_error("invocation is shutting down");
     if (state.reload_watch.running()) throw std::runtime_error("pinentry requires a persistent --no-watch entry");
     if (!state.pinentry) {
-        auto& binding = state.pinentry.emplace();
+        state.pinentry = std::make_unique<PinentryBinding>();
+        auto& binding = *state.pinentry;
         const auto result = binding.connection.start(STDIN_FILENO, STDOUT_FILENO);
         if (!result) { state.pinentry.reset(); return operation_result(lua, result); }
     }

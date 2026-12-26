@@ -136,7 +136,11 @@ void run() {
         if (!uris.empty() || !action.empty()) throw std::runtime_error("invalid default URI launch");
         char* scheme = g_uri_parse_scheme(target.c_str());
         if (!scheme) throw std::runtime_error("launch URI has no scheme");
-        app = g_app_info_get_default_for_uri_scheme(scheme);
+        if (!g_ascii_strcasecmp(scheme, "file")) {
+            auto* file = g_file_new_for_uri(target.c_str());
+            app = g_file_query_default_handler(file, nullptr, nullptr);
+            g_object_unref(file);
+        } else app = g_app_info_get_default_for_uri_scheme(scheme);
         g_free(scheme);
         uris.push_back(target);
         break;

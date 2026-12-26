@@ -1,4 +1,6 @@
-#include "../runtime/invocation.hpp"
+#include "host.hpp"
+#include "../native/system.hpp"
+#include "callback.hpp"
 
 #include <utility>
 #include <cerrno>
@@ -228,6 +230,8 @@ int process_start(lua_State* lua) {
     if (protected_call(lua, [&](lua_State* lua) { parse_arguments(lua, 2, arguments); parse_process_options(lua, 3, options); return 0; }, 0, 0, 2) < 0) return -1;
     if (binding.generation != generation) throw std::runtime_error("process changed while parsing options");
     const bool closed = binding.closed;
+    if (closed && std::ranges::any_of(invocation(lua).processes, [&](const auto& p) { return p.get() == &binding; }))
+        return operation_result(lua, std::unexpected(std::string("process is still draining")));
     if (resume_handle(lua, invocation(lua).processes, binding) < 0) return -1;
     const auto result = binding.process.start(arguments, options);
     if (result) { binding.exit_pending = binding.drain_pending = false; binding.delivered = {}; ++binding.generation; }
@@ -308,11 +312,12 @@ int read_output(lua_State* lua) {
 
 int launch_application(lua_State* lua) {
     if (invocation(lua).closing) return luaL_error(lua, "invocation is shutting down");
+    const auto name = check_view(lua, 1);
     std::vector<std::string> arguments;
     std::string directory;
-    lua_settop(lua, 2);
-    lua_pushvalue(lua, 1);
+    lua_settop(lua, 3);
     lua_pushvalue(lua, 2);
+    lua_pushvalue(lua, 3);
     if (protected_call(lua, [&](lua_State* lua) {
         parse_arguments(lua, 2, arguments);
         if (!lua_isnil(lua, 3)) {
@@ -323,7 +328,7 @@ int launch_application(lua_State* lua) {
         }
         return 0;
     }, 0, 0, 2) < 0) return -1;
-    const auto result = host::launch(arguments, directory);
+    const auto result = system::launch_scope(std::string(name), std::move(arguments), directory);
     return operation_result(lua, result);
 }
 
@@ -364,12 +369,6 @@ int write_file(lua_State* lua) {
     const auto path = file_path(lua, 1);
     std::size_t n; const char* contents = check_string(lua, 2, &n);
     return operation_result(lua, host::write_file(std::string(path), {contents, n}, replace));
-}
-int copy_file(lua_State* lua) {
-    const auto from = file_path(lua, 1), to = file_path(lua, 2);
-    const auto limit = check_integer(lua, 3);
-    luaL_argcheck(lua, limit >= 0, 3, "copy limit must be nonnegative");
-    return operation_result(lua, host::copy_file(std::string(from), std::string(to), static_cast<std::size_t>(limit)));
 }
 
 constexpr char lock_type[] = "hyprworks.file_lock";
@@ -547,19 +546,21 @@ void register_host(lua_State* lua) {
     lua_pushcfunction(lua, close_lock); lua_setfield(lua, -2, "__close");
     lua_pushcfunction(lua, gc_lock); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks file lock"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
+    lua_newtable(lua);
     const luaL_Reg files[] = {{"temp_file", guarded<temporary<false>>}, {"temp_dir", guarded<temporary<true>>},
-        {"mkdir", guarded<make_directory>}, {"create_file", guarded<write_file<false>>}, {"write_file", guarded<write_file<true>>},
-        {"copy_file", guarded<copy_file>},
-        {"lock_file", guarded<lock_file>}, {"update_file", operation_call<update_file>}, {nullptr, nullptr}};
+        {"mkdir", guarded<make_directory>}, {"create", guarded<write_file<false>>}, {"write", guarded<write_file<true>>},
+        {"read", guarded<read_file>}, {"watch", guarded<watch_open>},
+        {"lock", guarded<lock_file>}, {"update", operation_call<update_file>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, files, 0);
+    lua_setfield(lua, -2, "fs");
     lua_pushcfunction(lua, guarded<ready>); lua_setfield(lua, -2, "ready");
     lua_pushcfunction(lua, monotonic); lua_setfield(lua, -2, "monotonic");
     lua_pushcfunction(lua, operation_call<on_clock_change>); lua_setfield(lua, -2, "on_clock_change");
     lua_pushcfunction(lua, guarded<timer_open>); lua_setfield(lua, -2, "timer");
-    lua_pushcfunction(lua, guarded<process_open>); lua_setfield(lua, -2, "process");
-    lua_pushcfunction(lua, guarded<launch_application>); lua_setfield(lua, -2, "launch");
-    lua_pushcfunction(lua, guarded<read_file>); lua_setfield(lua, -2, "read_file");
-    lua_pushcfunction(lua, guarded<watch_open>); lua_setfield(lua, -2, "watch_file");
+    lua_newtable(lua);
+    lua_pushcfunction(lua, guarded<process_open>); lua_setfield(lua, -2, "start");
+    lua_pushcfunction(lua, operation_call<launch_application>); lua_setfield(lua, -2, "scope");
+    lua_setfield(lua, -2, "process");
     const luaL_Reg timer_methods[] = {{"start", guarded<timer_start>}, {"stop", guarded<timer_stop>},
         {"close", guarded<timer_close>}, {"on_tick", guarded<timer_callback>}, {nullptr, nullptr}};
     const luaL_Reg process_methods[] = {{"start", guarded<process_start>}, {"close", guarded<process_close>},

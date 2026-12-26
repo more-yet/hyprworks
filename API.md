@@ -3,6 +3,110 @@
 See [README.md](README.md) for setup and the [runtime architecture](ARCHITECTURE.md)
 for the ownership and execution contracts.
 
+## Finite operations
+
+The asynchronous functions in this section take a final callback and return
+an operation or `nil, error` on admission failure. The callback receives
+`(operation, event)`. `event.kind` identifies a record, followed by one
+`complete` or `error` event. The latter carries `event.error`. `op:cancel()`
+suppresses further callbacks and requests cancellation. It cannot roll back
+published changes or recall requests already submitted to other services.
+The operation also supports Lua's `<close>`. Keep that variable in scope until
+the work should stop. The invocation retains active handles automatically.
+
+An invocation accepts eight concurrent operations, each with a 128-record
+queue. It delivers up to 32 records per operation per turn. A cancelled worker
+occupies a slot until it finishes.
+
+### Files, trash and archives
+
+For example, this headless directory listing accepts a path after `--`:
+
+```lua
+local hw = require("hyprworks")
+assert(hw.fs.enumerate(arg[1] or ".", function(_, event)
+    if event.kind == "entry" then
+        print(event.type, event.size, event.name)
+    elseif event.kind == "error" then
+        io.stderr:write(event.error, "\n")
+        hw.quit(1)
+    elseif event.kind == "complete" then
+        hw.quit(0)
+    end
+end))
+```
+
+The table omits the final callback. Paths are Linux byte strings without NUL.
+
+| Function | Records and behavior |
+|---|---|
+| `hw.fs.enumerate(path)` | Immediate children in filesystem order. Each `entry` has `path`, `name`, `type`, `mode`, `uid`, `gid`, `size`, `modified`, `modified_ns`, `device` and `inode`. The last two are decimal strings. |
+| `hw.fs.metadata(path)` | One `entry`, using the link's own metadata for symlinks. |
+| `hw.fs.usage(path)` | `usage` with `total`, `free` and `available` bytes, `files` and `free_files` counts as strings. |
+| `hw.fs.copy(from, to)` | Recursive, new destination only. `progress` gives `name`, `bytes` and `total` for the current file; `copied` gives `name` and `bytes`. |
+| `hw.fs.move(from, to)` | No-replace rename. Across filesystems, copy and remove each successful entry, emitting `moved` and file progress. |
+| `hw.fs.remove(path)` | Permanent recursive removal. `removed` gives `name`. |
+| `hw.fs.chmod(path, mode)` | Set numeric permission bits on one entry without following the final link. |
+| `hw.trash.put(path)` | Move to the desktop trash through GIO. |
+| `hw.trash.enumerate()` | `entry` with opaque `name`, `original`, `deleted` and `size`. |
+| `hw.trash.restore(name)` | Return an entry to its original location without replacing existing files. |
+| `hw.trash.empty()` | Permanently delete all trash entries, emitting `removed` with `name`. |
+| `hw.archive.enumerate(path)` | `entry` with `path`, `type` and `size` for formats recognized by libarchive. |
+| `hw.archive.create_zip(directory, path)` | Write a new ZIP outside the source tree, emitting `entry` with `path`. |
+| `hw.archive.extract(path, directory)` | Extract into a new private directory, emitting `entry`. Reject links, special files, absolute paths and `..` components. Limit: 100,000 entries and 8 GiB expanded. |
+| `hw.fs.thumbnail(path)` | `thumbnail` with cached PNG `path`, `width` and `height` in the XDG large thumbnail cache. GdkPixbuf input up to 128 MiB and 64 megapixels. |
+
+Recursive operations have a depth limit of 128. Copies preserve symlinks and
+ordinary permission bits. Ownership, ACLs, hard-link relationships and extended
+attributes are outside this copy contract. Regular file publication is atomic;
+tree changes can be partial after cancellation or failure. Trash browsing,
+restoration and emptying require a working `trash:///` backend such as GVfs.
+
+### Applications, system settings and monitoring
+
+These functions also take the final operation callback:
+
+| Function | Records and behavior |
+|---|---|
+| `hw.desktop.handlers(type)` | `handler` with desktop file `id`, `name` and boolean `default`. Use a MIME type or `x-scheme-handler/SCHEME`. |
+| `hw.desktop.associate(type, id)`, `dissociate(type, id)`, `set_default(type, id)` | Update the user's GIO application associations. |
+| `hw.desktop.open_uri(uri)` | Submit an absolute URI to its registered handler. |
+| `hw.desktop.startup()` | XDG autostart `startup` entries with `id`, `path` and boolean `hidden`, in directory precedence order. |
+| `hw.desktop.enable_startup(id)`, `disable_startup(id)` | Write the user autostart entry with `Hidden` cleared or set. Existing desktop conditions still apply. |
+| `hw.monitor.sample()` | Linux `cpu`, `memory`, `disk`, `network` and `gpu` records. CPU values are cumulative ticks, with `ticks_per_second`. Memory keys follow `/proc/meminfo` in bytes. Disk and network counters include `read_bytes`/`written_bytes` and `rx_bytes`/`tx_bytes`. DRM exposes driver-specific fields such as `gpu_busy_percent` and `mem_info_vram_used` when available. |
+| `hw.monitor.processes()` | `process` with `pid`, `ppid`, `start`, `name`, `state`, `user`, `system`, `threads`, `resident_bytes` and `virtual_bytes`. Time values are ticks. Use `pid` and `start` together for identity. |
+| `hw.printing.printers()`, `set_default(printer)` | CUPS `printer` records with `name`, boolean `default` and available IPP properties; set the user's default destination. |
+| `hw.printing.pause(printer)`, `resume(printer)` | Pause or resume a CUPS queue using IPP. |
+| `hw.printing.jobs()`, `submit(printer, path)`, `cancel(printer, id)` | Active user `job` records, submit a local file for a `submitted` record with `id`, or request cancellation. |
+| `hw.accounts.users()` | AccountsService cached `user` records including `uid`, `locked`, `administrator`, `UserName`, `RealName`, `HomeDirectory`, `IconFile`, `Shell` and `Language` when available. |
+| `hw.accounts.create(user, name)`, `lock(user)`, `unlock(user)` | Create a standard account with a login and display name, returning `created` with its D-Bus `path`, or change account lock status. |
+| `hw.accounts.set_real_name(user, name)`, `set_icon(user, path)` | Update a profile by login name. |
+| `hw.locale.settings()`, `set_language(locale)`, `set_timezone(zone)` | Read `locale` values and `timezone` name or change the system locale and timezone via localed and timedated. `set_language` changes `LANG` while retaining other locale settings. |
+| `hw.process.scopes()` | Hyprworks `scope` records with short `name`, `unit`, `state` and available systemd accounting properties as decimal strings. |
+| `hw.process.limit(name, property, value)`, `stop(name)` | Set a runtime `MemoryMax` in bytes, `TasksMax` or `CPUWeight` (1–10000), or request scope shutdown. Use the short scope name. |
+
+Sample counters at a chosen interval with `hw.timer` and compute rates from
+successive readings using `hw.monotonic()`. System settings follow the service's
+authorization policy and can trigger an interactive authorization prompt.
+
+### Headless Hyprland IPC
+
+These operations work without a GUI. Supply the final callback as above.
+
+- `hw.hyprland.clients()` emits `window` records with `address`, `stable_id`,
+  `class`, `title`, `width`, `height`, `output`, optional `workspace`, and
+  boolean `mapped` and `focused` flags. Use current addresses for commands;
+  addresses can be reused after a window closes.
+- `hw.hyprland.window(address, action, ...)` accepts `"focus"`, `"close"`,
+  `"move", x, y`, `"resize", width, height`, `"fullscreen", boolean` or
+  `"workspace", number`. Coordinates are absolute. Workspace moves leave
+  focus on the current workspace. Completion reports the compositor reply.
+- `hw.hyprland.option(name)` emits `option`; `hw.hyprland.bindings()` emits
+  `binding` for each binding. Scalar fields use the compositor's names such
+  as `option`, `int`, `set`, `key`, `modmask`, `dispatcher` and `arg`.
+  Two-dimensional values expose `x` and `y`.
+  `hw.hyprland.reload()` requests a compositor configuration reload.
+
 ## Surfaces and elements
 
 Surfaces host element descriptions. `set_content` and `replace_children` commit
@@ -26,6 +130,9 @@ compositor to allocate that axis. Titles and application IDs are optional string
 
 Inputs expose `selection_color`, `caret_color`, `caret_width` and
 `placeholder_color`; focus outlines use `focus_color` and `focus_width`.
+`multiline = true` enables wrapping, newline insertion, vertical cursor movement,
+line Home/End and scrolling to keep the caret visible. Ctrl+Home/End moves to
+the document edges. The input limit remains 16 KiB. Passwords are single line.
 Password inputs use `password = true` and a one-character UTF-8 `mask`. Text clips at its bounds;
 `wrap = true` enables wrapping, and `ellipsize = true` enables end ellipsis for
 unwrapped text. Image sources select `path`, `icon` or `data` in that order.
@@ -147,7 +254,7 @@ relationships from the current snapshot.
 
 ### Desktop entries
 
-`hw.desktop_entries():snapshot()` contains `revision` and `entries`.
+`hw.desktop.entries():snapshot()` contains `revision` and `entries`.
 Each entry exposes `startup_wm_class`, the desktop file's `StartupWMClass` value,
 for matching window classes to applications. It preserves the declared spelling
 and is an empty string when absent. Metadata changes update the snapshot revision.
@@ -174,7 +281,7 @@ afterward. A missing reply or helper exit alone is never acknowledgment.
 
 ### Content types
 
-`hw.mime_types(paths, callback)` detects content
+`hw.desktop.mime_types(paths, callback)` detects content
 types asynchronously. The callback receives `(operation, results)` in input order;
 each result contains `path`, `mime`, `uncertain` and `error`.
 
@@ -590,6 +697,7 @@ initiating UID, cancellation capability and optional progress.
 |---|---|
 | `storage:mount(block_id, {filesystem?, options?, interactive?})` | Mount path |
 | `storage:unmount(block_id, interactive?)` | None |
+| `storage:set_label(block_id, label, interactive?)` | None |
 | `storage:unlock(block_id, passphrase, interactive?)` | Cleartext block object path |
 | `storage:lock(block_id, interactive?)` | None |
 | `storage:eject(drive_id, interactive?)` | None |
@@ -887,7 +995,7 @@ implements `AccessDialog`. Their dialogs appear in `snapshot.requests`:
 
 AppChooser options are `last_choice`, `content_type`, `uri`, `filename`,
 `activation_token` (strings) and `modal` (boolean). Resolve IDs against
-`hw.desktop_entries()` entries, including entries with `visible = false`.
+`hw.desktop.entries()` entries, including entries with `visible = false`.
 Portal IDs use the desktop filename stem. `UpdateChoices` replaces the offered
 applications and advances the dialog revision.
 
@@ -1067,7 +1175,7 @@ with a default action and up to three buttons each.
 
 ### Interactive children
 
-`hw.process(argv, options)` starts a child with nonblocking parent-side pipes.
+`hw.process.start(argv, options)` starts a child with nonblocking parent-side pipes.
 `timeout` (0–24 h in milliseconds; zero disables expiry) and
 `output_limit` (0–16 MiB **per captured stream**) are
 required. Exceeding the output limit retains a bounded tail and marks the result
@@ -1076,7 +1184,7 @@ truncated while continuing to drain the child.
 the child's inherited environment, including `PATH`.
 
 ```lua
-local p = assert(hw.process({"cat"}, {timeout = 5000, output_limit = 65536}))
+local p = assert(hw.process.start({"cat"}, {timeout = 5000, output_limit = 65536}))
 p:on_output(function(_, stream, bytes) print(stream, #bytes) end)
 assert(p:write("one\0two") == 7)
 assert(p:close_input())
@@ -1107,7 +1215,10 @@ assert(p:close_input())
     The runtime retains descriptors and reaps on descriptor readiness. Invocation shutdown
    drains background jobs before releasing their input storage and wake descriptor.
 
-Use independent systemd user scopes for desktop applications. Persistent
+`hw.process.scope(name, argv, directory?)` detaches `systemd-run --user --scope`
+for `app-hyprworks-NAME.scope`. Names accept ASCII letters, digits, `_` and `-`
+up to 128 bytes. Success confirms execution of `systemd-run`; check `scopes()`
+for resulting units. The invocation does not reap the application. Persistent
 background work can use a dedicated service entry that owns its child, lock and
 session-bus name. `--no-watch` keeps that invocation running across file edits.
 
@@ -1116,17 +1227,24 @@ seconds for elapsed-time measurements.
 
 ### Clipboard and files
 
-Use `event.seat` from an input callback or a seat ID from `clipboard_snapshot()`.
+`hyprworks-clipboard [--primary] copy|paste|persist|clear|types [MIME]` uses
+ext-data-control on the first seat. `copy` reads stdin; `paste` writes stdout.
+`persist` reads an existing representation and takes ownership of just that
+format. `copy` and `persist` stay in the foreground serving up to 16 MiB until
+replaced. Default MIME is `text/plain;charset=utf-8`; reads also accept plain
+`text/plain`. Use `types` to list offered formats. Omit MIME for `types` and `clear`.
+
+Use `event.seat` from an input callback or a seat ID from `hw.clipboard.snapshot()`.
 Foreground writes require an input serial; background writes use clipboard control.
 
 ```lua
 assert(capture_event.source:encode(function(operation, result)
     assert(result.success, result.error)
-    assert(hw.clipboard_write(seat, {{mime = "image/png", fd = result.fd}}))
+    assert(hw.clipboard.write(seat, {{mime = "image/png", fd = result.fd}}))
     operation:close()
 end))
-local types = assert(hw.clipboard_types(seat))
-assert(hw.clipboard_read(seat, types[1], {file = destination, limit = 32 * 1024 * 1024},
+local types = assert(hw.clipboard.types(seat))
+assert(hw.clipboard.read(seat, types[1], {file = destination, limit = 32 * 1024 * 1024},
     function(count, err) assert(count, err) end))
 ```
 
@@ -1146,18 +1264,18 @@ Errors are delivered as `callback(nil, reason)`.
 
 #### Background clipboard and primary selection
 
-`hw.on_clipboard(callback)` attaches background devices and delivers selection
+`hw.clipboard.on_change(callback)` attaches background devices and delivers selection
 snapshots across the desktop. It reports an error when background clipboard
 control is unavailable. Passing `nil` removes the callback.
 
-`hw.clipboard_snapshot()` returns `seats`. Seats contain `id`,
+`hw.clipboard.snapshot()` returns `seats`. Seats contain `id`,
 `background`, `primary_available`, and `clipboard`/`primary` records with a
 generation `revision`, offered `types` and `sensitive`. Password-manager MIME
 hints mark a selection sensitive; applications must not collect it into history.
 
-- `hw.clipboard_types(seat, true)` queries primary selection.
-- `hw.clipboard_read(seat, mime, {primary = true, limit = ...}, callback)` reads it.
-- `hw.clipboard_write(seat, formats, true)` publishes it.
+- `hw.clipboard.types(seat, true)` queries primary selection.
+- `hw.clipboard.read(seat, mime, {primary = true, limit = ...}, callback)` reads it.
+- `hw.clipboard.write(seat, formats, true)` publishes it.
 
 There is no automatic reading, history or ownership reclamation. Applications
 choose which non-sensitive offers to read, retain and explicitly republish.
@@ -1170,26 +1288,26 @@ or invocation closure.
 
 Surface `on_input` receives `drag_enter`, `drag_motion`, `drag_leave` and `drop`,
 including seat, coordinates and offered `types`. During enter/motion,
-`hw.drag_accept(seat, mime)` accepts copy delivery; pass `nil` to reject.
-During drop, `hw.drag_read(seat, mime, {limit = bytes}, callback)` receives up to
+`hw.clipboard.drag_accept(seat, mime)` accepts copy delivery; pass `nil` to reject.
+During drop, `hw.clipboard.drag_read(seat, mime, {limit = bytes}, callback)` receives up to
 16 MiB and finishes the protocol transaction after successful EOF.
-`hw.drag_start(seat, formats)` starts a copy drag during a pointer/touch press
+`hw.clipboard.drag_start(seat, formats)` starts a copy drag during a pointer/touch press
 callback. Formats use the clipboard representation contract. In-flight sends
 retain their payload after the drag source is retired.
 
-`hw.temp_file(parent)` and `hw.temp_dir(parent)` securely create a private file
-or directory and return its path; the caller removes it. `hw.mkdir(path)`
-creates one directory. `hw.create_file(path, bytes)` and `hw.copy_file(from,
-to, byte_limit)` require a new destination.
-`hw.write_file(path, bytes)` atomically replaces it.
+`hw.fs.temp_file(parent)` and `hw.fs.temp_dir(parent)` securely create a private file
+or directory and return its path; the caller removes it. `hw.fs.mkdir(path)`
+creates one directory. `hw.fs.create(path, bytes)` requires a new destination.
+`hw.fs.write(path, bytes)` atomically replaces it. `hw.fs.read(path, limit)`
+reads a bounded file. `hw.fs.watch(path, callback)` watches for changes.
 
-For existing preferences use `hw.update_file(path, limit, edit)`. It takes
+For existing preferences use `hw.fs.update(path, limit, edit)`. It takes
 an exclusive, nonblocking lock on `path .. ".lock"` **before reading**, passes
 the current bytes to `edit`, and keeps the lock through comparison and atomic
 replacement. Return new bytes to commit, or `nil` to skip. The result is
 `true` for a change, `false` for no change, or `nil, error` on operational
 failure. An error raised by `edit` preserves the original file and releases the lock.
-For a longer session, `local lock <close> = assert(hw.lock_file(lock_path))`
+For a longer session, `local lock <close> = assert(hw.fs.lock(lock_path))`
 holds the lock until scope exit or `lock:close()`. All participants must use
 the same lock path; leave the lock file in place between acquisitions.
 
@@ -1329,11 +1447,11 @@ Release captures when their previews leave the viewport.
 
 ### Images
 
-Image sources support PNG, JPEG, WebP and SVG. `hw.load_image(options, callback)`
+Image sources support PNG, JPEG, WebP and SVG. `hw.media.load_image(options, callback)`
 loads a source independently of a surface:
 
 ```lua
-local operation = assert(hw.load_image({
+local operation = assert(hw.media.load_image({
     path = wallpaper, max_width = 512, max_height = 512,
 }, function(_, result)
     if result.success then preview:set {source = result.source} end
@@ -1364,21 +1482,27 @@ Delivered sources are immutable and provide:
 - `source:encode(callback)` → asynchronous PNG operation returning an owned,
   sealed D-Bus descriptor in `result.fd`.
 
-`hw.png_size(fd)` validates a sealed PNG descriptor and returns its byte count.
-`hw.save_png(fd, path, callback)` retains the descriptor and asynchronously
+`hw.media.png_size(fd)` validates a sealed PNG descriptor and returns its byte count.
+`hw.media.save_png(fd, path, callback)` retains the descriptor and asynchronously
 publishes a new file. `hw.sealed_bytes(bytes)` creates an immutable descriptor;
 `fd:read(limit)` reads a bounded sealed payload.
 
-`hw.compose_images{width = ..., height = ..., layers = {
+`hw.media.compose_images{width = ..., height = ..., layers = {
 {source = image, x = ..., y = ..., width = ..., height = ...}, ...}}`
 composes 1–8 images over black, with scaling and clipping. Dimensions are at most
 8192 per axis and 16 million pixels in total; all sources share the image budget.
 
-`hw.record({path = ..., output = name,
+`hw.media.record({path = ..., output = name,
 max_fps = 30, crop = {x = ..., y = ..., width = ..., height = ...}}, callback)`
 records H.264 video in Matroska. Select an output with `output = name` or a window
 with `window = catalog_id`. Crop is optional and uses captured pixel coordinates.
 Capture dimensions are limited to 4096 per axis, preserving aspect ratio.
+
+Set `microphone` and/or `monitor` to PulseAudio source names. A sink's
+monitor source captures its playback. Two sources mix at equal gain into a
+48 kHz stereo PCM track. Audio and video use the same monotonic clock, with
+latency correction and silence for missing samples. Omit `output` and `window`
+for audio-only Matroska. Recording currently requires a GUI invocation.
 
 PNG and recording operations expose `status()`, `stop()` and `close()`.
 `stop()` finalizes a recording; `close()` cancels and suppresses delivery.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.6.0 LANGUAGES C CXX)
+project(hyprworks VERSION 0.7.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 include(GNUInstallDirs)
@@ -9,27 +9,38 @@ find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 find_package(Cups 2.4 REQUIRED)
 pkg_check_modules(HYPRWORKS_NATIVE REQUIRED IMPORTED_TARGET
+    libarchive gdk-pixbuf-2.0
     json-c>=0.19 libsystemd>=262 wayland-client>=1.26.0
     gio-unix-2.0>=2.90.1 libsecret-1>=0.21.8 libpulse>=17.0 polkit-agent-1>=128 pam>=1.7.1 gpg-error)
 pkg_check_modules(HYPRWORKS_LUA REQUIRED IMPORTED_TARGET
+    libpulse
     lua>=5.5.1 wayland-client>=1.26.0 xkbcommon>=1.13.2
     cairo pangocairo libpng librsvg-2.0 libturbojpeg>=3.0 libwebp fontconfig atspi-2
     libpipewire-0.3>=1.4 libeis-1.0>=1.4 gio-unix-2.0>=2.90.1
     json-c>=0.19 libsystemd>=262 libavcodec libavformat libavutil libswscale)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-unix-2.0>=2.90.1)
+pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(WAYLAND_SCANNER REQUIRED wayland-scanner>=1.26.0)
 pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols>=1.50)
 pkg_get_variable(WAYLAND_SCANNER_EXECUTABLE wayland-scanner wayland_scanner)
 pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
 
-set(SHORTCUT_PROTOCOL "${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-global-shortcuts-v1.xml")
-add_custom_command(OUTPUT hyprland-global-shortcuts-v1-client.h hyprland-global-shortcuts-v1-protocol.c
-    COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" client-header "${SHORTCUT_PROTOCOL}" hyprland-global-shortcuts-v1-client.h
-    COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${SHORTCUT_PROTOCOL}" hyprland-global-shortcuts-v1-protocol.c
-    DEPENDS "${SHORTCUT_PROTOCOL}" VERBATIM)
+function(generate_protocol protocol)
+    get_filename_component(name "${protocol}" NAME_WE)
+    add_custom_command(OUTPUT "${name}-client.h" "${name}-protocol.c"
+        COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" client-header "${protocol}" "${name}-client.h"
+        COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${protocol}" "${name}-protocol.c"
+        DEPENDS "${protocol}" VERBATIM)
+endfunction()
+
+generate_protocol("${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-global-shortcuts-v1.xml")
 add_library(hyprworks SHARED
+    src/native/hyprland/windows.cpp src/native/applications.cpp
+    src/native/system.cpp src/native/printers.cpp src/native/monitor.cpp
+    src/native/archive.cpp src/native/thumbnail.cpp
     src/native/hyprland/workspaces.cpp src/native/hyprland/protocol.cpp src/native/hyprland/shortcuts.cpp
-    src/native/host.cpp src/native/launch.cpp src/native/dbus.cpp src/native/dbusmenu.cpp src/native/mime.cpp
+    src/native/host.cpp src/native/files.cpp src/native/filesystem.cpp src/native/operation.cpp
+    src/native/launch.cpp src/native/dbus.cpp src/native/dbusmenu.cpp src/native/mime.cpp
     src/native/audio.cpp src/native/connectivity.cpp src/native/keyring.cpp src/native/authentication.cpp src/native/desktop.cpp src/native/mpris.cpp
     src/native/notifications.cpp src/native/polkit.cpp src/native/pinentry.cpp src/native/logind.cpp src/native/storage.cpp
     src/native/power_profiles.cpp src/native/brightness.cpp src/native/tray.cpp src/native/upower.cpp
@@ -40,7 +51,7 @@ target_include_directories(hyprworks PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
     PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(hyprworks PRIVATE PkgConfig::HYPRWORKS_NATIVE Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(hyprworks PRIVATE PkgConfig::HYPRWORKS_NATIVE Cups::Cups Threads::Threads ${CMAKE_DL_LIBS})
 file(RELATIVE_PATH HYPRWORKS_HELPER_FROM_LIBRARY "${CMAKE_INSTALL_FULL_LIBDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}")
 target_compile_definitions(hyprworks PRIVATE
     HYPRWORKS_VERSION="${PROJECT_VERSION}"
@@ -90,19 +101,27 @@ set(GUI_PROTOCOLS
     "${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-input-capture-v1.xml")
 foreach(protocol IN LISTS GUI_PROTOCOLS)
     get_filename_component(name "${protocol}" NAME_WE)
-    add_custom_command(OUTPUT "${name}-client.h" "${name}-protocol.c"
-        COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" client-header "${protocol}" "${name}-client.h"
-        COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${protocol}" "${name}-protocol.c"
-        DEPENDS "${protocol}" VERBATIM)
+    generate_protocol("${protocol}")
     list(APPEND GUI_PROTOCOL_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/${name}-protocol.c")
 endforeach()
+add_executable(hyprworks-clipboard src/clipboard.cpp "${CMAKE_CURRENT_BINARY_DIR}/ext-data-control-v1-protocol.c")
+target_include_directories(hyprworks-clipboard PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(hyprworks-clipboard PRIVATE cxx_std_23)
+target_compile_options(hyprworks-clipboard PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+target_link_libraries(hyprworks-clipboard PRIVATE PkgConfig::WAYLAND)
+
 add_library(hyprworks-lua SHARED
-    src/runtime/invocation.cpp src/lua/host.cpp src/lua/hyprland/workspaces.cpp src/lua/hyprland/shortcuts.cpp
+    src/gui/record_audio.cpp
+    src/lua/hyprland/commands.cpp src/lua/system.cpp
+    src/lua/operation.cpp src/lua/filesystem.cpp
+    src/runtime/invocation.cpp src/runtime/signals.cpp src/runtime/event_loop.cpp src/lua/host.cpp src/lua/hyprland/workspaces.cpp src/lua/hyprland/shortcuts.cpp
     src/lua/audio.cpp src/lua/connectivity.cpp src/lua/keyring.cpp src/lua/dbus.cpp src/lua/desktop.cpp src/lua/mpris.cpp
     src/lua/notifications.cpp src/lua/polkit.cpp src/lua/pinentry.cpp src/lua/logind.cpp src/lua/storage.cpp
     src/lua/power_profiles.cpp src/lua/brightness.cpp src/lua/tray.cpp src/lua/upower.cpp
     src/gui/gui.cpp src/gui/surface.cpp src/gui/session_lock.cpp src/gui/idle.cpp src/gui/displays.cpp src/gui/input.cpp src/gui/render.cpp src/gui/images.cpp
-    src/gui/icons.cpp src/gui/windows.cpp src/gui/media.cpp src/gui/portal.cpp src/gui/portal_clipboard.cpp src/gui/portal_remote.cpp src/gui/printing.cpp src/gui/screenshots.cpp src/gui/accessibility.cpp
+    src/gui/icons.cpp src/gui/windows.cpp src/gui/media.cpp src/gui/image_lua.cpp
+    src/gui/portal.cpp src/gui/portal_lua.cpp src/gui/portal_dialog.cpp src/gui/portal_stream.cpp
+    src/gui/portal_clipboard.cpp src/gui/portal_remote.cpp src/gui/printing.cpp src/gui/screenshots.cpp src/gui/accessibility.cpp
     ${GUI_PROTOCOL_SOURCES})
 add_library(hyprworks::lua ALIAS hyprworks-lua)
 target_link_libraries(hyprworks-lua PUBLIC hyprworks::hyprworks
@@ -127,7 +146,7 @@ set_target_properties(hyprworks-cli PROPERTIES OUTPUT_NAME hyprworks INSTALL_RPA
 
 install(TARGETS hyprworks hyprworks-lua EXPORT hyprworks-targets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-install(TARGETS hyprworks-cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(TARGETS hyprworks-cli hyprworks-clipboard RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(TARGETS hyprworks-launch hyprworks-print RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
 install(FILES share/hyprworks.portal DESTINATION "${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals")
 install(FILES share/hyprworks.pam DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}/pam.d" RENAME hyprworks)

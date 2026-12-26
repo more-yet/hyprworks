@@ -67,6 +67,7 @@ struct Connection::State {
     std::shared_ptr<const Snapshot> published;
     std::map<std::string, std::uint64_t> identities;
     std::vector<std::unique_ptr<Action>> actions;
+    std::vector<Result> cancelled;
     std::exception_ptr failure;
     std::optional<Clock::time_point> refresh_at;
     std::uint64_t generation = 0, next_id = 0, epoch = 0, read_epoch = 0;
@@ -327,20 +328,21 @@ struct Connection::State {
         return *found;
     }
     std::uint64_t submit(const std::string& path, const char* interface, const char* method,
-        bool interactive, char output = 0, std::optional<std::string_view> passphrase = {}, const MountOptions* mount = nullptr) {
+        bool interactive, char output = 0, std::optional<std::string_view> argument = {}, const MountOptions* mount = nullptr) {
         if (actions.size() == operation_limit) throw std::runtime_error("storage operation limit reached (16)");
         actions.reserve(operation_limit);
+        cancelled.reserve(operation_limit);
         auto action = std::make_unique<Action>(*this);
         action->result.id = allocate();
         action->output = output;
         auto message = dbus::method(bus, data.owner.c_str(), path.c_str(), interface, method);
         check(sd_bus_message_set_allow_interactive_authorization(message.get(), interactive));
-        if (passphrase) {
-            valid_text(*passphrase);
-            check(sd_bus_message_sensitive(message.get()));
-            std::string copy(*passphrase);
+        if (argument) {
+            valid_text(*argument);
+            if (interface == encrypted_interface) check(sd_bus_message_sensitive(message.get()));
+            std::string copy(*argument);
             const int result = sd_bus_message_append(message.get(), "s", copy.c_str());
-            explicit_bzero(copy.data(), copy.size());
+            if (interface == encrypted_interface) explicit_bzero(copy.data(), copy.size());
             check(result);
         }
         check(sd_bus_message_open_container(message.get(), 'a', "{sv}"));
@@ -370,8 +372,8 @@ std::shared_ptr<const Snapshot> Connection::snapshot() const noexcept { return s
 
 std::vector<Result> Connection::stop() noexcept {
     auto& state = *state_;
-    std::vector<Result> results;
-    results.reserve(state.actions.size());
+    auto results = std::move(state.cancelled);
+    state.cancelled.clear();
     for (auto& action : state.actions) {
         if (!action->complete) {
             action->result.outcome = ActionOutcome::cancelled;
@@ -476,6 +478,13 @@ std::expected<std::uint64_t, std::string> Connection::unmount(std::uint64_t id, 
         const auto& block = state_->object(state_->data.blocks, id);
         if (!block.filesystem) throw std::runtime_error("block has no filesystem");
         return state_->submit(block.path, filesystem_interface, "Unmount", interactive);
+    });
+}
+std::expected<std::uint64_t, std::string> Connection::set_label(std::uint64_t id, std::string_view label, bool interactive) {
+    return attempt([&] {
+        const auto& block = state_->object(state_->data.blocks, id);
+        if (!block.filesystem) throw std::runtime_error("block has no filesystem");
+        return state_->submit(block.path, filesystem_interface, "SetLabel", interactive, 0, label);
     });
 }
 std::expected<std::uint64_t, std::string> Connection::unlock(std::uint64_t id, std::string_view passphrase, bool interactive) {

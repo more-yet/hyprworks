@@ -2,7 +2,8 @@
 #include "ext-data-control-v1-client.h"
 
 #include "images.hpp"
-#include <hyprworks/host.hpp>
+#include "../runtime/context.hpp"
+#include "../runtime/wait.hpp"
 #include "windows.hpp"
 #include <lua.hpp>
 #include <array>
@@ -44,8 +45,6 @@ inline constexpr std::size_t max_text = 16384, max_content = 1024 * 1024;
 inline constexpr std::size_t regular_surface_limit = 32, lock_surface_limit = 128;
 struct Handle { std::uint64_t surface, revision; int element; };
 
-struct InvocationState;
-struct WaitSet;
 struct Gui;
 
 struct Box {
@@ -299,7 +298,7 @@ struct Clipboard {
 };
 
 struct Gui {
-    InvocationState& owner;
+    RuntimeContext& owner;
     wl_display* display = nullptr;
     wl_registry* registry = nullptr;
     wl_compositor* compositor = nullptr;
@@ -368,11 +367,11 @@ struct Gui {
     std::uint64_t event_surface = 0;
     bool event_press = false;
     Images images;
-    explicit Gui(InvocationState& state);
+    explicit Gui(RuntimeContext& state);
     ~Gui();
 };
 
-bool start_gui(InvocationState& state);
+bool start_gui(RuntimeContext& state);
 void open_gui(lua_State* lua);
 void prepare_gui(Gui& gui, WaitSet& wait);
 void read_gui(Gui& gui, const WaitSet& wait);

@@ -1,4 +1,4 @@
-#include "../runtime/invocation.hpp"
+#include "../lua/dispatch.hpp"
 #include "gui.hpp"
 #include "session_lock.hpp"
 
@@ -33,7 +33,7 @@ const ext_session_lock_v1_listener lock_listener{
 
 SessionLock& handle(lua_State* lua, bool allow_closed = false) {
     auto& lock = **static_cast<SessionLock**>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) throw std::runtime_error("invocation is shutting down");
+    if (context(lua).closing) throw std::runtime_error("invocation is shutting down");
     if (lock.closed && !allow_closed) throw std::runtime_error("session lock is closed");
     return lock;
 }

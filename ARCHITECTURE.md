@@ -10,15 +10,16 @@ resource lifetimes and asynchronous work.
 |---|---|
 | `include/hyprworks/` | Public C++ interfaces and value types |
 | `src/native/` | OS services, protocol connections, processes and files |
-| `src/native/hyprland/` | Workspace IPC and global shortcuts |
+| `src/native/hyprland/` | Workspace and window IPC, snapshot parsing and global shortcuts |
 | `src/lua/` | Lua argument conversion, handles and callback delivery |
 | `src/gui/` | Wayland, scenes, rendering, input, capture and portals |
 | `src/runtime/` | Invocation, event loop, reload and shutdown |
 | `src/runner.cpp` | Command-line entry point |
+| `src/clipboard.cpp` | Standalone Wayland selection owner and client |
 | `protocols/` | Compositor protocol definitions |
 | `share/` | Portal metadata and PAM service |
 
-CMake builds `libhyprworks`, `libhyprworks-lua`, the `hyprworks` executable and
+CMake builds `libhyprworks`, `libhyprworks-lua`, `hyprworks`, `hyprworks-clipboard` and
 the private `hyprworks-launch` and `hyprworks-print` helpers. The native library is independent of Lua.
 All integrations and dependencies are part of the build. The exported CMake
 targets are `hyprworks::hyprworks` and `hyprworks::lua`.
@@ -30,6 +31,13 @@ loop polls readiness, advances protocols, delivers callbacks and renders dirty
 surfaces on one thread. Poll generations prevent retired resources from consuming
 stale readiness.
 
+`RuntimeContext` holds the Lua state, GUI, signal and wake descriptors, reload
+watch and shutdown state. `InvocationState` adds the event loop and service
+bindings. GUI code and callback dispatch use only `RuntimeContext`. Feature
+headers in `src/lua` define their binding state, and only the runtime integration
+units include `services.hpp`. The event loop owns descriptor ordering, callback
+order and shutdown.
+
 Native connections expose `prepare_wait()` and `dispatch()`. Lua bindings retain
 their handles and translate native state into snapshots, events and action
 results. Results and bounded event queues remain owned until callback admission
@@ -37,10 +45,16 @@ or retirement. Retained payloads schedule delivery only when a callback exists.
 Callbacks recheck handle identity after Lua allocation because finalizers can
 close resources.
 
-Service and compositor operations complete, cancel or retire with their owner.
-There are no runtime watchdogs for authentication, synchronization, interaction,
-transfer or recording duration. D-Bus method calls explicitly use an infinite
-library timeout; destination-owner changes retire pending calls.
+Long-lived service connections retire pending calls on destination-owner changes.
+For finite file, desktop, monitoring and administration operations, Lua validates
+arguments and reserves a slot before `Operation` starts a worker. The worker
+owns the work function and emits a terminal record on completion or failure.
+A full queue blocks its producer. An empty-to-nonempty
+transition and worker exit wake the invocation through eventfd. Cancellation
+retires the Lua references, clears queued records and wakes the producer. Jobs
+occupy a slot until the worker exits. Blocking system calls can delay shutdown.
+One-shot Hyprland requests have a five-second deadline, and administrative
+GDBus calls allow two minutes for authorization and completion.
 Protocol-requested expiry, explicit child-process timeouts, temporary-file/token
 retention, coalescing, frame pacing, keyboard repeat and idle timers retain their
 distinct timing semantics.
@@ -68,11 +82,17 @@ scene identities, focus and actions, with password contents kept private.
 
 Images are immutable shared sources. A decode thread handles PNG, JPEG, WebP,
 SVG and icon-theme resolution. Capture protocols produce image sources used for
-previews, screenshots, recording and PipeWire streams. FFmpeg encoding, image
-publication run in bounded background jobs. CUPS runs in a private child process;
+previews, screenshots, recording and PipeWire streams. The capture and recording
+bindings use the same image userdata conversion. FFmpeg encoding and image
+publication run in bounded background jobs. Recording uses a monotonic time
+origin for video and latency-adjusted PulseAudio samples. The mixer keeps two
+seconds of stereo samples and delays publication by 120 ms for input skew.
+Portal printing runs CUPS in a private child process;
 the print worker polls its descriptors and a cancellation event. Cancellation
 terminates the helper instead of waiting on blocking CUPS calls. CUPS owns printer
-discovery and transport timing. File output retains atomic publication.
+discovery and transport timing. Direct printer operations run in worker threads
+and cancellation cannot interrupt an in-flight CUPS call. File output retains
+atomic publication.
 
 ## Service boundaries
 
@@ -95,6 +115,12 @@ blocking library work does not hold the invocation thread. The parent tracks the
 helper through a pidfd; a shared reaper owns child cleanup. A launch result reports
 submission, while the application owns its subsequent lifetime.
 Both private helpers exit when their parent dies.
+
+Managed child processes stay tracked while draining. Independent scope launches
+execute `systemd-run --user --scope` without a shell. The user manager owns
+the resulting scope and accepts resource changes over D-Bus.
+The standalone clipboard client links only the Wayland client library and
+uses ext-data-control. Its foreground process owns the offered bytes.
 
 ## Secrets and authentication
 
@@ -151,6 +177,11 @@ The backend exports standard D-Bus interfaces and accepts calls from the current
 portal frontend owner. Lua receives request snapshots and submits decisions using
 request identities and revisions. Frontend replacement retires its requests,
 sessions, inhibitors, notifications and prepared operations.
+
+`portal.cpp` manages the frontend connection and session lifetimes.
+`portal_lua.cpp` converts Lua requests, decisions and snapshots.
+`portal_dialog.cpp` validates dialog data and completes asynchronous jobs.
+`portal_stream.cpp` owns the PipeWire connection, buffer budget and frame pacing.
 
 ScreenCast connects capture sources to PipeWire. Restoration stores monitor
 names and application identities for a fresh Lua decision. RemoteDesktop uses

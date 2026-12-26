@@ -1,4 +1,7 @@
-#include "../runtime/invocation.hpp"
+#include "desktop.hpp"
+#include "operation.hpp"
+#include "../native/applications.hpp"
+#include "callback.hpp"
 
 #include <utility>
 
@@ -42,7 +45,8 @@ int desktop_open(lua_State* lua) {
     auto& state = invocation(lua);
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
     if (!state.desktop) {
-        auto& binding = state.desktop.emplace();
+        state.desktop = std::make_unique<DesktopBinding>();
+        auto& binding = *state.desktop;
         const auto result = binding.entries.start();
         if (!result) {
             state.desktop.reset();
@@ -115,7 +119,7 @@ int desktop_refresh(lua_State* lua) {
 
 int desktop_restart(lua_State* lua) {
     auto& binding = desktop_handle(lua, true);
-    if (!binding.results.empty()) return operation_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
+    if (binding.result) return operation_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
     const auto result = binding.entries.start();
     binding.closed = false; ++binding.generation;
     binding.status_pending = true; binding.change_pending = result.has_value();
@@ -125,8 +129,7 @@ int desktop_restart(lua_State* lua) {
 int desktop_close(lua_State* lua) {
     auto& binding = desktop_handle(lua, true);
     auto result = binding.entries.stop();
-    if (!binding.results.empty()) result = std::move(binding.results.front());
-    binding.results.clear();
+    if (binding.result) result = std::exchange(binding.result, {});
     binding.closed = true; ++binding.generation; binding.status_pending = binding.change_pending = false;
     unref(lua, binding.on_status);
     unref(lua, binding.on_change);
@@ -153,7 +156,7 @@ int desktop_launch(lua_State* lua) {
         }
     }
     auto& binding = desktop_handle(lua);
-    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
+    if (binding.result) return request_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
     return request_result(lua, binding.entries.launch(id, std::span(uris).first(count), action, token));
 }
 
@@ -195,6 +198,16 @@ int dispatch_mime(lua_State* lua, InvocationState& state) {
 }
 
 void register_desktop(lua_State* lua) {
+    const luaL_Reg apps[] = {
+        {"handlers", operation_call<one_argument<desktop::handlers>>},
+        {"associate", operation_call<two_arguments<desktop::associate>>},
+        {"dissociate", operation_call<two_arguments<desktop::dissociate>>},
+        {"set_default", operation_call<two_arguments<desktop::set_default>>},
+        {"open_uri", operation_call<one_argument<desktop::open_uri>>},
+        {"startup", operation_call<query<desktop::startup>>},
+        {"enable_startup", operation_call<one_argument<desktop::enable_startup>>},
+        {"disable_startup", operation_call<one_argument<desktop::disable_startup>>}, {nullptr, nullptr}};
+    luaL_newlib(lua, apps);
     luaL_newmetatable(lua, mime_type);
     const luaL_Reg mime_methods[] = {{"close", guarded<mime_close>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, mime_methods, 0);
@@ -211,7 +224,8 @@ void register_desktop(lua_State* lua) {
     luaL_setfuncs(lua, desktop_methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
     lua_pushcfunction(lua, guarded<desktop_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks desktop entries"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
-    lua_pushcfunction(lua, guarded<desktop_open>); lua_setfield(lua, -2, "desktop_entries");
+    lua_pushcfunction(lua, guarded<desktop_open>); lua_setfield(lua, -2, "entries");
+    lua_setfield(lua, -2, "desktop");
 }
 
 }

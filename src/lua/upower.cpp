@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "upower.hpp"
+#include "callback.hpp"
 
 #include <utility>
 
@@ -16,15 +17,7 @@ PowerBinding& power_handle(lua_State* lua, bool allow_closed = false) {
 }
 
 int power_open(lua_State* lua) {
-    auto& state = invocation(lua);
-    if (state.closing)
-        return luaL_error(lua, "invocation is shutting down");
-    if (!state.power) {
-        state.power.emplace();
-        const auto started = state.power->connection.start();
-        state.power->status_pending = !started;
-    }
-    return retain_handle(lua, *state.power, power_metatable);
+    return open_observer(lua, invocation(lua).power, power_metatable);
 }
 
 void push_device(lua_State* lua, const upower::Device& device) {

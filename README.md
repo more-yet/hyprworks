@@ -9,12 +9,14 @@ connections to the operating system.
 ## Features
 
 - Windows, panels, popups, text, images, controls, scrolling and accessibility.
-- Workspace/window observers, global shortcuts, previews and focus control.
+- Workspace and window control, global shortcuts, previews and Hyprland inspection.
 - Audio, networking, Bluetooth, power, brightness, displays and removable storage.
 - PAM session locking, idle notifications and output power control.
 - Notifications, tray menus, media controls, application launching, secrets, Polkit and GnuPG pinentry.
-- Screenshots, recording, PipeWire sharing, remote input and portal dialogs.
-- Timers, processes, files, watches and D-Bus clients and services.
+- Screenshots, mixed audio and video recording, PipeWire sharing, remote input and portal dialogs.
+- Asynchronous file operations, trash, ZIP creation, archive extraction and thumbnails.
+- Monitoring, systemd application scopes, startup entries, printing, account and locale settings.
+- Timers, processes, watches, clipboard transfers and D-Bus clients and services.
 
 ## Install
 
@@ -24,7 +26,7 @@ session. All build dependencies are required:
 - A C++23 compiler, CMake 4.5+, Ninja and pkg-config.
 - Lua, json-c, libsystemd, GIO, libsecret, libpulse, polkit-agent, PAM and libgpg-error.
 - Wayland client, scanner and protocols; xkbcommon.
-- Cairo, Pango, Fontconfig, libpng, librsvg, libturbojpeg and libwebp.
+- Cairo, Pango, Fontconfig, libpng, librsvg, libturbojpeg, libwebp, GdkPixbuf and libarchive.
 - AT-SPI2, PipeWire, libeis, FFmpeg with libx264 encoding, and CUPS.
 
 [CMakeLists.txt](CMakeLists.txt) specifies minimum versions.
@@ -36,9 +38,15 @@ cmake --build build
 sudo cmake --install build
 ```
 
-The installation provides `hyprworks`, C++ libraries and headers, portal metadata,
+The installation provides `hyprworks`, `hyprworks-clipboard`, C++ libraries and headers, portal metadata,
 and the `hyprworks` PAM service.
 Packagers can stage installation with `DESTDIR`.
+
+Version 0.7.0 changes the Lua API. Files, processes, desktop integration, clipboard
+and recording use `hw.fs`, `hw.process`, `hw.desktop`, `hw.clipboard` and
+`hw.media`. See the [API guide](API.md) for current names and operation lifetimes.
+Trash browsing requires the GVfs trash backend. User profiles use AccountsService,
+and audio recording accepts PulseAudio sources, including PipeWire-Pulse sources.
 
 ## Create an application
 

@@ -102,7 +102,6 @@ public:
 private:
     int fd_ = -1;
 };
-std::expected<void, std::string> copy_file(const std::string& source, const std::string& destination, std::size_t limit);
 
 class AtomicFileWriter {
 public:
@@ -111,7 +110,7 @@ public:
     AtomicFileWriter(const AtomicFileWriter&) = delete;
     AtomicFileWriter& operator=(const AtomicFileWriter&) = delete;
     void append(std::string_view bytes);
-    void commit(bool replace);
+    void commit(bool replace, std::optional<unsigned> mode = {});
 private:
     int parent_ = -1, fd_ = -1;
     std::string destination_, temporary_;

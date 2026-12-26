@@ -1,4 +1,6 @@
-#include "../runtime/invocation.hpp"
+#include "dbus.hpp"
+#include "callback.hpp"
+#include "dbus_value.hpp"
 #include "../native/dbus_body.hpp"
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -454,8 +456,8 @@ void BusBinding::retain(dbus::Update update) {
         std::erase_if(events, [&](const auto& event) { return event.kind == dbus::EventKind::method && event.id == retired.id; });
     if (update.events.size() > 256 - events.size()) throw std::length_error("D-Bus event queue exceeds 256 entries");
     std::size_t bytes = 0, descriptors = 0;
-    for (const auto* batch : {&events, &update.events})
-        for (const auto& event : *batch) dbus::count_resources(event, bytes, descriptors);
+    for (const auto& event : events) dbus::count_resources(event, bytes, descriptors);
+    for (const auto& event : update.events) dbus::count_resources(event, bytes, descriptors);
     for (auto& event : update.events) events.push_back(std::move(event));
 }
 

@@ -247,8 +247,11 @@ Update Connection::dispatch(const WaitSet& ready) {
         }
         state.results = std::move(results); state.status = {dbus::Phase::failed, error.what()};
     }
-    auto results = std::exchange(state.results, {});
-    state.results.reserve(operation_limit);
+    decltype(state.results) results;
+    if (!state.results.empty()) {
+        results.reserve(operation_limit);
+        results.swap(state.results);
+    }
     return {before != state.status, revision != (state.published ? state.published->revision : 0), std::move(results)};
 }
 

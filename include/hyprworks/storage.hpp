@@ -77,6 +77,7 @@ public:
     Update dispatch(const WaitSet& ready);
     std::expected<std::uint64_t, std::string> mount(std::uint64_t block, const MountOptions& options = {});
     std::expected<std::uint64_t, std::string> unmount(std::uint64_t block, bool interactive = false);
+    std::expected<std::uint64_t, std::string> set_label(std::uint64_t block, std::string_view label, bool interactive = false);
     std::expected<std::uint64_t, std::string> unlock(std::uint64_t block, std::string_view passphrase, bool interactive = false);
     std::expected<std::uint64_t, std::string> lock(std::uint64_t block, bool interactive = false);
     std::expected<std::uint64_t, std::string> eject(std::uint64_t drive, bool interactive = false);

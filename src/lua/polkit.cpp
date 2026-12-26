@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "polkit.hpp"
+#include "callback.hpp"
 #include <climits>
 
 namespace hyprworks::lua {
@@ -27,7 +28,8 @@ int open(lua_State* lua) {
             return 0;
         }, 0, 0, 1) < 0) return -1;
         if (state.polkit) throw std::runtime_error("Polkit agent opened while parsing options");
-        auto& binding = state.polkit.emplace();
+        state.polkit = std::make_unique<PolkitBinding>();
+        auto& binding = *state.polkit;
         binding.options = std::move(options);
         const auto result = binding.agent.start(binding.options);
         if (!result) {

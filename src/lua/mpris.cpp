@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "mpris.hpp"
+#include "callback.hpp"
 
 #include <utility>
 
@@ -15,14 +16,7 @@ MediaBinding& media_handle(lua_State* lua, bool allow_closed = false) {
 }
 
 int media_open(lua_State* lua) {
-    auto& state = invocation(lua);
-    if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    if (!state.media) {
-        state.media.emplace();
-        const auto started = state.media->connection.start();
-        state.media->status_pending = !started;
-    }
-    return retain_handle(lua, *state.media, media_metatable);
+    return open_observer(lua, invocation(lua).media, media_metatable);
 }
 
 int media_snapshot(lua_State* lua) {

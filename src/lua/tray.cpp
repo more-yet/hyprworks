@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "tray.hpp"
+#include "callback.hpp"
 
 #include <utility>
 
@@ -30,7 +31,7 @@ int tray_open(lua_State* lua) {
         own = boolean_field(lua, 1, "own_watcher", false);
     }
     if (!state.tray) {
-        state.tray.emplace(); state.tray->own_watcher = own;
+        state.tray = std::make_unique<TrayBinding>(); state.tray->own_watcher = own;
         const auto started = state.tray->connection.start(own); state.tray->status_pending = !started;
     }
     return retain_handle(lua, *state.tray, tray_metatable);
@@ -298,7 +299,7 @@ int menu_event(lua_State* lua) {
 
 int dispatch_menu(lua_State* lua, MenuBinding& binding) {
     const auto generation = binding.generation;
-    if (deliver_observer(lua, binding, push_action_result) < 0) return -1;
+    if (deliver_action(lua, binding) < 0) return -1;
     while (binding.on_activation >= 0 && !binding.activations.empty()) {
         const auto activation = binding.activations.front();
         const int status = dispatch_callback(lua, binding, binding.on_activation, generation, [&](lua_State* lua) {

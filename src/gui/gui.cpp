@@ -1,4 +1,4 @@
-#include "../runtime/invocation.hpp"
+#include "../lua/dispatch.hpp"
 #include "gui.hpp"
 #include "accessibility.hpp"
 #include "media.hpp"
@@ -120,11 +120,7 @@ const wl_registry_listener registry_listener{
             if (bind(gui.idle_inhibit_manager, zwp_idle_inhibit_manager_v1_interface, 1)) gui.idle_inhibit_manager_name = name;
             if (bind(gui.input_capture_manager, hyprland_input_capture_manager_v1_interface, 2)) {
                 gui.input_capture_manager_name = name;
-                if (gui.portal && !gui.portal->handle->closed) {
-                    const auto updated = gui.portal->bus.set_property("/org/freedesktop/portal/desktop",
-                        "org.freedesktop.impl.portal.InputCapture", "SupportedCapabilities", {"u", std::uint64_t{3}});
-                    if (!updated) gui.error = "cannot publish input capture capabilities";
-                }
+                if (gui.portal) gui.portal->input_capture_changed(true);
             }
             bind_captures(gui, registry, name, interface);
             bind_displays(gui, registry, name, interface, version);
@@ -157,21 +153,16 @@ const wl_registry_listener registry_listener{
     },
     .global_remove = [](void* data, wl_registry*, std::uint32_t name) {
         auto& gui = *static_cast<Gui*>(data);
-        if (name == gui.virtual_keyboard_name || name == gui.virtual_pointer_name) {
-            if (gui.portal) for (auto& session : gui.portal->sessions)
-                if (session.remote) session.remote->failed = true;
-            if (name == gui.virtual_keyboard_name) {
-                zwp_virtual_keyboard_manager_v1_destroy(std::exchange(gui.virtual_keyboard, nullptr));
-                gui.virtual_keyboard_name = 0;
-            }
-            if (name == gui.virtual_pointer_name) {
-                zwlr_virtual_pointer_manager_v1_destroy(std::exchange(gui.virtual_pointer, nullptr));
-                gui.virtual_pointer_name = 0;
-            }
+        if (gui.portal) gui.portal->global_removed(name);
+        if (name == gui.virtual_keyboard_name) {
+            zwp_virtual_keyboard_manager_v1_destroy(std::exchange(gui.virtual_keyboard, nullptr));
+            gui.virtual_keyboard_name = 0;
+        }
+        if (name == gui.virtual_pointer_name) {
+            zwlr_virtual_pointer_manager_v1_destroy(std::exchange(gui.virtual_pointer, nullptr));
+            gui.virtual_pointer_name = 0;
         }
         if (name == gui.data_control_name) {
-            if (gui.portal) for (auto& session : gui.portal->sessions)
-                if (session.clipboard) session.clipboard->failed = true;
             ext_data_control_manager_v1_destroy(std::exchange(gui.data_control, nullptr));
             gui.data_control_name = 0;
         }
@@ -189,15 +180,8 @@ const wl_registry_listener registry_listener{
             gui.lock_manager_name = 0;
         }
         if (name == gui.input_capture_manager_name) {
-            if (gui.portal) for (std::size_t i = gui.portal->sessions.size(); i-- > 0;)
-                if (gui.portal->sessions[i].kind == PortalSession::Kind::input) gui.portal->close_session(i);
             hyprland_input_capture_manager_v1_destroy(gui.input_capture_manager);
             gui.input_capture_manager = nullptr; gui.input_capture_manager_name = 0;
-            if (gui.portal && !gui.portal->handle->closed) {
-                const auto updated = gui.portal->bus.set_property("/org/freedesktop/portal/desktop",
-                    "org.freedesktop.impl.portal.InputCapture", "SupportedCapabilities", {"u", std::uint64_t{0}});
-                if (!updated) gui.error = "cannot publish input capture capabilities";
-            }
         }
         remove_capture_global(gui, name);
         remove_display_global(gui, name);
@@ -214,10 +198,6 @@ const wl_registry_listener registry_listener{
         std::erase_if(gui.seats, [&](auto& seat) {
             if (seat->id != name) return false;
             remove_idle_seat(gui, name);
-            if (gui.portal) for (auto& session : gui.portal->sessions)
-                if (session.remote && session.remote->seat == name) session.remote->failed = true;
-            if (gui.portal) for (auto& session : gui.portal->sessions)
-                if (session.clipboard && session.clipboard->seat == name) session.clipboard->failed = true;
             for (auto& surface : gui.surfaces)
                 if (surface && surface->popup_grab_seat == name) request_surface_close(*surface, "seat_removed");
             enqueue(*seat, {.type = Input::Type::blur, .surface = seat->keyboard_surface});
@@ -333,9 +313,9 @@ int on_outputs(lua_State* lua) {
 
 }
 
-Gui::Gui(InvocationState& state) : owner(state), displays(std::make_unique<Displays>(*this)) {}
+Gui::Gui(RuntimeContext& state) : owner(state), displays(std::make_unique<Displays>(*this)) {}
 
-bool start_gui(InvocationState& state) {
+bool start_gui(RuntimeContext& state) {
     state.gui = std::make_unique<Gui>(state);
     auto& gui = *state.gui;
     gui.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -438,11 +418,7 @@ void begin_gui_shutdown(Gui& gui) {
 bool advance_gui_shutdown(Gui& gui) {
     bool ready = gui.images.stopped.load(std::memory_order_acquire);
     for (auto& binding : gui.media) if (binding) ready &= binding->job.done.load(std::memory_order_acquire);
-    if (gui.portal) {
-        auto& portal = *gui.portal;
-        for (auto& job : portal.print_jobs) ready &= job->done.load(std::memory_order_acquire);
-        for (auto& job : portal.screenshots.jobs) ready &= job->done.load(std::memory_order_acquire);
-    }
+    if (gui.portal) ready &= gui.portal->stopped();
     return ready;
 }
 

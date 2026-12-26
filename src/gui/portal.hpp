@@ -10,7 +10,6 @@
 #include <hyprworks/hyprland/shortcuts.hpp>
 #include <hyprworks/logind.hpp>
 #include "hyprland-input-capture-v1-client.h"
-#include <pipewire/pipewire.h>
 #include <array>
 #include <atomic>
 #include <memory>
@@ -24,14 +23,15 @@ namespace hyprworks::lua {
 
 struct Gui;
 struct WaitSet;
-struct Image;
+struct PortalStream;
+struct PortalPipeWire;
 struct Portal;
 
 struct PortalHandle {
     Portal* portal = nullptr;
     int handle = -2, on_change = -2;
     std::uint64_t generation = 0;
-    bool closed = false, pending = true;
+    bool closed = false;
 };
 
 struct PortalSource {
@@ -39,25 +39,6 @@ struct PortalSource {
     std::uint32_t type = 0, output = 0;
     int x = 0, y = 0, width = 0, height = 0;
     bool operator==(const PortalSource&) const = default;
-};
-
-struct PortalStream {
-    Portal& owner;
-    std::uint32_t type;
-    int x, y, width, height;
-    Capture capture;
-    std::shared_ptr<Image> image;
-    pw_stream* stream = nullptr;
-    spa_hook listener{};
-    pw_stream_state state = PW_STREAM_STATE_UNCONNECTED;
-    std::uint32_t format_width = 0, format_height = 0, sequence = 0;
-    std::uint64_t serial = 0;
-    std::size_t reserved = 0;
-    std::optional<dbus::Clock::time_point> next_process;
-    bool failed = false;
-    PortalStream(Portal& owner, const PortalSource& source, bool cursor);
-    ~PortalStream();
-    void publish(std::shared_ptr<Image> image);
 };
 
 struct PortalSession {
@@ -92,9 +73,8 @@ struct PortalInput {
     int fd = -1;
     std::uint64_t connect_request = 0;
     std::optional<std::uint32_t> activation;
-    std::uint32_t capabilities = 0;
     bool enabled = false, connected = false;
-    PortalInput(Portal& owner, std::string path, std::uint32_t capabilities);
+    PortalInput(Portal& owner, std::string path);
     ~PortalInput();
 };
 
@@ -132,10 +112,9 @@ struct PortalAppearance {
     dbus::Body values() const;
 };
 
-struct PortalLockdown {
-    bool printing, save_to_disk, application_handlers, location, camera, microphone, sound_output;
-    std::array<bool, 7> values() const;
-};
+inline constexpr std::array lockdown_keys{"disable-printing", "disable-save-to-disk", "disable-application-handlers",
+    "disable-location", "disable-camera", "disable-microphone", "disable-sound-output"};
+using PortalLockdown = std::array<bool, lockdown_keys.size()>;
 
 struct PortalChoice {
     struct Option { std::string id, label; };
@@ -202,11 +181,12 @@ struct PortalDialog {
 };
 
 struct Portal {
+    static constexpr char backend[] = "org.freedesktop.impl.portal.desktop.hyprworks";
     Gui& gui;
     std::shared_ptr<PortalHandle> handle = std::make_shared<PortalHandle>();
     dbus::Connection bus;
     dbus::WaitSet bus_wait;
-    std::size_t bus_offset = 0, stream_bytes = 0;
+    std::size_t bus_offset = 0;
     std::string frontend;
     std::uint64_t frontend_query = 0, next_token = 0, revision = 0;
     std::uint32_t types = 0, available_devices = 0;
@@ -217,7 +197,8 @@ struct Portal {
     std::vector<Zone> zones;
     std::uint32_t zone_set = 1;
     int fps = 30;
-    bool changed = true, name_requested = false, pipewire_failed = false;
+    bool changed = true, name_requested = false;
+    std::unique_ptr<PortalPipeWire> pipewire;
     std::vector<PortalSource> sources;
     std::vector<PortalSession> sessions;
     std::vector<PortalDialog> dialogs;
@@ -246,20 +227,22 @@ struct Portal {
     bool monitor_dirty = false, screen_locked = false;
     std::uint32_t session_state = 1;
     PortalAppearance appearance;
-    PortalLockdown restrictions;
+    PortalLockdown restrictions{};
     unsigned appearance_changed = 0;
     std::uint64_t background_revision = 0;
     WindowCatalog::Phase background_phase = WindowCatalog::Phase::stopped;
-    pw_loop* loop = nullptr;
-    pw_context* context = nullptr;
-    pw_core* core = nullptr;
-    spa_hook core_listener{};
     Portal(Gui& gui, int fps, std::string screenshot_directory, PortalAppearance appearance, PortalLockdown restrictions);
     ~Portal();
     void stop();
     bool stopped() const;
+    void input_capture_changed(bool available);
+    void global_removed(std::uint32_t name);
     void connect_pipewire();
     void close_session(std::size_t index, std::uint32_t response = 2, std::string_view error = {});
+    void request_selection(PortalSession& session, const dbus::Event& event);
+    void start_streams(PortalSession& session, std::uint64_t revision, const std::vector<std::string>& sources, std::uint32_t persistence);
+    void finish_start(PortalSession& session);
+    void complete_dialog_jobs();
     std::expected<void, std::string> close_dialog(std::size_t index, std::uint32_t response = 2,
         dbus::Value results = {"a{sv}", dbus::Body{}});
     void refresh_sources();
@@ -284,6 +267,7 @@ struct Portal {
     void print_method(const dbus::Event& event);
     void print_decision(PortalDialog& dialog, const dbus::Value& results);
     void dialog_method(const dbus::Event& event);
+    void respond_dialog(std::uint64_t token, std::uint64_t revision, std::uint32_t code, const dbus::Value& results);
     void clipboard_method(const dbus::Event& event);
     void remote_method(const dbus::Event& event);
     void respond(std::uint64_t token, std::uint64_t revision, std::uint32_t code, const dbus::Value& results);

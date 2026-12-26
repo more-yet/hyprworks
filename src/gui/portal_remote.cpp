@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "../runtime/wait.hpp"
+#include <algorithm>
 #include "gui.hpp"
 #include "portal.hpp"
 #include <cmath>

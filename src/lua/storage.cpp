@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "storage.hpp"
+#include "callback.hpp"
 
 namespace hyprworks::lua {
 namespace {
@@ -11,14 +12,7 @@ StorageBinding& handle(lua_State* lua, bool allow_closed = false) {
     return binding;
 }
 int open(lua_State* lua) {
-    auto& state = invocation(lua);
-    if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    if (!state.storage) {
-        state.storage.emplace();
-        const auto started = state.storage->connection.start();
-        state.storage->status_pending = !started;
-    }
-    return retain_handle(lua, *state.storage, metatable);
+    return open_observer(lua, invocation(lua).storage, metatable);
 }
 void id_field(lua_State* lua, const char* name, std::uint64_t value) {
     identifier(lua, value); lua_setfield(lua, -2, name);
@@ -101,30 +95,10 @@ template<int StorageBinding::* callback> int subscribe(lua_State* lua) {
     return 0;
 }
 int close(lua_State* lua) {
-    auto& binding = handle(lua, true);
-    auto results = binding.connection.stop();
-    for (auto& result : binding.results) results.push_back(std::move(result));
-    binding.results.clear(); binding.closed = true; ++binding.generation;
-    binding.change_pending = binding.status_pending = false;
-    unref(lua, binding.on_change); unref(lua, binding.on_status); unref(lua, binding.on_result);
-    return protected_call(lua, [&](lua_State* lua) {
-        lua_createtable(lua, static_cast<int>(results.size()), 0);
-        lua_Integer index = 1;
-        for (const auto& result : results) { push_storage_result(lua, result); lua_rawseti(lua, -2, index++); }
-        return 1;
-    }, 1);
+    return close_queued_observer(lua, handle(lua, true), push_storage_result);
 }
 int restart(lua_State* lua) {
-    auto& binding = handle(lua, true);
-    if (!binding.results.empty()) return operation_result(lua, std::unexpected(std::string("storage results await delivery")));
-    const auto before = binding.connection.status();
-    const bool published = bool(binding.connection.snapshot());
-    const auto result = binding.connection.start();
-    if (result || before != binding.connection.status()) {
-        binding.closed = false; ++binding.generation; binding.status_pending = true;
-    }
-    binding.change_pending |= published && !binding.connection.snapshot();
-    return operation_result(lua, result);
+    return restart_queued_observer(lua, handle(lua, true), "storage results await delivery");
 }
 int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 template<auto method> int action(lua_State* lua) {
@@ -152,14 +126,15 @@ int mount(lua_State* lua) {
     if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("storage results await delivery")));
     return request_result(lua, binding.connection.mount(id, options));
 }
-int unlock(lua_State* lua) {
+template<auto method>
+int text_action(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
-    const auto passphrase = check_view(lua, 3);
+    const auto text = check_view(lua, 3);
     if (!lua_isnoneornil(lua, 4)) luaL_checktype(lua, 4, LUA_TBOOLEAN);
     const bool interactive = lua_toboolean(lua, 4);
     auto& binding = handle(lua);
     if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("storage results await delivery")));
-    return request_result(lua, binding.connection.unlock(id, passphrase, interactive));
+    return request_result(lua, (binding.connection.*method)(id, text, interactive));
 }
 int cancel(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
@@ -179,7 +154,8 @@ void register_storage(lua_State* lua) {
         {"on_status", guarded<subscribe<&StorageBinding::on_status>>},
         {"on_result", guarded<subscribe<&StorageBinding::on_result>>},
         {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
-        {"mount", guarded<mount>}, {"unlock", guarded<unlock>}, {"cancel", guarded<cancel>},
+        {"mount", guarded<mount>}, {"unlock", guarded<text_action<&Connection::unlock>>}, {"cancel", guarded<cancel>},
+        {"set_label", guarded<text_action<&Connection::set_label>>},
         {"unmount", guarded<action<&Connection::unmount>>}, {"lock", guarded<action<&Connection::lock>>},
         {"eject", guarded<action<&Connection::eject>>}, {"power_off", guarded<action<&Connection::power_off>>},
         {"cancel_job", guarded<action<&Connection::cancel_job>>}, {nullptr, nullptr}

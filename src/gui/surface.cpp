@@ -1,6 +1,6 @@
-#include "../runtime/invocation.hpp"
+#include "../lua/binding.hpp"
 #include "gui.hpp"
-#include "media.hpp"
+#include "image_lua.hpp"
 #include "session_lock.hpp"
 
 #include <algorithm>
@@ -189,7 +189,7 @@ static void set_scale(Surface& surface, double scale) {
 }
 
 Gui& gui_state(lua_State* lua) {
-    auto& state = invocation(lua);
+    auto& state = context(lua);
     if (state.closing) throw std::runtime_error("runtime is stopping");
     if (!state.gui) throw std::runtime_error("GUI is unavailable in headless mode");
     return *state.gui;
@@ -445,6 +445,7 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
         }
     }
     if (kind == Kind::input) {
+        flag(table, "multiline", &Element::wrap, shaping_changed);
         flag(table, "password", &Element::password, shaping_changed);
         string(table, "placeholder", &Element::placeholder, max_text, shaping_changed);
         if (string(table, "mask", &Element::mask, 4, shaping_changed) && g_utf8_strlen(patch.strings.back().value.c_str(), -1) != 1)
@@ -509,7 +510,12 @@ Damage apply_properties(Element& element, ElementPatch& patch, std::size_t& byte
         if (member == &Element::mask) has_mask = true;
         if (member == &Element::text) { has_text = !value.empty(); edit = value != element.text; }
     }
-    for (const auto& prop : patch.flags) if (prop.member == &Element::password) password = prop.value;
+    bool wrap = element.wrap;
+    for (const auto& prop : patch.flags) {
+        if (prop.member == &Element::password) password = prop.value;
+        if (prop.member == &Element::wrap) wrap = prop.value;
+    }
+    if (password && wrap) throw std::runtime_error("password inputs must be single line");
     if (password && !has_mask) throw std::runtime_error("password input requires a mask");
     if ((has_text || element.kind == Kind::input) && !has_font) throw std::runtime_error("text requires an explicit font");
     if (patch.image) {
@@ -519,7 +525,8 @@ Damage apply_properties(Element& element, ElementPatch& patch, std::size_t& byte
     if (total > max_content) throw std::runtime_error("content strings exceed 1 MiB");
     bytes = total;
     Damage damage = unchanged;
-    if (edit || password != element.password) { ++element.edit_revision; element.preedit.clear(); }
+    if (edit || password != element.password || wrap != element.wrap) { ++element.edit_revision; element.preedit.clear(); }
+    if (wrap != element.wrap) element.scroll = 0;
     for (auto& prop : patch.strings) {
         auto& current = element.*prop.member;
         if (current == prop.value) continue;
@@ -1125,7 +1132,7 @@ int create_surface(lua_State* lua) {
 
 int surface_close(lua_State* lua) {
     const auto identity = handle(lua, 1, surface_type);
-    auto& state = invocation(lua);
+    auto& state = context(lua);
     if (!state.closing && state.gui)
         if (auto* surface = find_surface(*state.gui, identity.surface)) {
             if (surface->lock) throw std::runtime_error("lock surfaces are owned by the session lock");

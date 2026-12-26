@@ -1,4 +1,4 @@
-#include "../runtime/invocation.hpp"
+#include "../lua/dispatch.hpp"
 #include "gui.hpp"
 #include "displays.hpp"
 #include <cmath>
@@ -133,7 +133,7 @@ const zwlr_output_power_v1_listener power_listener{
 
 Displays& handle(lua_State* lua) {
     auto& displays = **static_cast<Displays**>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) throw std::runtime_error("invocation is shutting down");
+    if (context(lua).closing) throw std::runtime_error("invocation is shutting down");
     return displays;
 }
 

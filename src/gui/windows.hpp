@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <lua.hpp>
 #include <wayland-client.h>
-#include <hyprworks/hyprland/workspaces.hpp>
+#include "../native/hyprland/windows.hpp"
 #include "ext-foreign-toplevel-list-v1-client.h"
 #include "ext-image-capture-source-v1-client.h"
 #include "ext-image-copy-capture-v1-client.h"
@@ -68,14 +68,7 @@ struct WorkspaceCaptureGroup {
     ext_workspace_group_handle_v1* native = nullptr;
     std::vector<wl_output*> outputs;
 };
-struct WindowRecord {
-    std::string id, address, capture_id, app_class, title;
-    std::optional<hyprworks::hyprland::Workspace> workspace;
-    std::int64_t output = -1;
-    int width = 0, height = 0;
-    bool mapped = false, focused = false;
-    bool operator==(const WindowRecord&) const = default;
-};
+using hyprland::WindowRecord;
 
 struct WindowCatalog {
     Gui* gui = nullptr;

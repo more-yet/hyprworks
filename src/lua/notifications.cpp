@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "notifications.hpp"
+#include "callback.hpp"
 
 #include <type_traits>
 #include <utility>
@@ -48,7 +49,8 @@ int notification_open(lua_State* lua) {
             lua_pop(lua, 1); return 0;
         }, 0, 0, 1) < 0) return -1;
         if (!state.notifications) {
-            auto& binding = state.notifications.emplace();
+            state.notifications = std::make_unique<NotificationBinding>();
+            auto& binding = *state.notifications;
             binding.options = std::move(options);
             const auto started = binding.server.start(binding.options);
             binding.status_pending = !started;

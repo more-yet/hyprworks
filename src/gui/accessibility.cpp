@@ -1,6 +1,6 @@
 #include "accessibility.hpp"
 #include "gui.hpp"
-#include "../runtime/invocation.hpp"
+#include "../lua/binding.hpp"
 #include <atspi/atspi-constants.h>
 #include <atspi/atspi-misc.h>
 #include <algorithm>
@@ -239,7 +239,8 @@ int method(sd_bus_message* request, void* data, sd_bus_error* error) noexcept {
             if (!item || item->enabled) bits |= (UINT64_C(1) << ATSPI_STATE_ENABLED) | (UINT64_C(1) << ATSPI_STATE_SENSITIVE);
             if (item && focusable(*item)) bits |= UINT64_C(1) << ATSPI_STATE_FOCUSABLE;
             if (item && node.surface->focused == node.index && surface_focus(*node.surface).focused) bits |= UINT64_C(1) << ATSPI_STATE_FOCUSED;
-            if (item && item->kind == Kind::input) bits |= (UINT64_C(1) << ATSPI_STATE_EDITABLE) | (UINT64_C(1) << ATSPI_STATE_SINGLE_LINE);
+            if (item && item->kind == Kind::input) bits |= (UINT64_C(1) << ATSPI_STATE_EDITABLE) |
+                (UINT64_C(1) << (item->wrap ? ATSPI_STATE_MULTI_LINE : ATSPI_STATE_SINGLE_LINE));
             if (item && item->kind == Kind::toggle) {
                 bits |= UINT64_C(1) << ATSPI_STATE_CHECKABLE;
                 if (item->value != 0) bits |= UINT64_C(1) << ATSPI_STATE_CHECKED;

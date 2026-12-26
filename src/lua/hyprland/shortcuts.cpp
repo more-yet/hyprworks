@@ -1,4 +1,5 @@
-#include "../../runtime/invocation.hpp"
+#include "shortcuts.hpp"
+#include "../callback.hpp"
 #include "../../gui/gui.hpp"
 
 #include <utility>
@@ -49,7 +50,8 @@ int shortcut_open(lua_State* lua) {
             return 0;
         }, 0, 0, 1) < 0) return -1;
         if (state.shortcuts) throw std::runtime_error("shortcut connection opened while parsing options");
-        auto& binding = state.shortcuts.emplace();
+        state.shortcuts = std::make_unique<ShortcutBinding>();
+        auto& binding = *state.shortcuts;
         binding.app_id = std::move(app_id);
         binding.display = std::move(display);
         binding.shortcuts = std::move(shortcuts);

@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "keyring.hpp"
+#include "callback.hpp"
 
 #include <array>
 
@@ -15,14 +16,7 @@ KeyringBinding& handle(lua_State* lua, bool allow_closed = false) {
 }
 
 int open(lua_State* lua) {
-    auto& state = invocation(lua);
-    if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    if (!state.keyring) {
-        auto& binding = state.keyring.emplace();
-        const auto started = binding.connection.start();
-        binding.status_pending = !started;
-    }
-    return retain_handle(lua, *state.keyring, metatable);
+    return open_observer(lua, invocation(lua).keyring, metatable);
 }
 
 int status(lua_State* lua) {

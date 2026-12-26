@@ -27,7 +27,7 @@ void text_layout(Gui& gui, Element& element, double width) {
         pango_layout_set_font_description(element.layout, font); pango_font_description_free(font);
         element.text_dirty = true;
     }
-    const int text_width = width < 0 || (!element.wrap && !element.ellipsize) || element.kind == Kind::input ? -1 :
+    const int text_width = width < 0 || (!element.wrap && !element.ellipsize) ? -1 :
         static_cast<int>(std::clamp(width, 0.0, 16384.0) * PANGO_SCALE);
     if (!element.text_dirty) {
         if (element.text_width != text_width) pango_layout_set_width(element.layout, text_width);
@@ -46,7 +46,17 @@ void text_layout(Gui& gui, Element& element, double width) {
         display.insert(static_cast<std::size_t>(element.cursor), element.preedit);
         pango_layout_set_text(element.layout, display.data(), static_cast<int>(display.size()));
     } else pango_layout_set_text(element.layout, element.text.data(), static_cast<int>(element.text.size()));
-    pango_layout_set_single_paragraph_mode(element.layout, element.kind == Kind::input);
+    pango_layout_set_single_paragraph_mode(element.layout, element.kind == Kind::input && !element.wrap);
+    if (element.preedit.empty()) pango_layout_set_attributes(element.layout, nullptr);
+    else {
+        auto* attributes = pango_attr_list_new();
+        auto* underline = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
+        underline->start_index = static_cast<unsigned>(element.cursor);
+        underline->end_index = underline->start_index + static_cast<unsigned>(element.preedit.size());
+        pango_attr_list_insert(attributes, underline);
+        pango_layout_set_attributes(element.layout, attributes);
+        pango_attr_list_unref(attributes);
+    }
     pango_layout_set_wrap(element.layout, PANGO_WRAP_WORD_CHAR);
     pango_layout_set_alignment(element.layout, static_cast<PangoAlignment>(element.align));
     pango_layout_set_ellipsize(element.layout,
@@ -211,7 +221,7 @@ void paint(Surface& surface, cairo_t* cr, Box damaged) {
         }
         if (element.layout) {
             double x = box.x + element.padding;
-            const double y = box.y + element.padding;
+            double y = box.y + element.padding;
             if (element.kind != Kind::input && !element.wrap && !element.ellipsize && element.align)
                 x += (box.w - element.padding * 2 - element.natural_text_width) * (element.align == 1 ? 0.5 : 1);
             cairo_rectangle(cr, x, y, std::max(0.0, box.w - element.padding * 2), std::max(0.0, box.h - element.padding * 2));
@@ -220,19 +230,29 @@ void paint(Surface& surface, cairo_t* cr, Box damaged) {
             PangoRectangle cursor{};
             if (element.kind == Kind::input) {
                 cursor = input_cursor(element);
-                offset = element.scroll;
+                if (element.wrap) y -= element.scroll;
+                else offset = element.scroll;
                 if ((element.cursor != element.anchor && element.preedit.empty()) ||
                     (!element.preedit.empty() && element.preedit_cursor >= 0 && element.preedit_end >= 0 && element.preedit_cursor != element.preedit_end)) {
                     const int begin = element.preedit.empty() ? std::min(element.cursor, element.anchor) : element.cursor + std::min(element.preedit_cursor, element.preedit_end);
                     const int end = element.preedit.empty() ? std::max(element.cursor, element.anchor) : element.cursor + std::max(element.preedit_cursor, element.preedit_end);
-                    int* ranges = nullptr, count = 0;
-                    auto* line = pango_layout_get_line_readonly(element.layout, 0);
-                    pango_layout_line_get_x_ranges(line, layout_index(element, begin), layout_index(element, end), &ranges, &count);
                     color(cr, element.selection_color);
-                    for (int i = 0; i < count; ++i)
-                        cairo_rectangle(cr, x + ranges[i * 2] / double(PANGO_SCALE) - offset, y,
-                            (ranges[i * 2 + 1] - ranges[i * 2]) / double(PANGO_SCALE), cursor.height / double(PANGO_SCALE));
-                    cairo_fill(cr); g_free(ranges);
+                    auto* iter = pango_layout_get_iter(element.layout);
+                    const int first = layout_index(element, begin), last = layout_index(element, end);
+                    do {
+                        auto* line = pango_layout_iter_get_line_readonly(iter);
+                        if (line->start_index >= last) break;
+                        if (line->start_index + line->length < first) continue;
+                        int* ranges = nullptr, count = 0, top, bottom;
+                        pango_layout_iter_get_line_yrange(iter, &top, &bottom);
+                        pango_layout_line_get_x_ranges(line, first, last, &ranges, &count);
+                        for (int i = 0; i < count; ++i)
+                            cairo_rectangle(cr, x + ranges[i * 2] / double(PANGO_SCALE) - offset, y + top / double(PANGO_SCALE),
+                                (ranges[i * 2 + 1] - ranges[i * 2]) / double(PANGO_SCALE), (bottom - top) / double(PANGO_SCALE));
+                        g_free(ranges);
+                    } while (pango_layout_iter_next_line(iter));
+                    pango_layout_iter_free(iter);
+                    cairo_fill(cr);
                 }
             }
             color(cr, element.kind == Kind::input && element.text.empty() && element.preedit.empty() ?
@@ -243,15 +263,6 @@ void paint(Surface& surface, cairo_t* cr, Box damaged) {
                     color(cr, element.caret_color);
                     cairo_rectangle(cr, x + cursor.x / double(PANGO_SCALE) - offset, y + cursor.y / double(PANGO_SCALE),
                         element.caret_width, cursor.height / double(PANGO_SCALE)); cairo_fill(cr);
-                }
-                if (!element.preedit.empty()) {
-                    PangoRectangle start{}, end{};
-                    pango_layout_get_cursor_pos(element.layout, element.cursor, &start, nullptr);
-                    pango_layout_get_cursor_pos(element.layout, element.cursor + static_cast<int>(element.preedit.size()), &end, nullptr);
-                    color(cr, element.caret_color);
-                    cairo_rectangle(cr, x + std::min(start.x, end.x) / double(PANGO_SCALE) - offset,
-                        y + cursor.height / double(PANGO_SCALE) - element.caret_width,
-                        std::abs(end.x - start.x) / double(PANGO_SCALE), element.caret_width); cairo_fill(cr);
                 }
             }
         }
@@ -377,9 +388,10 @@ void layout(Surface& surface) {
     auto& editor = elements[static_cast<std::size_t>(surface.focused)];
     if (editor.kind != Kind::input) return;
     const auto cursor = input_cursor(editor);
-    const double x = std::max(0.0, cursor.x / double(PANGO_SCALE));
-    const double visible = std::max(0.0, editor.box.w - editor.padding * 2 - editor.caret_width);
-    const double scroll = std::clamp(editor.scroll, std::max(0.0, x - visible), x);
+    const double position = std::max(0.0, (editor.wrap ? cursor.y : cursor.x) / double(PANGO_SCALE));
+    const double extent = editor.wrap ? editor.box.h - cursor.height / double(PANGO_SCALE) : editor.box.w - editor.caret_width;
+    const double visible = std::max(0.0, extent - editor.padding * 2);
+    const double scroll = std::clamp(editor.scroll, std::max(0.0, position - visible), position);
     if (editor.scroll != scroll) {
         editor.scroll = scroll;
         damage(surface, editor.clip);

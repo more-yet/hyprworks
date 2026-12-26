@@ -1,14 +1,13 @@
-#include "../runtime/invocation.hpp"
+#include "../lua/binding.hpp"
 #include "gui.hpp"
 #include "windows.hpp"
-#include "media.hpp"
+#include "image_lua.hpp"
 #include "../native/hyprland/protocol.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <cmath>
-#include <json-c/json.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -20,7 +19,6 @@ constexpr char window_type[] = "hyprworks.hyprland.windows";
 constexpr char capture_type[] = "hyprworks.capture";
 constexpr std::size_t max_reply = 4 * 1024 * 1024, max_windows = 4096;
 constexpr std::size_t capture_limit = 128 * 1024 * 1024;
-constexpr std::string_view request = "[[BATCH]]j/clients;j/activewindow";
 using Clock = std::chrono::steady_clock;
 
 void invalidate(WindowCatalog& catalog) {
@@ -31,7 +29,7 @@ void invalidate(WindowCatalog& catalog) {
 bool read_events(WindowCatalog& catalog, short events) {
     if (catalog.event_connecting) {
         if (!events) return false;
-        const auto result = native::protocol::finish_connect(catalog.events);
+        const auto result = hyprland::protocol::finish_connect(catalog.events);
         if (!result) throw std::runtime_error(result.error().message);
         catalog.event_connecting = false;
     }
@@ -53,7 +51,7 @@ bool read_events(WindowCatalog& catalog, short events) {
             const auto name = line.substr(0, line.find(">>"));
             constexpr std::array names{"movewindowv2", "openwindow", "closewindow", "activewindowv2",
                 "windowtitlev2", "changefloatingmode", "pin", "fullscreen"};
-            if (native::protocol::invalidates_workspaces(line) || std::ranges::find(names, name) != names.end())
+            if (hyprland::protocol::invalidates_workspaces(line) || std::ranges::find(names, name) != names.end())
                 invalidate(catalog);
             if (line.starts_with("custom>>") && line.substr(8) == catalog.marker) {
                 catalog.subscribed = true;
@@ -358,7 +356,7 @@ void synchronize(WindowCatalog& catalog) {
 void start(WindowCatalog& catalog) {
     close_windows(catalog);
     catalog.closed = false;
-    auto target = native::session_from_environment();
+    auto target = hyprland::session_from_environment();
     if (!target) { fail(catalog, target.error().message); return; }
     catalog.socket_path = target->directory + "/.socket.sock";
     catalog.identity_prefix = target->directory + ":" + std::to_string(catalog.generation) + ":";
@@ -367,7 +365,7 @@ void start(WindowCatalog& catalog) {
     catalog.marker_attempts = 0;
     static std::atomic<std::uint64_t> subscription_id{0};
     catalog.marker = "hyprworks-windows:" + std::to_string(getpid()) + ":" + std::to_string(++subscription_id);
-    const auto connected = native::protocol::connect_socket(catalog.events, target->directory + "/.socket2.sock");
+    const auto connected = hyprland::protocol::connect_socket(catalog.events, target->directory + "/.socket2.sock");
     if (!connected) { fail(catalog, connected.error().message); return; }
     catalog.event_connecting = !*connected;
     catalog.registry = wl_display_get_registry(catalog.gui->display);
@@ -376,97 +374,16 @@ void start(WindowCatalog& catalog) {
     synchronize(catalog);
 }
 
-json_object* member(json_object* object, const char* key, json_type type) {
-    json_object* value = nullptr;
-    if (!json_object_object_get_ex(object, key, &value) || !json_object_is_type(value, type))
-        throw std::runtime_error(std::string("invalid window field: ") + key);
-    return value;
-}
-
-std::string text(json_object* object, const char* key) {
-    auto* value = member(object, key, json_type_string);
-    const std::string_view result(json_object_get_string(value), static_cast<std::size_t>(json_object_get_string_len(value)));
-    if (result.size() > 16384 || result.contains('\0')) throw std::runtime_error("invalid window text");
-    return std::string(result);
-}
-
-std::unique_ptr<json_object, decltype(&json_object_put)> parse(std::string_view input, json_type type) {
-    std::unique_ptr<json_tokener, decltype(&json_tokener_free)> tokener(json_tokener_new_ex(32), json_tokener_free);
-    if (!tokener) throw std::bad_alloc();
-    json_tokener_set_flags(tokener.get(), JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
-    std::unique_ptr<json_object, decltype(&json_object_put)> value(
-        json_tokener_parse_ex(tokener.get(), input.data(), static_cast<int>(input.size())), json_object_put);
-    if (json_tokener_get_error(tokener.get()) != json_tokener_success ||
-        json_tokener_get_parse_end(tokener.get()) != input.size() || !json_object_is_type(value.get(), type))
-        throw std::runtime_error("invalid window snapshot JSON");
-    return value;
-}
-
-std::vector<WindowRecord> snapshot(WindowCatalog& catalog) {
-    constexpr std::string_view separator = "\n\n\n";
-    const auto split = catalog.reply.find(separator);
-    if (split == std::string::npos) throw std::runtime_error("missing active-window reply");
-    auto clients = parse(std::string_view(catalog.reply).substr(0, split), json_type_array);
-    auto active = parse(std::string_view(catalog.reply).substr(split + separator.size()), json_type_object);
-    json_object* focused = nullptr;
-    const std::string address = json_object_object_get_ex(active.get(), "address", &focused) ? text(active.get(), "address") : "";
-    const auto count = json_object_array_length(clients.get());
-    if (count > max_windows) throw std::runtime_error("window snapshot exceeds 4096 records");
-    std::vector<WindowRecord> records;
-    records.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        auto* object = json_object_array_get_idx(clients.get(), i);
-        WindowRecord record;
-        record.address = text(object, "address");
-        record.capture_id = text(object, "stableId");
-        if (!record.address.starts_with("0x") || record.address.size() <= 2 || record.address.size() > 18 ||
-            record.address.find_first_not_of("0123456789abcdefABCDEF", 2) != std::string::npos ||
-            record.capture_id.empty() || record.capture_id.size() > 16 ||
-            record.capture_id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
-            throw std::runtime_error("invalid window identity");
-        record.id = catalog.identity_prefix + record.capture_id;
-        record.app_class = text(object, "class"); record.title = text(object, "title");
-        record.mapped = json_object_get_boolean(member(object, "mapped", json_type_boolean));
-        record.focused = record.mapped && record.address == address;
-        auto* workspace = member(object, "workspace", json_type_object);
-        if (!text(workspace, "address").empty()) {
-            auto value = native::protocol::parse_workspace_identity(workspace);
-            if (!value) throw std::runtime_error(value.error().message);
-            record.workspace = std::move(*value);
-        }
-        record.output = json_object_get_int64(member(object, "monitor", json_type_int));
-        if (record.output < -1 || record.output > INT32_MAX) throw std::runtime_error("invalid window output identity");
-        auto* size = member(object, "size", json_type_array);
-        if (json_object_array_length(size) != 2) throw std::runtime_error("invalid window dimensions");
-        int* dimensions[] = {&record.width, &record.height};
-        for (std::size_t axis = 0; axis < 2; ++axis) {
-            auto* dimension = json_object_array_get_idx(size, axis);
-            if (!json_object_is_type(dimension, json_type_int)) throw std::runtime_error("invalid window dimension");
-            const auto pixels = json_object_get_int64(dimension);
-            if (pixels < 0 || pixels > 1048576) throw std::runtime_error("window dimension out of range");
-            *dimensions[axis] = static_cast<int>(pixels);
-        }
-        records.push_back(std::move(record));
-    }
-    std::ranges::sort(records, {}, &WindowRecord::id);
-    for (std::size_t i = 1; i < records.size(); ++i)
-        if (records[i].id == records[i - 1].id) throw std::runtime_error("duplicate window identity");
-    return records;
-}
-
 WindowCatalog& catalog(lua_State* lua) {
-    auto& owner = invocation(lua);
-    if (owner.closing || !owner.gui) luaL_error(lua, "window subscription requires a live GUI");
+    auto& gui = gui_state(lua);
     luaL_checkudata(lua, 1, window_type);
-    return *owner.gui->windows;
+    return *gui.windows;
 }
 
 int open(lua_State* lua) {
-    auto& owner = invocation(lua);
-    if (owner.closing || !owner.gui) return luaL_error(lua, "window subscription requires a live GUI");
-    start_windows(*owner.gui);
-    auto& value = *owner.gui->windows;
-    return retain_handle(lua, value, window_type);
+    auto& gui = gui_state(lua);
+    start_windows(gui);
+    return retain_handle(lua, *gui.windows, window_type);
 }
 
 int get_snapshot(lua_State* lua) {
@@ -492,7 +409,7 @@ int get_snapshot(lua_State* lua) {
                 lua_createtable(lua, 0, 4);
                 string_field(lua, "address", record.workspace->key.address);
                 string_field(lua, "name", record.workspace->name);
-                string_field(lua, "type", record.workspace->key.type == native::WorkspaceType::normal ? "normal" : "special");
+                string_field(lua, "type", record.workspace->key.type == hyprland::WorkspaceType::normal ? "normal" : "special");
                 if (record.workspace->number) {
                     lua_pushinteger(lua, *record.workspace->number); lua_setfield(lua, -2, "number");
                 }
@@ -906,7 +823,7 @@ void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
                     throw std::runtime_error("window event stream did not receive the subscription marker");
                 catalog.refresh_at = now;
             } else if (catalog.queried_invalidation == catalog.invalidation) {
-                auto records = snapshot(catalog);
+                auto records = hyprland::parse_windows(catalog.reply, catalog.identity_prefix);
                 if (!catalog.records || records != *catalog.records) {
                     catalog.records = std::make_shared<const std::vector<WindowRecord>>(std::move(records));
                     ++catalog.revision; catalog.change_pending = true;
@@ -924,7 +841,7 @@ void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
         catalog.marking = !catalog.subscribed;
         if (catalog.marking) ++catalog.marker_attempts;
         catalog.queried_invalidation = catalog.invalidation;
-        const auto connected = native::protocol::connect_socket(catalog.fd, catalog.socket_path);
+        const auto connected = hyprland::protocol::connect_socket(catalog.fd, catalog.socket_path);
         if (!connected) { fail(catalog, connected.error().message); return; }
         catalog.query = *connected ? WindowCatalog::Query::sending : WindowCatalog::Query::connecting;
         return;
@@ -932,8 +849,8 @@ void read_windows(WindowCatalog& catalog, const WaitSet& wait) {
     assert(catalog.wait_offset < wait.fds.size() && wait.fds[catalog.wait_offset].fd == catalog.fd);
     const auto events = wait.fds[catalog.wait_offset].revents;
     if (!events) return;
-    const auto command = catalog.marking ? "/dispatch hl.dsp.event(\"" + catalog.marker + "\")" : std::string(request);
-    const auto next = native::protocol::advance_request(catalog.fd, events, catalog.query, command, catalog.reply, max_reply);
+    const auto command = catalog.marking ? "/dispatch hl.dsp.event(\"" + catalog.marker + "\")" : std::string(hyprland::window_query);
+    const auto next = hyprland::protocol::advance_request(catalog.fd, events, catalog.query, command, catalog.reply, max_reply);
     if (!next) { fail(catalog, next.error().message); return; }
     catalog.query = *next;
     if (catalog.query == WindowCatalog::Query::complete) {

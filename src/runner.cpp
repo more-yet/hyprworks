@@ -97,7 +97,6 @@ int main(int argc, char** argv) {
                 std::cerr << result.error() << '\n';
                 return 1;
             }
-            invocation.close();
             if (!invocation.reload_requested() || (signals.pending.load(std::memory_order_relaxed) & hyprworks::lua::SignalSource::quit))
                 return invocation.exit_code();
         }

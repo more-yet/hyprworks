@@ -1,32 +1,15 @@
-#include "../runtime/invocation.hpp"
+#include "../runtime/wait.hpp"
+#include <algorithm>
 #include "gui.hpp"
 #include "portal.hpp"
+#include "portal_dbus.hpp"
 #include "portal_clipboard.hpp"
 #include <fcntl.h>
 #include <unistd.h>
 
 namespace hyprworks::lua {
+using namespace portal_dbus;
 namespace {
-using dbus::Body;
-using dbus::Value;
-constexpr char interface[] = "org.freedesktop.impl.portal.Clipboard";
-constexpr char path[] = "/org/freedesktop/portal/desktop";
-template<class T> T require(std::expected<T, std::string> value) {
-    if (!value) throw std::runtime_error(value.error());
-    if constexpr (!std::is_void_v<T>) return std::move(*value);
-}
-Value field(std::string key, Value value) {
-    return {"{sv}", Body{{"s", std::move(key)}, {"v", Body{std::move(value)}}}};
-}
-const Value* option(const Value& options, std::string_view name, std::string_view signature) {
-    for (const auto& value : std::get<Body>(options.data)) {
-        const auto& pair = std::get<Body>(value.data);
-        if (std::get<std::string>(pair[0].data) != name) continue;
-        const auto& content = std::get<Body>(pair[1].data).front();
-        return content.signature == signature ? &content : nullptr;
-    }
-    return nullptr;
-}
 void validate_mime(std::string_view mime) {
     if (mime.empty() || mime.size() > 255 || mime.contains('\0')) throw std::runtime_error("invalid clipboard MIME type");
 }
@@ -124,13 +107,13 @@ void PortalClipboard::dispatch() {
         Body mimes;
         if (source) for (const auto& mime : types) mimes.push_back({"s", mime});
         else if (selection) for (const auto& mime : selection->types) mimes.push_back({"s", mime});
-        require(portal.bus.emit(path, interface, "SelectionOwnerChanged", {{"o", session},
-            {"a{sv}", Body{field("mime_types", {"as", std::move(mimes)}), field("session_is_owner", {"b", source != nullptr})}}},
+        require(portal.bus.emit(path, clipboard, "SelectionOwnerChanged", {{"o", session},
+            dictionary({{"mime_types", {"as", std::move(mimes)}}, {"session_is_owner", {"b", source != nullptr}}})},
             portal.frontend));
         changed = false;
     }
     for (auto& write : writes) if (!write.announced) {
-        require(portal.bus.emit(path, interface, "SelectionTransfer",
+        require(portal.bus.emit(path, clipboard, "SelectionTransfer",
             {{"o", session}, {"s", write.mime}, {"u", std::uint64_t(write.serial)}}, portal.frontend));
         write.announced = true;
     }

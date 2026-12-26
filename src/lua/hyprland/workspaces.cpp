@@ -1,4 +1,5 @@
-#include "../../runtime/invocation.hpp"
+#include "workspaces.hpp"
+#include "../callback.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -19,7 +20,7 @@ WorkspaceBinding& workspace(lua_State* lua, bool allow_closed = false) {
     return binding;
 }
 
-void push_error(lua_State* lua, const native::Error& error) {
+void push_error(lua_State* lua, const hyprland::Error& error) {
     static const char* codes[] = {"invalid_target", "unavailable", "io", "protocol",
         "limit_exceeded", "not_ready", "unknown_workspace", "busy"};
     lua_createtable(lua, 0, 4);
@@ -41,14 +42,14 @@ int error_tostring(lua_State* lua) {
     return 1;
 }
 
-void push_key(lua_State* lua, const native::WorkspaceKey& key) {
+void push_key(lua_State* lua, const hyprland::WorkspaceKey& key) {
     lua_createtable(lua, 0, 2);
-    lua_pushstring(lua, key.type == native::WorkspaceType::normal ? "normal" : "special");
+    lua_pushstring(lua, key.type == hyprland::WorkspaceType::normal ? "normal" : "special");
     lua_setfield(lua, -2, "type");
     string_field(lua, "address", key.address);
 }
 
-int push_snapshot(lua_State* lua, const std::shared_ptr<const native::Snapshot>& snapshot) {
+int push_snapshot(lua_State* lua, const std::shared_ptr<const hyprland::Snapshot>& snapshot) {
     if (!snapshot) {
         lua_pushnil(lua);
         return 1;
@@ -99,7 +100,7 @@ int push_snapshot(lua_State* lua, const std::shared_ptr<const native::Snapshot>&
     return 1;
 }
 
-int push_status(lua_State* lua, const native::ConnectionStatus& status, bool closed, bool has_snapshot) {
+int push_status(lua_State* lua, const hyprland::ConnectionStatus& status, bool closed, bool has_snapshot) {
     static const char* phases[] = {"stopped", "connecting", "synchronizing", "ready", "disconnected", "failed"};
     lua_createtable(lua, 0, 4);
     lua_pushstring(lua, closed ? "closed" : phases[static_cast<unsigned>(status.phase)]);
@@ -115,7 +116,7 @@ int push_status(lua_State* lua, const native::ConnectionStatus& status, bool clo
     return 1;
 }
 
-void push_switch_result(lua_State* lua, const native::SwitchResult& result) {
+void push_switch_result(lua_State* lua, const hyprland::SwitchResult& result) {
     static const char* outcomes[] = {"acknowledged", "compositor_error", "failed", "cancelled"};
     lua_createtable(lua, 0, 4);
     identifier(lua, result.id);
@@ -130,7 +131,7 @@ void push_switch_result(lua_State* lua, const native::SwitchResult& result) {
     }
 }
 
-int push_operation(lua_State* lua, const std::expected<void, native::Error>& result) {
+int push_operation(lua_State* lua, const std::expected<void, hyprland::Error>& result) {
     if (result) {
         lua_pushboolean(lua, true);
         return 1;
@@ -140,7 +141,7 @@ int push_operation(lua_State* lua, const std::expected<void, native::Error>& res
     return 2;
 }
 
-int push_request(lua_State* lua, const std::expected<std::uint64_t, native::Error>& result) {
+int push_request(lua_State* lua, const std::expected<std::uint64_t, hyprland::Error>& result) {
     if (result) {
         identifier(lua, *result);
         return 1;
@@ -155,11 +156,11 @@ int workspace_open(lua_State* lua) {
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
     std::size_t length = 0;
     const char* path = lua_isnoneornil(lua, 1) ? nullptr : check_string(lua, 1, &length);
-    const auto failure = [&](const native::Error& error) {
+    const auto failure = [&](const hyprland::Error& error) {
         return protected_call(lua, [&](lua_State* lua) { lua_pushnil(lua); push_error(lua, error); return 2; }, 2);
     };
-    auto target = path ? std::expected<native::SessionTarget, native::Error>(native::SessionTarget{std::string(path, length)}) :
-                         native::session_from_environment();
+    auto target = path ? std::expected<hyprland::SessionTarget, hyprland::Error>(hyprland::SessionTarget{std::string(path, length)}) :
+                         hyprland::session_from_environment();
     if (!target)
         return failure(target.error());
     target->directory = std::filesystem::path(target->directory).lexically_normal().string();
@@ -168,7 +169,7 @@ int workspace_open(lua_State* lua) {
     for (const auto& existing : state.workspaces) {
         if (existing && existing->target.directory == target->directory) {
             if (existing->handle < 0)
-                return failure({native::ErrorCode::busy, "workspaces", "connection is being opened"});
+                return failure({hyprland::ErrorCode::busy, "workspaces", "connection is being opened"});
             lua_rawgeti(lua, LUA_REGISTRYINDEX, existing->handle);
             return 1;
         }
@@ -202,9 +203,9 @@ int workspace_switch(lua_State* lua) {
     const char* address = check_string(lua, 3, &length);
     auto& binding = workspace(lua);
     auto result = binding.result ?
-        std::expected<std::uint64_t, native::Error>(std::unexpected(native::Error{
-            native::ErrorCode::busy, "switch", "a workspace result awaits delivery"})) :
-        binding.connection.switch_workspace({type == 0 ? native::WorkspaceType::normal : native::WorkspaceType::special,
+        std::expected<std::uint64_t, hyprland::Error>(std::unexpected(hyprland::Error{
+            hyprland::ErrorCode::busy, "switch", "a workspace result awaits delivery"})) :
+        binding.connection.switch_workspace({type == 0 ? hyprland::WorkspaceType::normal : hyprland::WorkspaceType::special,
                                                         std::string(address, length)});
     return protected_call(lua, [&](lua_State* lua) { return push_request(lua, result); }, 2);
 }
@@ -223,8 +224,8 @@ int workspace_restart(lua_State* lua) {
     const auto before = binding.connection.status();
     const bool had_snapshot = bool(binding.connection.snapshot());
     auto result = binding.result ?
-        std::expected<void, native::Error>(std::unexpected(native::Error{
-            native::ErrorCode::busy, "restart", "a workspace result awaits delivery"})) :
+        std::expected<void, hyprland::Error>(std::unexpected(hyprland::Error{
+            hyprland::ErrorCode::busy, "restart", "a workspace result awaits delivery"})) :
         binding.connection.start(binding.target);
     if (result || before != binding.connection.status()) ++binding.generation;
     binding.status_pending |= before != binding.connection.status();
@@ -284,7 +285,7 @@ void register_workspaces(lua_State* lua) {
 
 int dispatch_workspaces(lua_State* lua, InvocationState& state) {
     for (auto binding : std::span(state.workspaces))
-        if (binding && deliver_observer(lua, *binding, push_switch_result) < 0) return -1;
+        if (binding && deliver_action(lua, *binding, push_switch_result) < 0) return -1;
     return 0;
 }
 

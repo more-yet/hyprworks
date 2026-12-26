@@ -1,4 +1,5 @@
-#include "../runtime/invocation.hpp"
+#include "../lua/binding.hpp"
+#include "../lua/dbus_value.hpp"
 #include "gui.hpp"
 #include "media.hpp"
 
@@ -540,8 +541,8 @@ void update_ime(Seat& seat) {
     layout(*surface);
     const auto cursor = input_cursor(*element);
     const std::array<int, 4> rectangle{
-        static_cast<int>(element->box.x + element->padding - element->scroll) + cursor.x / PANGO_SCALE,
-        static_cast<int>(element->box.y + element->padding) + cursor.y / PANGO_SCALE,
+        static_cast<int>(element->box.x + element->padding - (element->wrap ? 0 : element->scroll)) + cursor.x / PANGO_SCALE,
+        static_cast<int>(element->box.y + element->padding - (element->wrap ? element->scroll : 0)) + cursor.y / PANGO_SCALE,
         1, std::max(1, cursor.height / PANGO_SCALE)};
     const int selection_begin = std::min(element->cursor, element->anchor), selection_end = std::max(element->cursor, element->anchor);
     const bool surrounding = selection_end - selection_begin <= 3999;
@@ -552,9 +553,10 @@ void update_ime(Seat& seat) {
     if (reset) {
         if (seat.ime_enabled) zwp_text_input_v3_disable(seat.ime);
         zwp_text_input_v3_enable(seat.ime);
-        zwp_text_input_v3_set_content_type(seat.ime, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
         seat.ime_enabled = true; seat.ime_blocked = false;
     } else if (seat.ime_edit == element->edit_revision && seat.ime_cursor == rectangle) return;
+    zwp_text_input_v3_set_content_type(seat.ime, element->wrap ? ZWP_TEXT_INPUT_V3_CONTENT_HINT_MULTILINE :
+        ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
     if (surrounding) {
         int begin = std::max(0, selection_begin - (3999 - (selection_end - selection_begin)) / 2);
         while (begin < selection_begin && (static_cast<unsigned char>(element->text[static_cast<std::size_t>(begin)]) & 0xc0) == 0x80) ++begin;
@@ -961,8 +963,8 @@ static void position_input_cursor(Surface& surface, Element& element, double x, 
             static_cast<double>(std::numeric_limits<int>::min()), static_cast<double>(std::numeric_limits<int>::max())));
     };
     pango_layout_xy_to_index(element.layout,
-        units(x - element.box.x - element.padding + element.scroll),
-        units(y - element.box.y - element.padding), &index, &trailing);
+        units(x - element.box.x - element.padding + (element.wrap ? 0 : element.scroll)),
+        units(y - element.box.y - element.padding + (element.wrap ? element.scroll : 0)), &index, &trailing);
     index = std::clamp(index, 0, layout_index(element, static_cast<int>(element.text.size())));
     const auto* point = element.password ?
         g_utf8_offset_to_pointer(element.text.c_str(), index / static_cast<int>(element.mask.size())) : element.text.c_str() + index;
@@ -1207,6 +1209,28 @@ int process_input(Surface& s, Input& event) {
         }
     }
     if (!element.preedit.empty()) return -1;
+    if (element.wrap && (event.key == XKB_KEY_Return || event.key == XKB_KEY_KP_Enter))
+        return replace_text(s, element, begin, end, "\n") ? s.focused : -1;
+    if (element.wrap && !element.text.empty() && (event.key == XKB_KEY_Up || event.key == XKB_KEY_Down ||
+        (!event.ctrl && (event.key == XKB_KEY_Home || event.key == XKB_KEY_End)))) {
+        int row, x;
+        pango_layout_index_to_line_x(element.layout, element.cursor, false, &row, &x);
+        if (event.key == XKB_KEY_Up) --row;
+        if (event.key == XKB_KEY_Down) ++row;
+        row = std::clamp(row, 0, pango_layout_get_line_count(element.layout) - 1);
+        auto* line = pango_layout_get_line_readonly(element.layout, row);
+        if (event.key == XKB_KEY_Home) element.cursor = line->start_index;
+        else if (event.key == XKB_KEY_End) element.cursor = line->start_index + line->length;
+        else {
+            int trailing;
+            pango_layout_line_x_to_index(line, x, &element.cursor, &trailing);
+            const auto* point = element.text.c_str() + element.cursor;
+            while (trailing-- > 0 && *point) point = g_utf8_next_char(point);
+            element.cursor = static_cast<int>(point - element.text.c_str());
+        }
+        if (!event.shift) element.anchor = element.cursor;
+        ++element.edit_revision; invalidate_element(s, s.focused); return -1;
+    }
     if (event.key == XKB_KEY_BackSpace || event.key == XKB_KEY_Delete) {
         const int start = begin != end ? begin : event.key == XKB_KEY_BackSpace ? adjacent_cursor(element, begin, -1) : begin;
         const int finish = begin != end ? end : event.key == XKB_KEY_Delete ? adjacent_cursor(element, end, 1) : end;
@@ -1397,13 +1421,14 @@ int dispatch_clipboard(Gui& gui) {
 
 void register_clipboard(lua_State* lua) {
     const luaL_Reg functions[] = {
-        {"clipboard_types", operation_call<clipboard_types>}, {"clipboard_read", operation_call<clipboard_read>},
-        {"clipboard_write", operation_call<clipboard_write>}, {"on_clipboard", operation_call<on_clipboard>},
-        {"clipboard_snapshot", operation_call<clipboard_snapshot>},
+        {"types", operation_call<clipboard_types>}, {"read", operation_call<clipboard_read>},
+        {"write", operation_call<clipboard_write>}, {"on_change", operation_call<on_clipboard>},
+        {"snapshot", operation_call<clipboard_snapshot>},
         {"drag_start", operation_call<drag_start>}, {"drag_accept", operation_call<drag_accept>}, {"drag_read", operation_call<drag_read>},
         {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, functions, 0);
+    luaL_newlib(lua, functions);
+    lua_setfield(lua, -2, "clipboard");
 }
 
 }
