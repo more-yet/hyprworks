@@ -29,7 +29,7 @@ void active_connections(InvocationState& state, Visit visit) {
     if (auto& b = state.tray; b && !b->closed) visit(*b, b->connection);
     for (auto& b : state.menus) if (b) visit(*b, b->connection);
     if (auto& b = state.shortcuts; b && !b->closed) visit(*b, b->connection);
-    if (auto& b = state.desktop; b && !b->closed) visit(*b, b->entries);
+    if (auto& b = state.desktop; b && !b->closed) visit(*b, b->connection);
     if (auto& b = state.polkit; b && !b->closed) visit(*b, b->agent);
     if (auto& b = state.pinentry; b && !b->closed) visit(*b, b->connection);
 }

@@ -51,15 +51,6 @@ int request(lua_State* lua) {
     }, 1);
 }
 
-template<int PinentryBinding::* callback>
-int subscribe(lua_State* lua) {
-    auto& binding = handle(lua);
-    const auto installed = replace_callback(lua, 2, binding.*callback, binding.closed);
-    if constexpr (callback == &PinentryBinding::on_change) binding.change_pending = installed;
-    if constexpr (callback == &PinentryBinding::on_status) binding.status_pending = installed;
-    return 0;
-}
-
 int respond(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
     static const char* decisions[]{"accept", "reject", "cancel", nullptr};
@@ -84,8 +75,8 @@ void register_pinentry(lua_State* lua) {
     luaL_newmetatable(lua, metatable);
     const luaL_Reg methods[]{
         {"status", guarded<status>}, {"request", guarded<request>}, {"respond", guarded<respond>},
-        {"on_status", guarded<subscribe<&PinentryBinding::on_status>>},
-        {"on_change", guarded<subscribe<&PinentryBinding::on_change>>}, {"close", guarded<close>}, {nullptr, nullptr}
+        {"on_status", guarded<observe_status<handle>>}, {"on_change", guarded<observe_change<handle>>},
+        {"close", guarded<close>}, {nullptr, nullptr}
     };
     luaL_setfuncs(lua, methods, 0);
     lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");

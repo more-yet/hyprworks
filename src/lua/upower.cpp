@@ -68,18 +68,6 @@ int power_status(lua_State* lua) {
         status.error, bool(binding.connection.snapshot()));
 }
 
-int power_on_status(lua_State* lua) {
-    auto& binding = power_handle(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-
-int power_on_change(lua_State* lua) {
-    auto& binding = power_handle(lua);
-    binding.change_pending = replace_callback(lua, 2, binding.on_change, binding.closed);
-    return 0;
-}
-
 int power_restart(lua_State* lua) {
     auto& binding = power_handle(lua, true);
     const auto result = binding.connection.start();
@@ -111,7 +99,7 @@ void register_upower(lua_State* lua) {
     luaL_newmetatable(lua, power_metatable);
     const luaL_Reg power_methods[] = {
         {"snapshot", guarded<power_snapshot>}, {"status", guarded<power_status>},
-        {"on_change", guarded<power_on_change>}, {"on_status", guarded<power_on_status>},
+        {"on_change", guarded<observe_change<power_handle>>}, {"on_status", guarded<observe_status<power_handle>>},
         {"refresh", guarded<power_refresh>}, {"restart", guarded<power_restart>}, {"close", guarded<power_close>}, {nullptr, nullptr}
     };
     luaL_setfuncs(lua, power_methods, 0);

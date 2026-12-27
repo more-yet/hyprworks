@@ -424,18 +424,6 @@ int bus_status(lua_State* lua) {
     return connection_status(lua, bus.closed ? "closed" : phases[static_cast<unsigned>(status.phase)], status.error);
 }
 
-int bus_on_event(lua_State* lua) {
-    auto& bus = bus_handle(lua);
-    replace_callback(lua, 2, bus.on_event, bus.closed);
-    return 0;
-}
-
-int bus_on_status(lua_State* lua) {
-    auto& bus = bus_handle(lua);
-    bus.status_pending = replace_callback(lua, 2, bus.on_status, bus.closed);
-    return 0;
-}
-
 int bus_close(lua_State* lua) {
     auto& bus = bus_handle(lua, true);
     ++bus.generation; bus.status_pending = false;
@@ -507,7 +495,7 @@ void register_dbus(lua_State* lua) {
         {"request_name", guarded<bus_request_name>}, {"release_name", guarded<bus_release_name>},
         {"owned_names", guarded<bus_owned_names>}, {"unexport", guarded<bus_unexport>},
         {"emit", guarded<bus_emit>}, {"set_property", guarded<bus_set_property>},
-        {"status", guarded<bus_status>}, {"on_status", guarded<bus_on_status>}, {"on_event", guarded<bus_on_event>},
+        {"status", guarded<bus_status>}, {"on_status", guarded<observe_status<bus_handle>>}, {"on_event", guarded<observe_event<bus_handle>>},
         {"close", guarded<bus_close>}, {nullptr, nullptr},
     };
     userdata_methods(lua, methods);

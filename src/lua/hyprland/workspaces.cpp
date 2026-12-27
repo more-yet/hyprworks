@@ -233,24 +233,6 @@ int workspace_restart(lua_State* lua) {
     return protected_call(lua, [&](lua_State* lua) { return push_operation(lua, result); }, 2);
 }
 
-int on_status(lua_State* lua) {
-    auto& binding = workspace(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-
-int on_change(lua_State* lua) {
-    auto& binding = workspace(lua);
-    binding.change_pending = replace_callback(lua, 2, binding.on_change, binding.closed);
-    return 0;
-}
-
-int on_result(lua_State* lua) {
-    auto& binding = workspace(lua);
-    replace_callback(lua, 2, binding.on_result, binding.closed);
-    return 0;
-}
-
 int workspace_close(lua_State* lua) {
     auto& binding = workspace(lua, true);
     untrack(lua, invocation(lua).workspaces, binding);
@@ -270,8 +252,8 @@ void register_workspaces(lua_State* lua) {
         {"snapshot", guarded<workspace_snapshot>}, {"status", guarded<workspace_status>},
         {"switch", guarded<workspace_switch>}, {"refresh", guarded<workspace_refresh>},
         {"restart", guarded<workspace_restart>}, {"close", guarded<workspace_close>},
-        {"on_change", guarded<on_change>}, {"on_status", guarded<on_status>},
-        {"on_result", guarded<on_result>}, {nullptr, nullptr}
+        {"on_change", guarded<observe_change<workspace>>}, {"on_status", guarded<observe_status<workspace>>},
+        {"on_result", guarded<observe_result<workspace>>}, {nullptr, nullptr}
     };
     userdata_methods(lua, methods);
     lua_pushcfunction(lua, guarded<workspace_close>);

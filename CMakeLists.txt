@@ -1,7 +1,11 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.8.0 LANGUAGES C CXX)
+project(hyprworks VERSION 0.8.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_compile_options(-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -59,17 +63,13 @@ target_compile_definitions(hyprworks PRIVATE
     HYPRWORKS_LAUNCH_HELPER_RELATIVE="${HYPRWORKS_HELPER_FROM_LIBRARY}/hyprworks-launch")
 
 add_executable(hyprworks-launch src/native/launch_helper.cpp)
-target_compile_features(hyprworks-launch PRIVATE cxx_std_23)
 target_include_directories(hyprworks-launch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(hyprworks-launch PRIVATE PkgConfig::GIO)
-target_compile_options(hyprworks-launch PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 add_dependencies(hyprworks hyprworks-launch)
 
 add_executable(hyprworks-print src/gui/printing_helper.cpp)
-target_compile_features(hyprworks-print PRIVATE cxx_std_23)
 target_link_libraries(hyprworks-print PRIVATE Cups::Cups)
-target_compile_options(hyprworks-print PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
-set_target_properties(hyprworks-launch hyprworks-print PROPERTIES CXX_EXTENSIONS OFF
+set_target_properties(hyprworks-launch hyprworks-print PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${HYPRWORKS_BUILD_ROOT}${CMAKE_INSTALL_FULL_LIBEXECDIR}")
 
 set(GUI_PROTOCOLS
@@ -106,8 +106,6 @@ foreach(protocol IN LISTS GUI_PROTOCOLS)
 endforeach()
 add_executable(hyprworks-clipboard src/clipboard.cpp "${CMAKE_CURRENT_BINARY_DIR}/ext-data-control-v1-protocol.c")
 target_include_directories(hyprworks-clipboard PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_compile_features(hyprworks-clipboard PRIVATE cxx_std_23)
-target_compile_options(hyprworks-clipboard PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 target_link_libraries(hyprworks-clipboard PRIVATE PkgConfig::WAYLAND)
 
 add_library(hyprworks-lua SHARED
@@ -133,14 +131,12 @@ add_dependencies(hyprworks-lua hyprworks-print)
 target_include_directories(hyprworks-lua PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(hyprworks-lua PROPERTIES EXPORT_NAME lua INSTALL_RPATH "$ORIGIN")
 foreach(target IN ITEMS hyprworks hyprworks-lua)
-    set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION}
+    set_target_properties(${target} PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION}
         LIBRARY_OUTPUT_DIRECTORY "${HYPRWORKS_BUILD_ROOT}${CMAKE_INSTALL_FULL_LIBDIR}")
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 endforeach()
 
 add_executable(hyprworks-cli src/runner.cpp)
 target_link_libraries(hyprworks-cli PRIVATE hyprworks::lua)
-target_compile_options(hyprworks-cli PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 target_compile_definitions(hyprworks-cli PRIVATE HYPRWORKS_VERSION="${PROJECT_VERSION}")
 file(RELATIVE_PATH HYPRWORKS_LIBRARY_FROM_BINARY "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
 set_target_properties(hyprworks-cli PROPERTIES OUTPUT_NAME hyprworks INSTALL_RPATH "$ORIGIN/${HYPRWORKS_LIBRARY_FROM_BINARY}")

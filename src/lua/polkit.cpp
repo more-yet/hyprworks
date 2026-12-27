@@ -50,16 +50,6 @@ int status(lua_State* lua) {
     return connection_status(lua, binding.closed ? "closed" : phases[static_cast<unsigned>(status.phase)], status.error);
 }
 
-int on_status(lua_State* lua) {
-    auto& binding = handle(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-int on_event(lua_State* lua) {
-    auto& binding = handle(lua);
-    replace_callback(lua, 2, binding.on_event, binding.closed);
-    return 0;
-}
 int restart(lua_State* lua) {
     auto& binding = handle(lua, true);
     const auto result = binding.agent.start(binding.options);
@@ -153,8 +143,8 @@ int dispatch_polkit(lua_State* lua, PolkitBinding& binding) {
 
 void register_polkit(lua_State* lua) {
     luaL_newmetatable(lua, polkit_type);
-    const luaL_Reg methods[] = {{"status", guarded<status>}, {"on_status", guarded<on_status>},
-        {"on_event", guarded<on_event>}, {"authenticate", guarded<authenticate>}, {"respond", guarded<respond>},
+    const luaL_Reg methods[] = {{"status", guarded<status>}, {"on_status", guarded<observe_status<handle>>},
+        {"on_event", guarded<observe_event<handle>>}, {"authenticate", guarded<authenticate>}, {"respond", guarded<respond>},
         {"cancel", guarded<cancel>}, {"restart", guarded<restart>}, {"close", guarded<close>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
     lua_pushcfunction(lua, guarded<close>); lua_setfield(lua, -2, "__close");

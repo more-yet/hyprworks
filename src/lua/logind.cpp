@@ -1,4 +1,4 @@
-#include "logind.hpp"
+#include "queued_observer.hpp"
 #include "callback.hpp"
 
 namespace hyprworks::lua {
@@ -68,21 +68,6 @@ int snapshot(lua_State* lua) {
         return 1;
     }, 1);
 }
-int status(lua_State* lua) {
-    const auto& binding = handle(lua, true);
-    const auto& status = binding.connection.status();
-    static const char* phases[] = {"stopped", "connecting", "ready", "failed"};
-    return connection_status(lua, binding.closed ? "closed" : phases[static_cast<unsigned>(status.phase)],
-        status.error, bool(binding.connection.snapshot()));
-}
-template<int LogindBinding::* callback>
-int subscribe(lua_State* lua) {
-    auto& binding = handle(lua);
-    const auto installed = replace_callback(lua, 2, binding.*callback, binding.closed);
-    if constexpr (callback == &LogindBinding::on_change) binding.change_pending = installed;
-    if constexpr (callback == &LogindBinding::on_status) binding.status_pending = installed;
-    return 0;
-}
 int close(lua_State* lua) {
     return close_queued_observer(lua, handle(lua, true), push_action_result);
 }
@@ -137,10 +122,9 @@ void register_logind(lua_State* lua) {
     using Connection = logind::Connection;
     luaL_newmetatable(lua, metatable);
     const luaL_Reg methods[] = {
-        {"snapshot", guarded<snapshot>}, {"status", guarded<status>},
-        {"on_change", guarded<subscribe<&LogindBinding::on_change>>},
-        {"on_status", guarded<subscribe<&LogindBinding::on_status>>},
-        {"on_result", guarded<subscribe<&LogindBinding::on_result>>},
+        {"snapshot", guarded<snapshot>}, {"status", guarded<queued_status<handle>>},
+        {"on_change", guarded<observe_change<handle>>}, {"on_status", guarded<observe_status<handle>>},
+        {"on_result", guarded<observe_result<handle>>},
         {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
         {"perform", guarded<perform>}, {"lock", guarded<lock>},
         {"set_locked", guarded<hint<&Connection::set_locked>>}, {"set_idle", guarded<hint<&Connection::set_idle>>},

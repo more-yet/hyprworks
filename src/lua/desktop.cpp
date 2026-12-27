@@ -47,7 +47,7 @@ int desktop_open(lua_State* lua) {
     if (!state.desktop) {
         state.desktop = std::make_unique<DesktopBinding>();
         auto& binding = *state.desktop;
-        const auto result = binding.entries.start();
+        const auto result = binding.connection.start();
         if (!result) {
             state.desktop.reset();
             return operation_result(lua, result);
@@ -55,20 +55,20 @@ int desktop_open(lua_State* lua) {
     }
     auto& binding = *state.desktop;
     const int result = retain_handle(lua, binding, desktop_metatable);
-    if (result < 0) { binding.closed = true; binding.entries.stop(); }
+    if (result < 0) { binding.closed = true; binding.connection.stop(); }
     return result;
 }
 
 int desktop_status(lua_State* lua) {
     const auto& binding = desktop_handle(lua, true);
-    const auto& status = binding.entries.status();
+    const auto& status = binding.connection.status();
     static const char* phases[] = {"stopped", "ready", "failed"};
     return connection_status(lua, binding.closed ? "closed" : phases[static_cast<unsigned>(status.phase)],
-        status.error, bool(binding.entries.snapshot()));
+        status.error, bool(binding.connection.snapshot()));
 }
 
 int desktop_snapshot(lua_State* lua) {
-    const auto snapshot = desktop_handle(lua, true).entries.snapshot();
+    const auto snapshot = desktop_handle(lua, true).connection.snapshot();
     return protected_call(lua, [&](lua_State* lua) {
         if (!snapshot) { lua_pushnil(lua); return 1; }
         lua_createtable(lua, 0, 2); identifier(lua, snapshot->revision); lua_setfield(lua, -2, "revision");
@@ -94,50 +94,22 @@ int desktop_snapshot(lua_State* lua) {
     }, 1);
 }
 
-int desktop_on_status(lua_State* lua) {
-    auto& binding = desktop_handle(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-
-int desktop_on_change(lua_State* lua) {
-    auto& binding = desktop_handle(lua);
-    binding.change_pending = replace_callback(lua, 2, binding.on_change, binding.closed);
-    return 0;
-}
-
-int desktop_on_result(lua_State* lua) {
-    auto& binding = desktop_handle(lua);
-    replace_callback(lua, 2, binding.on_result, binding.closed);
-    return 0;
-}
-
 int desktop_refresh(lua_State* lua) {
-    desktop_handle(lua).entries.refresh();
+    desktop_handle(lua).connection.refresh();
     return 0;
 }
 
 int desktop_restart(lua_State* lua) {
     auto& binding = desktop_handle(lua, true);
     if (binding.result) return operation_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
-    const auto result = binding.entries.start();
+    const auto result = binding.connection.start();
     binding.closed = false; ++binding.generation;
     binding.status_pending = true; binding.change_pending = result.has_value();
     return operation_result(lua, result);
 }
 
 int desktop_close(lua_State* lua) {
-    auto& binding = desktop_handle(lua, true);
-    auto result = binding.entries.stop();
-    if (binding.result) result = std::exchange(binding.result, {});
-    binding.closed = true; ++binding.generation; binding.status_pending = binding.change_pending = false;
-    unref(lua, binding.on_status);
-    unref(lua, binding.on_change);
-    unref(lua, binding.on_result);
-    return protected_call(lua, [&](lua_State* lua) {
-        if (result) push_action_result(lua, *result); else lua_pushnil(lua);
-        return 1;
-    }, 1);
+    return close_action_observer(lua, desktop_handle(lua, true), push_action_result);
 }
 
 int desktop_launch(lua_State* lua) {
@@ -158,7 +130,7 @@ int desktop_launch(lua_State* lua) {
     }
     auto& binding = desktop_handle(lua);
     if (binding.result) return request_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
-    return request_result(lua, binding.entries.launch(id, std::span(uris).first(count), action, token, scope));
+    return request_result(lua, binding.connection.launch(id, std::span(uris).first(count), action, token, scope));
 }
 
 int open_uri(lua_State* lua) {
@@ -173,7 +145,7 @@ int open_uri(lua_State* lua) {
 
 int desktop_cancel(lua_State* lua) {
     const auto action = check_uint64(lua, 2, 1);
-    return operation_result(lua, desktop_handle(lua).entries.cancel(action));
+    return operation_result(lua, desktop_handle(lua).connection.cancel(action));
 }
 
 }
@@ -229,7 +201,8 @@ void register_desktop(lua_State* lua) {
     lua_pushcfunction(lua, guarded<mime_lookup>); lua_setfield(lua, -2, "mime_types");
     luaL_newmetatable(lua, desktop_metatable);
     const luaL_Reg desktop_methods[] = {{"status", guarded<desktop_status>}, {"snapshot", guarded<desktop_snapshot>},
-        {"on_status", guarded<desktop_on_status>}, {"on_change", guarded<desktop_on_change>}, {"on_result", guarded<desktop_on_result>},
+        {"on_status", guarded<observe_status<desktop_handle>>}, {"on_change", guarded<observe_change<desktop_handle>>},
+        {"on_result", guarded<observe_result<desktop_handle>>},
         {"refresh", guarded<desktop_refresh>}, {"restart", guarded<desktop_restart>},
         {"launch", guarded<desktop_launch>}, {"cancel", guarded<desktop_cancel>}, {"close", guarded<desktop_close>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, desktop_methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");

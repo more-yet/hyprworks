@@ -1,4 +1,4 @@
-#include "connectivity.hpp"
+#include "queued_observer.hpp"
 #include "callback.hpp"
 #include "dbus_value.hpp"
 
@@ -148,21 +148,6 @@ int snapshot(lua_State* lua) {
         lua_setfield(lua, -2, "interactions");
         return 1;
     }, 1);
-}
-int status(lua_State* lua) {
-    const auto& binding = handle(lua, true);
-    const auto& status = binding.connection.status();
-    static const char* phases[] = {"stopped", "connecting", "ready", "failed"};
-    return connection_status(lua, binding.closed ? "closed" : phases[static_cast<unsigned>(status.phase)],
-        status.error, bool(binding.connection.snapshot()));
-}
-template<int ConnectivityBinding::* callback>
-int subscribe(lua_State* lua) {
-    auto& binding = handle(lua);
-    const auto installed = replace_callback(lua, 2, binding.*callback, binding.closed);
-    if constexpr (callback == &ConnectivityBinding::on_change) binding.change_pending = installed;
-    if constexpr (callback == &ConnectivityBinding::on_status) binding.status_pending = installed;
-    return 0;
 }
 void push_result(lua_State* lua, const connectivity::Result& result) {
     push_action_result(lua, result); string_field(lua, "path", result.path);
@@ -314,10 +299,9 @@ void register_connectivity(lua_State* lua) {
     using Connection = connectivity::Connection;
     luaL_newmetatable(lua, metatable);
     const luaL_Reg methods[] = {
-        {"snapshot", guarded<snapshot>}, {"status", guarded<status>},
-        {"on_change", guarded<subscribe<&ConnectivityBinding::on_change>>},
-        {"on_status", guarded<subscribe<&ConnectivityBinding::on_status>>},
-        {"on_result", guarded<subscribe<&ConnectivityBinding::on_result>>},
+        {"snapshot", guarded<snapshot>}, {"status", guarded<queued_status<handle>>},
+        {"on_change", guarded<observe_change<handle>>}, {"on_status", guarded<observe_status<handle>>},
+        {"on_result", guarded<observe_result<handle>>},
         {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
         {"agent", guarded<agent>}, {"respond", guarded<respond>}, {"cancel", guarded<cancel>},
         {"request_settings", guarded<request_settings>},

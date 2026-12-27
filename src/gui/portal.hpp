@@ -246,7 +246,8 @@ struct Portal {
     std::expected<void, std::string> close_dialog(std::size_t index, std::uint32_t response = 2,
         dbus::Value results = {"a{sv}", dbus::Body{}});
     void refresh_sources();
-    dbus::Body snapshot() const;
+    dbus::Value session_snapshot() const;
+    dbus::Value request_snapshot() const;
     void method(const dbus::Event& event);
     void choose(std::uint64_t token, std::uint64_t revision, const std::vector<std::string>& sources, std::uint32_t persistence);
     void dismiss(std::uint64_t token);

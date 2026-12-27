@@ -142,42 +142,6 @@ int menu_status(lua_State* lua) {
         status.error, bool(binding.connection.snapshot()));
 }
 
-int tray_on_status(lua_State* lua) {
-    auto& binding = tray_handle(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-
-int tray_on_change(lua_State* lua) {
-    auto& binding = tray_handle(lua);
-    binding.change_pending = replace_callback(lua, 2, binding.on_change, binding.closed);
-    return 0;
-}
-
-int tray_on_result(lua_State* lua) {
-    auto& binding = tray_handle(lua);
-    replace_callback(lua, 2, binding.on_result, binding.closed);
-    return 0;
-}
-
-int menu_on_status(lua_State* lua) {
-    auto& binding = menu_handle(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-
-int menu_on_change(lua_State* lua) {
-    auto& binding = menu_handle(lua);
-    binding.change_pending = replace_callback(lua, 2, binding.on_change, binding.closed);
-    return 0;
-}
-
-int menu_on_result(lua_State* lua) {
-    auto& binding = menu_handle(lua);
-    replace_callback(lua, 2, binding.on_result, binding.closed);
-    return 0;
-}
-
 int menu_on_activation(lua_State* lua) {
     auto& binding = menu_handle(lua);
     replace_callback(lua, 2, binding.on_activation, binding.closed);
@@ -317,13 +281,15 @@ int dispatch_menu(lua_State* lua, MenuBinding& binding) {
 void register_tray(lua_State* lua) {
     const luaL_Reg tray_methods[] = {
         {"snapshot", guarded<tray_snapshot>}, {"status", guarded<tray_status>},
-        {"on_status", guarded<tray_on_status>}, {"on_change", guarded<tray_on_change>}, {"on_result", guarded<tray_on_result>},
+        {"on_status", guarded<observe_status<tray_handle>>}, {"on_change", guarded<observe_change<tray_handle>>},
+        {"on_result", guarded<observe_result<tray_handle>>},
         {"refresh", guarded<tray_refresh>}, {"restart", guarded<tray_restart>}, {"close", guarded<tray_close>},
         {"action", guarded<tray_action>}, {"scroll", guarded<tray_scroll>}, {nullptr, nullptr}
     };
     const luaL_Reg menu_methods[] = {
         {"snapshot", guarded<menu_snapshot>}, {"status", guarded<menu_status>},
-        {"on_status", guarded<menu_on_status>}, {"on_change", guarded<menu_on_change>}, {"on_result", guarded<menu_on_result>},
+        {"on_status", guarded<observe_status<menu_handle>>}, {"on_change", guarded<observe_change<menu_handle>>},
+        {"on_result", guarded<observe_result<menu_handle>>},
         {"on_activation", guarded<menu_on_activation>}, {"refresh", guarded<menu_refresh>},
         {"restart", guarded<menu_restart>}, {"close", guarded<menu_close>},
         {"about_to_show", guarded<menu_about_to_show>}, {"event", guarded<menu_event>}, {nullptr, nullptr}

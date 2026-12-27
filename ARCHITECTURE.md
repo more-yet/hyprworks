@@ -1,6 +1,6 @@
 # Architecture
 
-Hyprworks runs Lua desktop applications on Linux and Hyprland. Lua owns
+Hyprworks runs Lua applications on Linux and Hyprland. Lua owns
 presentation, configuration and policy. Native code owns protocols, rendering,
 resource lifetimes and asynchronous work.
 
@@ -177,10 +177,6 @@ client-requested expiry, framing and disconnect handling belong to native code; 
 the prompt and decision. Native response buffers are bounded and wiped after
 writing or closure. An open pinentry connection blocks reload.
 
-Fcitx configuration composes the existing D-Bus client with Lua editors.
-Script dialogs compose entry arguments, surfaces, stdout and exit codes.
-These integrations use the existing invocation and resource lifetimes.
-
 ## Locking, idle and displays
 
 Session locking uses ext-session-lock-v1 with output-owned opaque surfaces and
@@ -230,8 +226,7 @@ Reload replaces the invocation. After 50 ms without another watched change,
 the runtime compiles the entry in a temporary Lua state before requesting reload.
 Read and syntax errors leave the current invocation active. Explicit reloads
 bypass this check. The new invocation reads the files again, and only execution
-resolves modules. Persistent entries use `--no-watch` and can communicate with
-reloadable UI through D-Bus.
+resolves modules.
 
 Shutdown stops admission, retires callbacks, cancels disposable work and drains
 owned jobs through the event loop. Recording finalizes admitted frames. Detached

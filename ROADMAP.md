@@ -1,7 +1,7 @@
 # Road to 1.0
 
-The release target is a Lua desktop that can stay up through a normal Hyprland
-session. The criteria below apply to the installed package as well as the build
+The release target is a stable Lua and C++ runtime for Hyprland.
+The criteria below apply to the installed package as well as the build
 tree. Record the versions, observations and remaining failures for each candidate
 before promoting it.
 
@@ -15,9 +15,9 @@ before promoting it.
 - Interrupt audio, Wayland, D-Bus and portal connections independently. Check
   recovery or a clear terminal error, including the fate of files in progress.
 
-## 0.8.0 — UI and developer experience
+## 0.8.x — UI and developer experience
 
-- Run the documented examples from a fresh configuration. Check diagnostics
+- Run the API examples in fresh invocations. Check diagnostics
   for bad entries, missing modules, invalid properties and retired handles.
 - Exercise keyboard navigation, pointer and touch interaction, UTF-8 selection,
   IME composition, password privacy and AT-SPI actions in the same applications.
@@ -26,7 +26,7 @@ before promoting it.
 
 ## 0.9.0 — Performance and API review
 
-- Compare an idle panel, a scrolling list and a recording session against the
+- Compare an idle surface, a scrolling list and a recording session against the
   previous release on the same machine. Record CPU time, resident memory,
   frame timing, dropped frames and descriptor counts over repeated reloads.
 - Reconcile public names, return values, errors, callback order, limits and
@@ -37,9 +37,9 @@ before promoting it.
 
 ## 1.0.0 — Release candidate
 
-- Run a full desktop session on current Arch Linux and Hyprland, including
-  output hotplug, suspend/resume, lock recovery, authentication, clipboard,
-  portals, recording and logout. Use a disposable session for failure cases.
+- Verify runtime behavior on current Arch Linux and Hyprland across output
+  hotplug, suspend/resume, lock recovery, authentication, clipboard transfers,
+  portal requests, recording and shutdown. Isolate failure cases.
 - Resolve outstanding crashes, data loss, privacy regressions and unbounded
   resource growth. Repeat affected scenarios on the packaged candidate.
 - Publish the supported Lua and CLI contracts, upgrade instructions and known

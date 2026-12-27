@@ -5,6 +5,34 @@
 
 namespace hyprworks::lua {
 
+template<auto Handle>
+int observe_status(lua_State* lua) {
+    auto& binding = Handle(lua, false);
+    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
+    return 0;
+}
+
+template<auto Handle>
+int observe_change(lua_State* lua) {
+    auto& binding = Handle(lua, false);
+    binding.change_pending = replace_callback(lua, 2, binding.on_change, binding.closed);
+    return 0;
+}
+
+template<auto Handle>
+int observe_result(lua_State* lua) {
+    auto& binding = Handle(lua, false);
+    replace_callback(lua, 2, binding.on_result, binding.closed);
+    return 0;
+}
+
+template<auto Handle>
+int observe_event(lua_State* lua) {
+    auto& binding = Handle(lua, false);
+    replace_callback(lua, 2, binding.on_event, binding.closed);
+    return 0;
+}
+
 template<class Binding>
 int open_observer(lua_State* lua, std::unique_ptr<Binding>& slot, const char* metatable) {
     if (invocation(lua).closing) return luaL_error(lua, "invocation is shutting down");

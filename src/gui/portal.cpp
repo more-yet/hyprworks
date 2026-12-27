@@ -350,12 +350,13 @@ void Portal::refresh_sources() {
     ++revision; sources = std::move(next); changed = true;
 }
 
-Body Portal::snapshot() const {
-    Body requests, offered, pending;
+Value Portal::session_snapshot() const {
+    Body records;
+    records.reserve(sessions.size());
     for (const auto& session : sessions) {
         static const char* phases[] = {"created", "selected", "choosing", "starting", "streaming"};
         static const char* kinds[] = {"screen", "shortcuts", "input", "monitor", "remote"};
-        requests.push_back(dictionary({{"id", number(session.token, "t")}, {"app_id", text(session.app)},
+        records.push_back(dictionary({{"id", number(session.token, "t")}, {"app_id", text(session.app)},
             {"kind", text(kinds[static_cast<unsigned>(session.kind)])},
             {"revision", number(1, "t")}, {"capabilities", number(session.types)},
             {"session_path", text(session.path)}, {"request_path", text(session.request_path)},
@@ -363,23 +364,22 @@ Body Portal::snapshot() const {
             {"types", number(session.types)}, {"multiple", {"b", session.multiple}},
             {"clipboard_requested", {"b", session.clipboard_requested}},
             {"persist_mode", number(session.requested_persistence)}}));
-        if (session.restore_data) add_field(std::get<Body>(requests.back().data), "restore_data", *session.restore_data);
-        if (session.requested_devices) add_field(std::get<Body>(requests.back().data), "devices", number(*session.requested_devices));
+        if (session.restore_data) add_field(std::get<Body>(records.back().data), "restore_data", *session.restore_data);
+        if (session.requested_devices) add_field(std::get<Body>(records.back().data), "devices", number(*session.requested_devices));
     }
-    for (const auto& source : sources)
-        offered.push_back(dictionary({{"id", text(source.id)}, {"title", text(source.title)},
-            {"app_id", text(source.app_id)}, {"type", number(source.type)},
-            {"output", number(source.output)}, {"window", text(source.window)},
-            {"x", {"i", std::int64_t(source.x)}}, {"y", {"i", std::int64_t(source.y)}},
-            {"width", {"i", std::int64_t(source.width)}}, {"height", {"i", std::int64_t(source.height)}}}));
+    return {"aa{sv}", std::move(records)};
+}
+
+Value Portal::request_snapshot() const {
+    Body pending;
+    pending.reserve(dialogs.size() + inhibitors.size() + notifications.size());
     for (const auto& dialog : dialogs) pending.push_back(dialog.snapshot());
     for (const auto& inhibitor : inhibitors) pending.push_back(dictionary({
         {"id", number(inhibitor.token, "t")}, {"kind", text("inhibitor")}, {"app_id", text(inhibitor.app)},
         {"request_path", text(inhibitor.path)}, {"reason", text(inhibitor.reason)},
         {"flags", number(inhibitor.flags)}, {"acquired", {"b", inhibitor.acquired}}}));
     for (const auto& notification : notifications) pending.push_back(notification.snapshot());
-    return {number(revision, "t"), {"aa{sv}", std::move(requests)},
-        {"aa{sv}", std::move(offered)}, {"aa{sv}", std::move(pending)}};
+    return {"aa{sv}", std::move(pending)};
 }
 
 void Portal::method(const dbus::Event& event) {

@@ -1,13 +1,12 @@
 # Hyprworks API guide
 
-See [README.md](README.md) for setup and the [runtime architecture](ARCHITECTURE.md)
+See [README.md](README.md) for installation and the [runtime architecture](ARCHITECTURE.md)
 for the ownership and execution contracts.
 
 ## Entry and lifetime
 
 `local hw = require("hyprworks")` loads the runtime API. `hw.version` is the
-runtime version string, also printed by `hyprworks --version`. For optional
-features, check the function you need, for example `if hw.gsettings then`.
+runtime version string, also printed by `hyprworks --version`.
 `arg[0]` is the absolute entry path. Arguments following `--` start at `arg[1]`.
 The entry must be a regular Lua source file of at most 4 MiB. Local module
 lookup tries `?.lua` and `?/init.lua` under the entry directory first.
@@ -117,21 +116,12 @@ submitting another write that depends on it.
 
 Use an installed, fixed-path schema and a string, boolean, signed or unsigned
 32-bit integer, or double key. Pass strings directly without GVariant quoting.
-The schema defines allowed ranges and enum values. For example, use
-`"prefer-dark"` for `org.gnome.desktop.interface`'s `color-scheme`.
+The schema defines allowed ranges and enum values.
 
 `hw.gsettings.watch(schema, key, callback)` returns a persistent watch or
 `nil, error`. It calls `callback(watch, value)` initially and on changes,
 coalescing notifications to the latest value. `watch:close()` or Lua `<close>`
 ends delivery. Up to 64 watches share the invocation's event loop.
-
-```lua
-local hw = require("hyprworks")
-local schema = "org.gnome.desktop.interface"
-local watch = assert(hw.gsettings.watch(schema, "color-scheme", function(_, scheme)
-    print("Color scheme:", scheme)
-end))
-```
 
 ### Headless Hyprland IPC
 
@@ -416,8 +406,7 @@ daemons and edited connection profiles retire their old IDs.
 | Bluetooth adapter | `name`, `address`, `powered`, `discovering`, `discoverable`, `pairable`, `discovery_owned` |
 | Bluetooth device | `adapter`, `name`, `address`, `icon`, `paired`, `connected`, `trusted`, `blocked`, `services_resolved`, `uuids`, optional `rssi` and `battery` |
 
-State codes and wireless flags retain their NetworkManager values. The shell
-chooses labels, grouping, sorting and preferred devices.
+State codes and wireless flags retain their NetworkManager values.
 
 #### Operations
 
@@ -516,7 +505,7 @@ remain available for presentation.
 NetworkManager settings. Unlike `profile_settings`, these may contain secrets.
 They are retained privately until retirement, not copied into recurring
 snapshots. VPN dictionaries and binary credentials retain their backend types.
-The application chooses which agent-owned secrets to store in oo7 and honors
+The application chooses which agent-owned secrets to store and honors
 NetworkManager secret flags; Hyprworks does not persist them automatically.
 Do not prompt or unlock a keyring interactively when the request forbids it.
 
@@ -531,7 +520,7 @@ transport copies and strings returned to Lua are not guaranteed to be erased.
 
 ### Keyring
 
-`hw.keyring()` opens an asynchronous connection to oo7's Secret Service through
+`hw.keyring()` opens an asynchronous connection to the Secret Service through
 libsecret. It works in headless entries using the session D-Bus connection.
 
 | Method | Operation |
@@ -576,7 +565,6 @@ Closing returns result metadata. Cancellation retires local waiting;
 the handle becomes reusable after native work drains.
 
 Keep secret strings only as long as needed. Lua strings cannot be reliably wiped.
-The session's Secret portal is provided by oo7.
 
 ### Logind, power profiles and brightness
 
@@ -864,41 +852,6 @@ admission. Observe `on_status` for transport failure and release client state.
 Outgoing calls wait for a reply, cancellation or destination-owner loss.
 Incoming requests remain pending until reply, removal or caller disappearance.
 
-### Fcitx configuration
-
-Fcitx5 exposes `org.fcitx.Fcitx.Controller1` at `/controller` on session-bus
-name `org.fcitx.Fcitx5`. Use `bus:call` with `destination`, `path`, `interface`,
-`member`, `signature` and `arguments`. Replies arrive
-as `reply` events with the returned request ID and either `arguments` or `error`.
-Arrays and structs are Lua arrays, dictionaries are tables, and variants are
-`{signature = "...", value = ...}`.
-
-| Method | Input | Output |
-|---|---|---|
-| `GetConfig` | `s` URI | `va(sa(sssva{sv}))` values and schema |
-| `SetConfig` | `sv` URI and values | none |
-| `InputMethodGroups` | none | `as` names |
-| `InputMethodGroupInfo` | `s` group | `sa(ss)` default layout and method/layout pairs |
-| `SetInputMethodGroupInfo` | `ssa(ss)` group, layout, pairs | none |
-| `AddInputMethodGroup`, `RemoveInputMethodGroup`, `SwitchInputMethodGroup` | `s` group | none |
-| `AvailableInputMethods` | none | `a(ssssssb)` method metadata |
-| `CurrentInputMethod`, `CurrentInputMethodGroup` | none | `s` |
-| `SetCurrentIM` | `s` method | none |
-| `GetAddonsV2` | none | `a(sssibbbasas)` addon metadata |
-| `SetAddonsState` | `a(sb)` addon/enabled pairs | none |
-
-Configuration URIs include `fcitx://config/global`, `fcitx://config/addon/NAME`
-and `fcitx://config/inputmethod/NAME`. Values form a recursive tree of `a{sv}`
-variants with `s` leaves. Booleans use `"True"`/`"False"` strings; lists use
-decimal-string keys starting at `"0"`. A schema section contains its name and
-options; each option contains name, type, label, default variant and constraints.
-
-Preserve unedited values when submitting a configuration tree. Use the
-`GetConfig` reply's unique `sender` for the corresponding `SetConfig` destination
-so a restarted engine cannot receive edits based on the previous instance.
-Refetch after saving to display the engine's accepted values. Lua owns editor
-selection, validation and application policy.
-
 ### Desktop portals
 
 `hw.portal(options)` starts the GUI invocation's native backend and returns a
@@ -909,38 +862,8 @@ API and permission policy; the Lua application owns presentation and decisions.
 No application-side D-Bus connection is needed to drive the handle.
 Only one backend may be open per invocation.
 
-Both `appearance` and `lockdown` are required, with every field shown below.
-These values are explicit application choices, not backend defaults:
-
-```lua
-local portal = hw.portal {
-    max_fps = 30,
-    appearance = {
-        color_scheme = 1,
-        accent = {-1, -1, -1},
-        contrast = 0,
-        reduced_motion = 0,
-    },
-    lockdown = {
-        disable_printing = false,
-        disable_save_to_disk = false,
-        disable_application_handlers = false,
-        disable_location = true,
-        disable_camera = false,
-        disable_microphone = false,
-        disable_sound_output = false,
-    },
-}
-
-portal:on_change(function(handle)
-    local snapshot = handle:snapshot()
-    print(snapshot.ready, #snapshot.requests)
-    for _, result in ipairs(handle:take_results()) do
-        print(result.id, result.outcome, result.may_have_executed)
-    end
-end)
-```
-
+`options` requires complete `appearance` and `lockdown` tables as described in
+[Appearance and lockdown](#appearance-and-lockdown).
 `max_fps` is optional, defaults to 30, and accepts integers from 1 to 60.
 `screenshot_directory` optionally selects an absolute, private result directory;
 its default is `$XDG_RUNTIME_DIR/hyprworks-screenshots`.
@@ -971,7 +894,8 @@ A snapshot is a plain Lua table containing:
   not whether a request or asynchronous operation has completed.
 - `source_revision`: decimal-string revision of the offered source list.
 - `sessions`: screen, shortcut, input-capture, remote-desktop and monitor sessions.
-- `sources`: available capture sources.
+- `sources`: available capture sources with `id`, `title`, `app_id`, `type`
+  (1 for output, 2 for window), `output`, `window`, `x`, `y`, `width` and `height`.
 - `requests`: dialogs, inhibitors and notifications, distinguished by `kind`.
 - `appearance` and `lockdown`: the currently published application inputs.
 - `failures`: up to 32 recent session failures, each with decimal-string session
@@ -1036,12 +960,11 @@ for the handle's lifetime, including frontend reconnections. `ReadAll` accepts
 exact namespaces or trailing `*`; an empty array or empty pattern matches all.
 `Read` returns `org.freedesktop.portal.Error.NotFound` for unknown namespaces or keys.
 
-`portal:lockdown(values)` likewise requires all seven booleans from the example.
-They publish the standard Lockdown properties `disable-printing`,
-`disable-save-to-disk`, `disable-application-handlers`, `disable-location`,
-`disable-camera`, `disable-microphone` and `disable-sound-output`.
-Changes emit `PropertiesChanged`. These are application policy inputs supplied
-to the frontend, not an inferred or permanently unrestricted desktop policy.
+`portal:lockdown(values)` requires seven booleans: `disable_printing`,
+`disable_save_to_disk`, `disable_application_handlers`, `disable_location`,
+`disable_camera`, `disable_microphone` and `disable_sound_output`. The standard
+Lockdown properties use hyphens in place of underscores.
+Changes emit `PropertiesChanged`.
 If an update fails partway through, the snapshot reflects properties already
 published; failure does not roll back earlier property updates.
 
@@ -1214,7 +1137,7 @@ These requests use `respond` and share dialog cancellation and owner checks:
 
 Inhibit reservations appear in `snapshot.requests` with `kind = "inhibitor"`,
 `id`, `request_path`, `app_id`, `reason`, `flags` and `acquired`. Flags 1/2 reserve
-logout/user switching for the shell's policy; flags 4/8 also hold native logind sleep/idle
+logout/user switching; flags 4/8 also hold native logind sleep/idle
 inhibitors. Request closure, frontend departure and service loss release leases.
 Monitor sessions report the current locked hint and shutdown state.
 
@@ -1314,9 +1237,7 @@ assert(p:close_input())
 `hw.process.scope(name, argv, directory?)` detaches `systemd-run --user --scope`
 for `app-hyprworks-NAME.scope`. Names accept ASCII letters, digits, `_` and `-`
 up to 128 bytes. Success confirms execution of `systemd-run`; check `scopes()`
-for resulting units. The invocation does not reap the application. Persistent
-background work can use a dedicated service entry that owns its child, lock and
-session-bus name. `--no-watch` keeps that invocation running across file edits.
+for resulting units. The invocation does not reap the application.
 
 `hw.ready()` announces systemd readiness. `hw.monotonic()` returns monotonic
 seconds for elapsed-time measurements.
@@ -1548,7 +1469,7 @@ loads a source independently of a surface:
 
 ```lua
 local operation = assert(hw.media.load_image({
-    path = wallpaper, max_width = 512, max_height = 512,
+    path = image_path, max_width = 512, max_height = 512,
 }, function(_, result)
     if result.success then preview:set {source = result.source} end
 end))

@@ -131,18 +131,6 @@ int notification_status(lua_State* lua) {
     return connection_status(lua, binding.closed ? "closed" : phases[static_cast<unsigned>(status.phase)], status.error);
 }
 
-int notification_on_status(lua_State* lua) {
-    auto& binding = notification_handle(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-
-int notification_on_event(lua_State* lua) {
-    auto& binding = notification_handle(lua);
-    replace_callback(lua, 2, binding.on_event, binding.closed);
-    return 0;
-}
-
 int notification_invoke(lua_State* lua) {
     const auto id = check_integer(lua, 2);
     luaL_argcheck(lua, id > 0 && id <= UINT32_MAX, 2, "invalid notification identifier");
@@ -198,7 +186,7 @@ void register_notifications(lua_State* lua) {
     luaL_newmetatable(lua, notification_metatable);
     const luaL_Reg notification_methods[] = {
         {"get", guarded<notification_get>}, {"snapshot", guarded<notification_snapshot>}, {"status", guarded<notification_status>},
-        {"on_status", guarded<notification_on_status>}, {"on_event", guarded<notification_on_event>},
+        {"on_status", guarded<observe_status<notification_handle>>}, {"on_event", guarded<observe_event<notification_handle>>},
         {"dismiss", guarded<notification_dismiss>}, {"invoke", guarded<notification_invoke>},
         {"restart", guarded<notification_restart>}, {"close", guarded<notification_close>}, {nullptr, nullptr}
     };

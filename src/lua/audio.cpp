@@ -1,4 +1,4 @@
-#include "audio.hpp"
+#include "action_observer.hpp"
 #include "callback.hpp"
 
 #include <array>
@@ -69,24 +69,6 @@ int audio_status(lua_State* lua) {
         status.error, bool(binding.connection.snapshot()));
 }
 
-int audio_on_status(lua_State* lua) {
-    auto& binding = audio_handle(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-
-int audio_on_change(lua_State* lua) {
-    auto& binding = audio_handle(lua);
-    binding.change_pending = replace_callback(lua, 2, binding.on_change, binding.closed);
-    return 0;
-}
-
-int audio_on_result(lua_State* lua) {
-    auto& binding = audio_handle(lua);
-    replace_callback(lua, 2, binding.on_result, binding.closed);
-    return 0;
-}
-
 int audio_restart(lua_State* lua) {
     auto& binding = audio_handle(lua, true);
     return operation_result(lua, restart_observer(binding));
@@ -147,8 +129,8 @@ void register_audio(lua_State* lua) {
     luaL_newmetatable(lua, audio_metatable);
     const luaL_Reg audio_methods[] = {
         {"snapshot", guarded<audio_snapshot>}, {"status", guarded<audio_status>},
-        {"on_change", guarded<audio_on_change>}, {"on_status", guarded<audio_on_status>},
-        {"on_result", guarded<audio_on_result>}, {"refresh", guarded<audio_refresh>}, {"restart", guarded<audio_restart>},
+        {"on_change", guarded<observe_change<audio_handle>>}, {"on_status", guarded<observe_status<audio_handle>>},
+        {"on_result", guarded<observe_result<audio_handle>>}, {"refresh", guarded<audio_refresh>}, {"restart", guarded<audio_restart>},
         {"set_volume", guarded<audio_set_volume>}, {"set_mute", guarded<audio_set_mute>},
         {"set_default", guarded<audio_set_default>},
         {"close", guarded<audio_close>}, {nullptr, nullptr}

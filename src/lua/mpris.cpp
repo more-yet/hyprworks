@@ -1,4 +1,4 @@
-#include "mpris.hpp"
+#include "action_observer.hpp"
 #include "callback.hpp"
 
 #include <utility>
@@ -70,24 +70,6 @@ int media_status(lua_State* lua) {
     static const char* phases[] = {"stopped", "connecting", "synchronizing", "ready", "failed"};
     return connection_status(lua, binding.closed ? "closed" : phases[static_cast<unsigned>(status.phase)],
         status.error, bool(binding.connection.snapshot()));
-}
-
-int media_on_status(lua_State* lua) {
-    auto& binding = media_handle(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-
-int media_on_change(lua_State* lua) {
-    auto& binding = media_handle(lua);
-    binding.change_pending = replace_callback(lua, 2, binding.on_change, binding.closed);
-    return 0;
-}
-
-int media_on_result(lua_State* lua) {
-    auto& binding = media_handle(lua);
-    replace_callback(lua, 2, binding.on_result, binding.closed);
-    return 0;
 }
 
 int media_refresh(lua_State* lua) {
@@ -166,7 +148,8 @@ void register_mpris(lua_State* lua) {
     luaL_newmetatable(lua, media_metatable);
     const luaL_Reg media_methods[] = {
         {"snapshot", guarded<media_snapshot>}, {"status", guarded<media_status>},
-        {"on_change", guarded<media_on_change>}, {"on_status", guarded<media_on_status>}, {"on_result", guarded<media_on_result>},
+        {"on_change", guarded<observe_change<media_handle>>}, {"on_status", guarded<observe_status<media_handle>>},
+        {"on_result", guarded<observe_result<media_handle>>},
         {"refresh", guarded<media_refresh>}, {"restart", guarded<media_restart>}, {"close", guarded<media_close>},
         {"action", guarded<media_action>}, {"seek", guarded<media_seek>},
         {"set_position", guarded<media_set_position>}, {"set_volume", guarded<media_set_volume>},

@@ -26,18 +26,6 @@ int status(lua_State* lua) {
     return connection_status(lua, binding.closed ? "closed" : phases[static_cast<unsigned>(status.phase)], status.error);
 }
 
-int on_status(lua_State* lua) {
-    auto& binding = handle(lua);
-    binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);
-    return 0;
-}
-
-int on_result(lua_State* lua) {
-    auto& binding = handle(lua);
-    replace_callback(lua, 2, binding.on_result, binding.closed);
-    return 0;
-}
-
 void push_result(lua_State* lua, const keyring::Result& result, bool include_secret) {
     push_action_result(lua, result);
     if (result.found) { lua_pushboolean(lua, *result.found); lua_setfield(lua, -2, "found"); }
@@ -160,7 +148,7 @@ int dispatch_keyring(lua_State* lua, KeyringBinding& binding) {
 void register_keyring(lua_State* lua) {
     luaL_newmetatable(lua, metatable);
     const luaL_Reg methods[] = {
-        {"status", guarded<status>}, {"on_status", guarded<on_status>}, {"on_result", guarded<on_result>},
+        {"status", guarded<status>}, {"on_status", guarded<observe_status<handle>>}, {"on_result", guarded<observe_result<handle>>},
         {"lookup", guarded<lookup>}, {"store", guarded<store>}, {"remove", guarded<remove>},
         {"cancel", guarded<cancel>}, {"close", guarded<close>}, {"restart", guarded<restart>}, {nullptr, nullptr},
     };

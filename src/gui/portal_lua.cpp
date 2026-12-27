@@ -116,7 +116,10 @@ void push_portal_value(lua_State* lua, const Value& value) {
 
 int portal_snapshot(lua_State* lua) {
     const auto& portal = *portal_handle(lua).portal;
-    const auto values = portal.snapshot();
+    const auto revision = portal.revision;
+    const auto sources = portal.sources;
+    const auto sessions = portal.session_snapshot();
+    const auto requests = portal.request_snapshot();
     const auto appearance = portal.appearance;
     const auto restrictions = portal.restrictions;
     const auto failures = portal.failures;
@@ -124,12 +127,26 @@ int portal_snapshot(lua_State* lua) {
     const auto pending = portal.activations.size();
     const bool ready = std::ranges::contains(portal.bus.owned_names(), Portal::backend);
     return protected_call(lua, [&](lua_State* lua) {
-        lua_createtable(lua, 0, 9);
+        lua_createtable(lua, 0, 10);
         lua_pushboolean(lua, ready); lua_setfield(lua, -2, "ready");
-        static const char* names[] = {"source_revision", "sessions", "sources", "requests"};
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            push_portal_value(lua, values[i]); lua_setfield(lua, -2, names[i]);
+        identifier(lua, revision); lua_setfield(lua, -2, "source_revision");
+        push_portal_value(lua, sessions); lua_setfield(lua, -2, "sessions");
+        push_portal_value(lua, requests); lua_setfield(lua, -2, "requests");
+        lua_createtable(lua, static_cast<int>(sources.size()), 0);
+        lua_Integer index = 0;
+        for (const auto& source : sources) {
+            lua_createtable(lua, 0, 10);
+            string_field(lua, "id", source.id); string_field(lua, "title", source.title);
+            string_field(lua, "app_id", source.app_id); string_field(lua, "window", source.window);
+            lua_pushinteger(lua, source.type); lua_setfield(lua, -2, "type");
+            lua_pushinteger(lua, source.output); lua_setfield(lua, -2, "output");
+            lua_pushinteger(lua, source.x); lua_setfield(lua, -2, "x");
+            lua_pushinteger(lua, source.y); lua_setfield(lua, -2, "y");
+            lua_pushinteger(lua, source.width); lua_setfield(lua, -2, "width");
+            lua_pushinteger(lua, source.height); lua_setfield(lua, -2, "height");
+            lua_rawseti(lua, -2, ++index);
         }
+        lua_setfield(lua, -2, "sources");
         lua_createtable(lua, 0, 4);
         lua_pushinteger(lua, appearance.color_scheme); lua_setfield(lua, -2, "color_scheme");
         lua_pushinteger(lua, appearance.contrast); lua_setfield(lua, -2, "contrast");
