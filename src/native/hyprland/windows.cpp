@@ -1,6 +1,7 @@
 #include "windows.hpp"
 #include "protocol.hpp"
 #include "../operation.hpp"
+#include "../worker_wait.hpp"
 #include <algorithm>
 #include <json-c/json.h>
 #include <unistd.h>
@@ -19,15 +20,14 @@ std::string request(Operation& job, const std::string_view command) {
     if (!connected) throw std::runtime_error(connected.error().message);
     auto phase = *connected ? SocketPhase::sending : SocketPhase::connecting;
     std::string reply;
+    WorkerWait worker(job.cancellation());
     const auto deadline = Clock::now() + std::chrono::seconds(5);
     while (phase != SocketPhase::complete) {
-        job.check();
-        if (Clock::now() >= deadline) throw std::runtime_error("Hyprland request timed out");
-        pollfd fd{socket.fd, static_cast<short>(phase == SocketPhase::reading ? POLLIN : POLLOUT), 0};
-        const auto ready = poll(&fd, 1, 100);
-        if (!ready || (ready < 0 && errno == EINTR)) continue;
-        if (ready < 0) throw std::system_error(errno, std::generic_category(), "poll Hyprland");
-        const auto next = protocol::advance_request(socket.fd, fd.revents, phase, command, reply, 4 * 1024 * 1024);
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+        if (remaining.count() <= 0) throw std::runtime_error("Hyprland request timed out");
+        std::array fds{pollfd{socket.fd, static_cast<short>(phase == SocketPhase::reading ? POLLIN : POLLOUT), 0}};
+        if (!worker.wait(fds, static_cast<int>(remaining.count()))) continue;
+        const auto next = protocol::advance_request(socket.fd, fds[0].revents, phase, command, reply, 4 * 1024 * 1024);
         if (!next) throw std::runtime_error(next.error().message);
         phase = *next;
     }

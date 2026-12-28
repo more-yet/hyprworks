@@ -146,17 +146,8 @@ void parse_arguments(lua_State* lua, int argument, std::vector<std::string>& arg
 
 void parse_process_options(lua_State* lua, int argument, host::ProcessOptions& options) {
     luaL_checktype(lua, argument, LUA_TTABLE);
-    field(lua, argument, "directory");
-    if (!lua_isnil(lua, -1)) {
-        std::size_t length;
-        const char* value = check_string(lua, -1, &length);
-        luaL_argcheck(lua, length <= 16384, argument, "directory exceeds 16 KiB");
-        options.directory.assign(value, length);
-    }
-    lua_pop(lua, 1);
-    field(lua, argument, "timeout");
-    options.timeout = std::chrono::milliseconds(check_integer(lua, -1));
-    lua_pop(lua, 1);
+    text_field(lua, argument, "directory", options.directory);
+    options.timeout = std::chrono::milliseconds(integer_field(lua, argument, "timeout", std::nullopt, LUA_MININTEGER, LUA_MAXINTEGER));
     options.output_limit = static_cast<std::size_t>(integer_field(lua, argument, "output_limit", std::nullopt, 0, 16 * 1024 * 1024));
     options.input_limit = static_cast<std::size_t>(integer_field(lua, argument, "input_limit", 65536, 1, 1024 * 1024));
     field(lua, argument, "pty");
@@ -234,8 +225,10 @@ int process_start(lua_State* lua) {
         return operation_result(lua, std::unexpected(std::string("process is still draining")));
     if (resume_handle(lua, invocation(lua).processes, binding) < 0) return -1;
     const auto result = binding.process.start(arguments, options);
-    if (result) { binding.exit_pending = binding.drain_pending = false; binding.delivered = {}; ++binding.generation; }
-    else if (closed) untrack(lua, invocation(lua).processes, binding);
+    if (result) {
+        binding.exit_pending = binding.drain_pending = false;
+        binding.delivered = {}; binding.chunks = {}; ++binding.generation;
+    } else if (closed) untrack(lua, invocation(lua).processes, binding);
     return operation_result(lua, result);
 }
 
@@ -259,6 +252,7 @@ int process_close(lua_State* lua) {
     auto& binding = process_handle(lua);
     const auto cancelled = binding.process.cancel();
     binding.closed = true; binding.exit_pending = binding.drain_pending = false; ++binding.generation;
+    binding.chunks = {};
     unref(lua, binding.handle);
     if (!binding.process.running()) untrack(lua, invocation(lua).processes, binding);
     unref(lua, binding.on_exit); unref(lua, binding.on_output); unref(lua, binding.on_drain);
@@ -267,7 +261,8 @@ int process_close(lua_State* lua) {
 
 int on_output(lua_State* lua) {
     auto& binding = process_handle(lua);
-    replace_callback(lua, 2, binding.on_output, binding.closed); return 0;
+    if (!replace_callback(lua, 2, binding.on_output, binding.closed)) binding.chunks = {};
+    return 0;
 }
 int on_drain(lua_State* lua) {
     auto& binding = process_handle(lua);
@@ -499,16 +494,22 @@ int dispatch_utilities(lua_State* lua, InvocationState& state) {
         }
         const auto generation = binding.generation;
         for (unsigned i = 0; i < 2 && binding.on_output >= 0 && generation == binding.generation; ++i) {
-            const auto offset = binding.process.output_offset(i != 0);
-            binding.delivered[i] = std::max(binding.delivered[i], offset);
-            const auto bytes = binding.process.output(i != 0).substr(static_cast<std::size_t>(binding.delivered[i] - offset), 65536);
-            if (bytes.empty()) continue;
-            const std::string chunk(bytes);
-            if (dispatch_callback(lua, binding, binding.on_output, generation, [&](lua_State* lua) {
+            auto chunk = std::exchange(binding.chunks[i], {});
+            if (chunk.empty()) {
+                const auto offset = binding.process.output_offset(i != 0);
+                binding.delivered[i] = std::max(binding.delivered[i], offset);
+                const auto start = static_cast<std::size_t>(binding.delivered[i] - offset);
+                chunk = binding.process.output(i != 0).substr(start, 65536);
+                if (chunk.empty()) continue;
+            }
+            const int status = dispatch_callback(lua, binding, binding.on_output, generation, [&](lua_State* lua) {
                 lua_pushstring(lua, i ? "stderr" : "stdout"); lua_pushlstring(lua, chunk.data(), chunk.size()); return 2;
             }, [&] {
                 binding.delivered[i] += chunk.size(); return true;
-            }) < 0) return -1;
+            });
+            if (status < 0) return -1;
+            if (!status && binding.generation == generation && binding.on_output >= 0)
+                binding.chunks[i] = std::move(chunk);
         }
         if (generation != binding.generation) continue;
         if (std::exchange(binding.drain_pending, false) &&

@@ -195,6 +195,12 @@ int set_property(sd_bus*, const char* name, const char*, const char* property, s
             require(sd_bus_message_read(input, "i", &state.application_id)); return 1;
         }
         const double value = dbus::finite_number(input);
+        const int target = element(node)->target_index;
+        if (target >= 0) {
+            layout(*node.surface);
+            const auto& scroll = node.surface->elements[static_cast<std::size_t>(target)];
+            if (!scroll.enabled || !scroll.scroll_limit) throw std::runtime_error("scroll target cannot move");
+        }
         if (value < 0 || value > 1 || !queue(state, node, Accessibility::Action::Kind::value, value))
             throw std::runtime_error("value cannot be changed");
         return 1;
@@ -501,20 +507,25 @@ int Accessibility::dispatch() {
             const char* notification = nullptr;
             switch (command.kind) {
                 case Action::Kind::activate:
-                    if (item.kind == Kind::toggle) item.value = item.value == 0 ? 1 : 0;
+                    if (item.kind == Kind::toggle) {
+                        item.value = item.value == 0 ? 1 : 0;
+                        invalidate_element(*node.surface, node.index);
+                    }
                     notification = item.kind == Kind::button ? "activate" : "change";
                     break;
                 case Action::Kind::focus: focus(*node.surface, node.index); reveal_focus(*node.surface, false); break;
-                case Action::Kind::value: item.value = command.value; notification = "change"; break;
+                case Action::Kind::value:
+                    if (change_range(*node.surface, node.index, command.value)) notification = "change";
+                    break;
                 case Action::Kind::text:
-                    if (replace_text(*node.surface, item, 0, static_cast<int>(item.text.size()), command.text)) notification = "change";
+                    if (!item.password && replace_text(*node.surface, item, 0, static_cast<int>(item.text.size()), command.text))
+                        notification = "change";
                     break;
                 case Action::Kind::selection:
                     if (item.edit_revision != command.edit) continue;
                     set_selection(*node.surface, node.index, command.begin, command.end);
                     continue;
             }
-            invalidate_element(*node.surface, node.index, shaping_changed);
             if (notification && notify_element(*node.surface, node.index, notification) < 0) return -1;
             if (gui.owner.requests.load(std::memory_order_relaxed)) return 0;
         }

@@ -427,8 +427,7 @@ void register_displays(lua_State* lua) {
         {"on_change", guarded<subscribe<&Displays::on_change>>}, {"on_result", guarded<subscribe<&Displays::on_result>>},
         {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, methods);
     lua_pushliteral(lua, "hyprworks displays"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);
     lua_pushcfunction(lua, operation_call<open>); lua_setfield(lua, -2, "displays");

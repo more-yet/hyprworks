@@ -1,7 +1,9 @@
 #pragma once
 
 #include <hyprworks/dbus.hpp>
+#include <gio/gio.h>
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -28,8 +30,8 @@ struct PrintJob {
     std::uint64_t token = 0;
     std::vector<Printer> printers;
     std::string error;
-    std::atomic<bool> cancelled{false}, done{false};
-    int cancel_fd = -1;
+    std::atomic<bool> done{false};
+    std::unique_ptr<GCancellable, decltype(&g_object_unref)> cancellation{g_cancellable_new(), g_object_unref};
     std::thread thread;
     PrintJob(std::uint64_t token, int wake, Options options);
     ~PrintJob();

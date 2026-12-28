@@ -102,8 +102,7 @@ void register_upower(lua_State* lua) {
         {"on_change", guarded<observe_change<power_handle>>}, {"on_status", guarded<observe_status<power_handle>>},
         {"refresh", guarded<power_refresh>}, {"restart", guarded<power_restart>}, {"close", guarded<power_close>}, {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, power_methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, power_methods);
     lua_pushcfunction(lua, guarded<power_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks UPower connection"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);

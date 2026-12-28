@@ -156,8 +156,7 @@ void register_mpris(lua_State* lua) {
         {"set_rate", guarded<media_set_rate>}, {"set_shuffle", guarded<media_set_shuffle>},
         {"set_loop_status", guarded<media_set_loop_status>}, {"open_uri", guarded<media_open_uri>}, {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, media_methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, media_methods);
     lua_pushcfunction(lua, guarded<media_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks MPRIS connection"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);

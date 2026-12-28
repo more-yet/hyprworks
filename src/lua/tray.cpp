@@ -197,44 +197,38 @@ int menu_close(lua_State* lua) {
     return close_action_observer(lua, binding, push_action_result);
 }
 
-int tray_action(lua_State* lua) {
+template<class Submit>
+int item_action(lua_State* lua, Submit submit) {
     luaL_checktype(lua, 2, LUA_TTABLE);
-    lua_settop(lua, 5);
-    const char* parts[3]; std::size_t sizes[3];
-    unsigned i = 0;
-    for (const auto* name : {"service", "owner", "path"}) {
-        field(lua, 2, name); parts[i] = check_string(lua, -1, &sizes[i]);
-        luaL_argcheck(lua, sizes[i] <= (i == 2 ? 16384U : 255U), 2, "invalid tray key"); ++i;
-    }
+    field(lua, 2, "service"); const auto service = check_view(lua, -1);
+    field(lua, 2, "owner"); const auto owner = check_view(lua, -1);
+    field(lua, 2, "path"); const auto path = check_view(lua, -1);
+    luaL_argcheck(lua, service.size() <= 255 && owner.size() <= 255 && path.size() <= 16384, 2, "invalid tray key");
+    auto& binding = tray_handle(lua);
+    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "a result awaits delivery"); return 2; }
+    const tray::ItemKey key{std::string(service), std::string(owner), std::string(path)};
+    return request_result(lua, submit(binding.connection, key));
+}
+
+int tray_action(lua_State* lua) {
     static const char* actions[] = {"activate", "secondary_activate", "context_menu", nullptr};
     const auto action = check_option(lua, 3, nullptr, actions);
     const auto x = check_integer(lua, 4), y = check_integer(lua, 5);
-    luaL_argcheck(lua, x >= INT32_MIN && x <= INT32_MAX && y >= INT32_MIN && y <= INT32_MAX, 3, "coordinate or delta exceeds int32");
-    auto& binding = tray_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "a result awaits delivery"); return 2; }
-    const tray::ItemKey key{std::string(parts[0], sizes[0]), std::string(parts[1], sizes[1]), std::string(parts[2], sizes[2])};
-    const auto result = binding.connection.action(key, static_cast<tray::Action>(action), static_cast<std::int32_t>(x), static_cast<std::int32_t>(y));
-    return request_result(lua, result);
+    luaL_argcheck(lua, x >= INT32_MIN && x <= INT32_MAX, 4, "x exceeds int32");
+    luaL_argcheck(lua, y >= INT32_MIN && y <= INT32_MAX, 5, "y exceeds int32");
+    return item_action(lua, [&](auto& connection, const auto& key) {
+        return connection.action(key, static_cast<tray::Action>(action), static_cast<std::int32_t>(x), static_cast<std::int32_t>(y));
+    });
 }
 
 int tray_scroll(lua_State* lua) {
-    luaL_checktype(lua, 2, LUA_TTABLE);
-    lua_settop(lua, 4);
-    const char* parts[3]; std::size_t sizes[3];
-    unsigned i = 0;
-    for (const auto* name : {"service", "owner", "path"}) {
-        field(lua, 2, name); parts[i] = check_string(lua, -1, &sizes[i]);
-        luaL_argcheck(lua, sizes[i] <= (i == 2 ? 16384U : 255U), 2, "invalid tray key"); ++i;
-    }
     const auto delta = check_integer(lua, 3);
     static const char* directions[] = {"vertical", "horizontal", nullptr};
     const bool horizontal = check_option(lua, 4, nullptr, directions) == 1;
-    luaL_argcheck(lua, delta >= INT32_MIN && delta <= INT32_MAX, 3, "coordinate or delta exceeds int32");
-    auto& binding = tray_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "a result awaits delivery"); return 2; }
-    const tray::ItemKey key{std::string(parts[0], sizes[0]), std::string(parts[1], sizes[1]), std::string(parts[2], sizes[2])};
-    const auto result = binding.connection.scroll(key, static_cast<std::int32_t>(delta), horizontal);
-    return request_result(lua, result);
+    luaL_argcheck(lua, delta >= INT32_MIN && delta <= INT32_MAX, 3, "delta exceeds int32");
+    return item_action(lua, [&](auto& connection, const auto& key) {
+        return connection.scroll(key, static_cast<std::int32_t>(delta), horizontal);
+    });
 }
 
 int menu_about_to_show(lua_State* lua) {
@@ -294,8 +288,7 @@ void register_tray(lua_State* lua) {
         {"restart", guarded<menu_restart>}, {"close", guarded<menu_close>},
         {"about_to_show", guarded<menu_about_to_show>}, {"event", guarded<menu_event>}, {nullptr, nullptr}
     };
-    luaL_newmetatable(lua, tray_metatable); luaL_setfuncs(lua, tray_methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    luaL_newmetatable(lua, tray_metatable); userdata_methods(lua, tray_methods);
     lua_pushcfunction(lua, guarded<tray_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks protocol connection"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     luaL_newmetatable(lua, menu_metatable); userdata_methods(lua, menu_methods);

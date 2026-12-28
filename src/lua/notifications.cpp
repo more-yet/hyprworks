@@ -190,8 +190,7 @@ void register_notifications(lua_State* lua) {
         {"dismiss", guarded<notification_dismiss>}, {"invoke", guarded<notification_invoke>},
         {"restart", guarded<notification_restart>}, {"close", guarded<notification_close>}, {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, notification_methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, notification_methods);
     lua_pushcfunction(lua, guarded<notification_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks notification server"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);

@@ -21,6 +21,7 @@ struct ProcessBinding {
     host::ProcessWait wait;
     std::size_t offset = 0;
     int handle = LUA_NOREF, on_exit = LUA_NOREF, on_output = LUA_NOREF, on_drain = LUA_NOREF;
+    std::array<std::string, 2> chunks;
     std::array<std::uint64_t, 2> delivered{};
     bool drain_pending = false;
     bool output_pending() const {

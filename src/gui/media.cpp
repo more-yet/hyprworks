@@ -644,23 +644,20 @@ void register_media(lua_State* lua) {
     if (!avcodec_find_encoder_by_name("libx264")) throw std::runtime_error("FFmpeg libx264 encoding is required");
     luaL_newmetatable(lua, image_type);
     const luaL_Reg image_methods[] = {{"crop", guarded<image_crop>}, {"pixel", guarded<image_pixel>},
-        {"save", guarded<image_save>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, image_methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+        {"save", guarded<image_save>}, {"encode", guarded<image_encode>}, {nullptr, nullptr}};
+    userdata_methods(lua, image_methods);
     lua_pushcfunction(lua, release_userdata<Image>); lua_setfield(lua, -2, "__gc");
-    lua_pushcfunction(lua, guarded<image_encode>); lua_setfield(lua, -2, "encode");
     lua_pushliteral(lua, "hyprworks image"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     luaL_newmetatable(lua, load_type);
     const luaL_Reg load_methods[] = {{"close", guarded<image_load_close>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, load_methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, load_methods);
     lua_pushcfunction(lua, guarded<image_load_close>); lua_setfield(lua, -2, "__close");
     lua_pushcfunction(lua, release_userdata<ImageLoadBinding>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks image load"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<image_load>); lua_setfield(lua, -2, "load_image");
     luaL_newmetatable(lua, media_type);
     const luaL_Reg methods[] = {{"status", guarded<media_status>}, {"stop", guarded<media_stop>}, {"close", guarded<media_close>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, methods);
     lua_pushcfunction(lua, guarded<media_close>); lua_setfield(lua, -2, "__close");
     lua_pushcfunction(lua, release_userdata<MediaFileBinding>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks media operation"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);

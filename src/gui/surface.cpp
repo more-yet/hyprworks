@@ -398,7 +398,10 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
         static const char* roles[] = {"auto", "group", "label", "image", "button", "checkbox", "slider",
             "textbox", "heading", "link", "list", "list_item", "menu", "menu_item", nullptr};
         field(lua, -1, "role");
-        if (!lua_isnil(lua, -1)) patch.strings.push_back({&Element::accessible_role, roles[check_option(lua, -1, nullptr, roles)], accessibility_changed});
+        if (!lua_isnil(lua, -1)) {
+            const int role = check_option(lua, -1, nullptr, roles);
+            patch.strings.push_back({&Element::accessible_role, role == 0 ? "" : roles[role], accessibility_changed});
+        }
         lua_pop(lua, 1);
         string(-1, "name", &Element::accessible_name, max_text, accessibility_changed);
         string(-1, "description", &Element::accessible_description, max_text, accessibility_changed);
@@ -626,6 +629,10 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
             const auto& previous = old[static_cast<std::size_t>(*found)];
             if (previous.id != next.id || previous.kind != next.kind) continue;
             remap[static_cast<std::size_t>(*found)] = begin + static_cast<int>(i);
+            if (previous.password != next.password) {
+                next.edit_revision = previous.edit_revision + 1;
+                continue;
+            }
             if (!(parsed.specified[i] & text_specified) && !previous.text.empty()) {
                 if (next.font.empty()) throw std::runtime_error("text requires an explicit font");
                 bytes += previous.text.size();
@@ -637,7 +644,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
                 next.scroll = previous.scroll;
                 next.scroll_origin = previous.scroll_origin;
             }
-            const bool same_editor = next.text == previous.text && next.password == previous.password && next.wrap == previous.wrap;
+            const bool same_editor = next.text == previous.text && next.wrap == previous.wrap;
             next.edit_revision = previous.edit_revision + (same_editor ? 0 : 1);
             if (next.text == previous.text) {
                 next.cursor = previous.cursor; next.anchor = previous.anchor;
@@ -961,7 +968,7 @@ int element_accessibility(lua_State* lua) {
     const auto& surface = live_surface(gui, identity);
     const auto& element = surface.elements[static_cast<std::size_t>(identity.element)];
     static const char* roles[] = {"group", "group", "group", "group", "label", "image", "button", "checkbox", "slider", "textbox"};
-    const std::string role = element.accessible_role == "auto" ? roles[static_cast<unsigned>(element.kind)] : element.accessible_role;
+    const std::string role = element.accessible_role.empty() ? roles[static_cast<unsigned>(element.kind)] : element.accessible_role;
     const auto name = element.accessible_name;
     const auto description = element.accessible_description;
     bool hidden = element.accessible_hidden;
@@ -972,7 +979,7 @@ int element_accessibility(lua_State* lua) {
     const auto value = element.value;
     return protected_call(lua, [&](lua_State* lua) {
         lua_createtable(lua, 0, 9);
-        if (!role.empty()) string_field(lua, "role", role);
+        string_field(lua, "role", role);
         if (!name.empty()) string_field(lua, "name", name);
         if (!description.empty()) string_field(lua, "description", description);
         lua_pushboolean(lua, hidden); lua_setfield(lua, -2, "hidden");
@@ -1503,7 +1510,7 @@ void register_surfaces(lua_State* lua) {
         {"on_close", guarded<surface_subscribe<&Surface::on_close>>},
         {"on_focus_change", guarded<surface_subscribe<&Surface::on_focus_change>>}, {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, surfaces, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, surfaces);
     lua_pushcfunction(lua, operation_call<surface_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks surface"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     luaL_newmetatable(lua, element_type);
@@ -1513,7 +1520,7 @@ void register_surfaces(lua_State* lua) {
         {"accessibility", operation_call<element_accessibility>},
         {"replace_children", operation_call<replace_children>}, {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, elements, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, elements);
     lua_pushliteral(lua, "hyprworks element"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     const luaL_Reg functions[] = {
         {"layer", operation_call<create_surface<SurfaceRole::layer>>}, {"window", operation_call<create_surface<SurfaceRole::window>>},

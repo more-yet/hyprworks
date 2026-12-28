@@ -152,8 +152,7 @@ void register_keyring(lua_State* lua) {
         {"lookup", guarded<lookup>}, {"store", guarded<store>}, {"remove", guarded<remove>},
         {"cancel", guarded<cancel>}, {"close", guarded<close>}, {"restart", guarded<restart>}, {nullptr, nullptr},
     };
-    luaL_setfuncs(lua, methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, methods);
     lua_pushcfunction(lua, guarded<close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks keyring"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);

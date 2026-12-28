@@ -146,7 +146,7 @@ void register_polkit(lua_State* lua) {
     const luaL_Reg methods[] = {{"status", guarded<status>}, {"on_status", guarded<observe_status<handle>>},
         {"on_event", guarded<observe_event<handle>>}, {"authenticate", guarded<authenticate>}, {"respond", guarded<respond>},
         {"cancel", guarded<cancel>}, {"restart", guarded<restart>}, {"close", guarded<close>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, methods);
     lua_pushcfunction(lua, guarded<close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks Polkit agent"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<open>); lua_setfield(lua, -2, "polkit");

@@ -17,7 +17,7 @@ PinentryBinding& handle(lua_State* lua, bool allow_closed = false) {
 int open(lua_State* lua) {
     auto& state = invocation(lua);
     if (state.closing) throw std::runtime_error("invocation is shutting down");
-    if (state.reload_watch.running()) throw std::runtime_error("pinentry requires a persistent --no-watch entry");
+    if (state.reload) throw std::runtime_error("pinentry requires a persistent --no-watch entry");
     if (!state.pinentry) {
         state.pinentry = std::make_unique<PinentryBinding>();
         auto& binding = *state.pinentry;
@@ -78,8 +78,7 @@ void register_pinentry(lua_State* lua) {
         {"on_status", guarded<observe_status<handle>>}, {"on_change", guarded<observe_change<handle>>},
         {"close", guarded<close>}, {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, methods);
     lua_pushcfunction(lua, guarded<close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks pinentry connection"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);

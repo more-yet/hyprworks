@@ -7,13 +7,14 @@
 namespace hyprworks::lua {
 
 struct Gui;
+struct Reload;
 
 struct RuntimeContext {
     lua_State* lua = nullptr;
     std::atomic<unsigned> requests{0};
     SignalSource* signals = nullptr;
     int wake_fd = -1;
-    host::FileWatch reload_watch;
+    std::unique_ptr<Reload> reload;
     bool closing = false;
     int exit_code = 0;
     std::unique_ptr<Gui> gui;

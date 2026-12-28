@@ -282,7 +282,8 @@ WaitSet Connection::prepare_wait() {
     if (state.monitor) wait.fds[1] = {sd_device_monitor_get_fd(state.monitor), POLLIN, 0};
     const auto due = [&](Clock::time_point at) { if (!wait.deadline || at < *wait.deadline) wait.deadline = at; };
     if (!state.read && !state.lookup && state.refresh_at) due(*state.refresh_at);
-    if (state.changed || state.devices_dirty || !state.results.empty()) due(Clock::time_point::min());
+    if (state.changed || !state.results.empty() || (state.devices_dirty && state.status.phase == dbus::Phase::ready))
+        due(Clock::time_point::min());
     return wait;
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.8.1 LANGUAGES C CXX)
+project(hyprworks VERSION 0.8.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -55,20 +55,20 @@ target_include_directories(hyprworks PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
     PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(hyprworks PRIVATE PkgConfig::HYPRWORKS_NATIVE Cups::Cups Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(hyprworks PRIVATE PkgConfig::HYPRWORKS_NATIVE Threads::Threads ${CMAKE_DL_LIBS})
 file(RELATIVE_PATH HYPRWORKS_HELPER_FROM_LIBRARY "${CMAKE_INSTALL_FULL_LIBDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}")
 set(HYPRWORKS_BUILD_ROOT "${CMAKE_CURRENT_BINARY_DIR}/runtime/$<CONFIG>")
 target_compile_definitions(hyprworks PRIVATE
     HYPRWORKS_VERSION="${PROJECT_VERSION}"
-    HYPRWORKS_LAUNCH_HELPER_RELATIVE="${HYPRWORKS_HELPER_FROM_LIBRARY}/hyprworks-launch")
+    HYPRWORKS_HELPER_FROM_LIBRARY="${HYPRWORKS_HELPER_FROM_LIBRARY}")
 
 add_executable(hyprworks-launch src/native/launch_helper.cpp)
 target_include_directories(hyprworks-launch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(hyprworks-launch PRIVATE PkgConfig::GIO)
-add_dependencies(hyprworks hyprworks-launch)
 
-add_executable(hyprworks-print src/gui/printing_helper.cpp)
+add_executable(hyprworks-print src/native/printing_helper.cpp)
 target_link_libraries(hyprworks-print PRIVATE Cups::Cups)
+add_dependencies(hyprworks hyprworks-launch hyprworks-print)
 set_target_properties(hyprworks-launch hyprworks-print PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${HYPRWORKS_BUILD_ROOT}${CMAKE_INSTALL_FULL_LIBEXECDIR}")
 
@@ -123,11 +123,8 @@ add_library(hyprworks-lua SHARED
     ${GUI_PROTOCOL_SOURCES})
 add_library(hyprworks::lua ALIAS hyprworks-lua)
 target_link_libraries(hyprworks-lua PUBLIC hyprworks::hyprworks
-    PRIVATE PkgConfig::HYPRWORKS_LUA Threads::Threads ${CMAKE_DL_LIBS})
-target_compile_definitions(hyprworks-lua PRIVATE
-    HYPRWORKS_VERSION="${PROJECT_VERSION}"
-    HYPRWORKS_PRINT_HELPER_RELATIVE="${HYPRWORKS_HELPER_FROM_LIBRARY}/hyprworks-print")
-add_dependencies(hyprworks-lua hyprworks-print)
+    PRIVATE PkgConfig::HYPRWORKS_LUA Threads::Threads)
+target_compile_definitions(hyprworks-lua PRIVATE HYPRWORKS_VERSION="${PROJECT_VERSION}")
 target_include_directories(hyprworks-lua PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(hyprworks-lua PROPERTIES EXPORT_NAME lua INSTALL_RPATH "$ORIGIN")
 foreach(target IN ITEMS hyprworks hyprworks-lua)
@@ -150,7 +147,7 @@ install(FILES share/hyprworks.pam DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}/pam.d
 install(DIRECTORY include/hyprworks DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/hyprworks")
 install(DIRECTORY protocols/ DESTINATION "${CMAKE_INSTALL_DATADIR}/hyprworks/protocols")
-install(FILES README.md API.md ARCHITECTURE.md ROADMAP.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(FILES README.md API.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(EXPORT hyprworks-targets NAMESPACE hyprworks:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")
 configure_package_config_file(cmake/hyprworksConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/hyprworksConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/hyprworks")

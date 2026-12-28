@@ -145,8 +145,7 @@ void register_storage(lua_State* lua) {
         {"eject", guarded<action<&Connection::eject>>}, {"power_off", guarded<action<&Connection::power_off>>},
         {"cancel_job", guarded<action<&Connection::cancel_job>>}, {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, methods);
     lua_pushcfunction(lua, guarded<close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks storage connection"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);

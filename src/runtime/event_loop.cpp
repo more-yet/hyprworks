@@ -105,8 +105,7 @@ void Invocation::close() noexcept {
     if (state.closing) return;
     state.closing = true;
     wake(state);
-    state.reload_watch.stop();
-    state.reload_at.reset();
+    state.reload.reset();
     if (state.clock_fd >= 0) ::close(std::exchange(state.clock_fd, -1));
     state.timezone_watch.stop();
     state.clock_pending = false;
@@ -236,8 +235,10 @@ void Invocation::prepare_wait() {
     if (state.clock_fd >= 0) state.clock_offset = wait.append({state.clock_fd, POLLIN, 0});
     if (state.timezone_watch.running()) state.timezone_offset = wait.append(state.timezone_watch.prepare_wait());
     if (state.clock_pending) wait.include_deadline(WaitSet::Clock::time_point::min());
-    if (state.reload_watch.running()) state.reload_offset = wait.append(state.reload_watch.prepare_wait());
-    wait.include_deadline(state.reload_at);
+    if (auto& reload = state.reload) {
+        if (reload->watch.running()) reload->offset = wait.append(reload->watch.prepare_wait());
+        wait.include_deadline(reload->deadline);
+    }
     for (const auto& binding : state.operations)
         if (binding && binding->job.pending()) wait.include_deadline(WaitSet::Clock::time_point::min());
     for (const auto& binding : state.mime_jobs)
@@ -276,9 +277,9 @@ void Invocation::dispatch() {
     });
     for (auto& timer : state.timers) if (timer) timer->pending += timer->timer.dispatch(now);
     for (auto& process : state.processes)
-        if (process && process->process.running() && consume_wait(*process)) {
+        if (process && process->process.running() && !process->output_pending() && consume_wait(*process)) {
             const auto queued = process->process.queued();
-            process->exit_pending |= process->process.dispatch(process->wait);
+            process->exit_pending |= process->process.dispatch(process->wait, process->on_output >= 0 ? &process->chunks : nullptr);
             process->drain_pending |= queued && !process->process.queued();
         }
     for (auto& watch : state.watches) {
@@ -296,16 +297,20 @@ void Invocation::dispatch() {
             if (!watched) throw std::runtime_error(watched.error());
         }
     }
-    if (state.reload_watch.running() && ready.fds[state.reload_offset].revents) {
-        if (state.reload_watch.dispatch().changed) state.reload_at = now + std::chrono::milliseconds(50);
-    }
-    if (state.reload_at && now >= *state.reload_at) {
-        state.reload_at.reset();
-        if (auto checked = check_entry(state.entry_file); !checked) {
-            std::fprintf(stderr, "hyprworks: skipping reload: %s\n", checked.error().c_str());
-        } else {
-            request_reload();
-            return;
+    if (auto& reload = state.reload) {
+        if (reload->watch.running() && ready.fds[reload->offset].revents) {
+            const auto update = reload->watch.dispatch();
+            reload->rearm |= update.invalidated || update.overflow;
+            if (update.changed) reload->deadline = now + std::chrono::milliseconds(50);
+        }
+        if (reload->deadline && now >= *reload->deadline) {
+            reload->deadline.reset();
+            if (auto checked = reload->preflight(); !checked) {
+                std::fprintf(stderr, "hyprworks: skipping reload: %s\n", checked.error().c_str());
+            } else {
+                request_reload();
+                return;
+            }
         }
     }
 

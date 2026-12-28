@@ -7,25 +7,19 @@
 
 namespace hyprworks::lua {
 
-struct MenuBinding {
+struct MenuBinding : ActionObserver<dbusmenu::MenuConnection> {
     static constexpr std::size_t limit = 32;
-    dbusmenu::MenuConnection connection;
-    dbusmenu::WaitSet wait;
-    std::size_t offset = 0;
+    int on_activation = LUA_NOREF;
+    std::vector<dbusmenu::Activation> activations;
+
     bool pending() const {
-        return status_pending || change_pending || (on_result >= 0 && result) || (on_activation >= 0 && !activations.empty());
+        return ActionObserver::pending() || (on_activation >= 0 && !activations.empty());
     }
     void retain(dbusmenu::Update update) {
-        status_pending |= update.status_changed; change_pending |= update.snapshot_changed;
-        if (update.result) result = std::move(update.result);
         if (update.activations.size() > 128 - activations.size()) throw std::length_error("menu activation queue exceeds 128 entries");
-        for (auto& activation : update.activations) activations.push_back(std::move(activation));
+        activations.append_range(update.activations);
+        ActionObserver::retain(std::move(update));
     }
-    int handle = LUA_NOREF, on_status = LUA_NOREF, on_change = LUA_NOREF, on_result = LUA_NOREF, on_activation = LUA_NOREF;
-    bool closed = false, status_pending = false, change_pending = false;
-    std::uint64_t generation = 0;
-    std::optional<ActionResult> result;
-    std::vector<dbusmenu::Activation> activations;
 };
 
 }

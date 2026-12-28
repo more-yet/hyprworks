@@ -1,79 +1,137 @@
+#include "printing.hpp"
+#include "helper.hpp"
 #include "system.hpp"
-#include <cups/cups.h>
-#include <filesystem>
+#include "worker_wait.hpp"
+#include <hyprworks/host.hpp>
+#include <cstring>
+#include <unistd.h>
 
-namespace hyprworks::system {
+namespace hyprworks {
 namespace {
 
-struct Destinations {
-    cups_dest_t* data = nullptr;
-    int count = cupsGetDests2(CUPS_HTTP_DEFAULT, &data);
-    ~Destinations() { cupsFreeDests(count, data); }
-};
+template<class Reply>
+void run(GCancellable* cancel, std::vector<std::string> arguments, auto receive, std::optional<int> document = {}) {
+    WorkerWait worker(cancel);
+    arguments.insert(arguments.begin(), {native::helper_path("hyprworks-print"), std::to_string(getpid())});
+    host::ProcessOptions options;
+    options.output_limit = 4096;
+    if (document) options.stdin_fd = document;
+    else options.stdin_file = "/dev/null";
+    if (g_cancellable_is_cancelled(cancel)) throw std::runtime_error("print operation cancelled");
+    host::Process process;
+    if (const auto started = process.start(arguments, options); !started) throw std::runtime_error(started.error());
+    std::array<std::string, 2> chunks;
+    Reply reply{};
+    std::size_t used = 0;
+    while (process.running()) {
+        auto wait = process.prepare_wait();
+        if (!worker.wait(wait.fds)) continue;
+        process.dispatch(wait, &chunks);
+        std::string_view data(chunks[0]);
+        while (!data.empty()) {
+            const auto count = std::min(sizeof(reply) - used, data.size());
+            std::memcpy(reinterpret_cast<char*>(&reply) + used, data.data(), count);
+            data.remove_prefix(count);
+            used += count;
+            if (used == sizeof(reply)) {
+                receive(reply);
+                used = 0;
+            }
+        }
+    }
+    const auto& result = *process.result();
+    if (result.outcome != host::ProcessOutcome::exited || result.exit_code)
+        throw std::runtime_error(!result.error.empty() ? result.error :
+            !result.stderr_text.empty() ? result.stderr_text : "print helper failed");
+    if (used) throw std::runtime_error("incomplete print helper reply");
+}
 
-void control(const std::string& printer, ipp_op_t command) {
-    Destinations list;
-    const auto* destination = cupsGetDest(printer.c_str(), nullptr, list.count, list.data);
-    if (!destination) throw std::runtime_error("unknown printer");
-    const auto* uri = cupsGetOption("printer-uri-supported", destination->num_options, destination->options);
-    if (!uri) throw std::runtime_error("printer URI unavailable");
-    auto* request = ippNewRequest(command);
-    if (!request) throw std::bad_alloc();
-    ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", nullptr, uri);
-    ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_NAME, "requesting-user-name", nullptr, cupsUser());
-    std::unique_ptr<ipp_t, decltype(&ippDelete)> reply(cupsDoRequest(CUPS_HTTP_DEFAULT, request, "/admin/"), ippDelete);
-    if (!reply || ippGetStatusCode(reply.get()) >= IPP_STATUS_ERROR_BAD_REQUEST) throw std::runtime_error(cupsLastErrorString());
+void run(GCancellable* cancel, std::vector<std::string> arguments, std::optional<int> document = {}) {
+    run<char>(cancel, std::move(arguments), [](char) { throw std::runtime_error("unexpected print helper output"); }, document);
+}
+
+void validate(const auto& text) {
+    if (!std::memchr(text, 0, sizeof(text))) throw std::runtime_error("invalid print metadata");
 }
 
 }
+
+namespace printing {
+
+void enumerate(GCancellable* cancel, const std::function<void(const Printer&)>& receive) {
+    run<Printer>(cancel, {"enumerate"}, [&](const Printer& printer) {
+        validate(printer.name);
+        if (printer.default_printer > 1) throw std::runtime_error("invalid default printer flag");
+        for (auto property : {&printer.description, &printer.location, &printer.state, &printer.accepting}) {
+            validate(property->value);
+            if (property->present > 1) throw std::runtime_error("invalid printer property");
+        }
+        receive(printer);
+    });
+}
+
+void print_document(GCancellable* cancel, int fd, const std::string& printer, const std::string& title,
+    const std::vector<std::pair<std::string, std::string>>& options) {
+    std::vector<std::string> arguments{"print", printer, title};
+    for (const auto& [name, value] : options) {
+        arguments.push_back(name);
+        arguments.push_back(value);
+    }
+    run(cancel, std::move(arguments), fd);
+}
+
+}
+
+namespace system {
 
 void printers(Operation& job) {
-    Destinations list;
-    if (!list.count && cupsLastError() >= IPP_STATUS_ERROR_BAD_REQUEST && cupsLastError() != IPP_STATUS_ERROR_NOT_FOUND)
-        throw std::runtime_error(cupsLastErrorString());
-    for (int i = 0; i < list.count; ++i) {
-        auto& printer = list.data[i];
-        if (printer.instance) continue;
-        Record entry{{"kind", "printer"}, {"name", printer.name}, {"default", printer.is_default != 0}};
-        for (auto key : {"printer-info", "printer-location", "printer-state", "printer-is-accepting-jobs"})
-            if (auto value = cupsGetOption(key, printer.num_options, printer.options)) entry.emplace_back(key, value);
+    printing::enumerate(job.cancellation(), [&](const printing::Printer& printer) {
+        Record entry{{"kind", "printer"}, {"name", printer.name}, {"default", printer.default_printer != 0}};
+        const auto add = [&](const char* name, const printing::Property& property) {
+            if (property.present) entry.emplace_back(name, property.value);
+        };
+        add("printer-info", printer.description);
+        add("printer-location", printer.location);
+        add("printer-state", printer.state);
+        add("printer-is-accepting-jobs", printer.accepting);
         job.send(std::move(entry));
-    }
+    });
 }
 
-void set_printer(Operation&, const std::string& printer) {
-    Destinations list;
-    if (!cupsGetDest(printer.c_str(), nullptr, list.count, list.data)) throw std::runtime_error("unknown printer");
-    cupsSetDefaultDest(printer.c_str(), nullptr, list.count, list.data);
-    if (cupsSetDests2(CUPS_HTTP_DEFAULT, list.count, list.data)) throw std::runtime_error(cupsLastErrorString());
+void set_printer(Operation& job, const std::string& printer) {
+    run(job.cancellation(), {"set_default", printer});
 }
 
-void pause_printer(Operation&, const std::string& printer) { control(printer, IPP_OP_PAUSE_PRINTER); }
-void resume_printer(Operation&, const std::string& printer) { control(printer, IPP_OP_RESUME_PRINTER); }
+void pause_printer(Operation& job, const std::string& printer) {
+    run(job.cancellation(), {"pause", printer});
+}
+
+void resume_printer(Operation& job, const std::string& printer) {
+    run(job.cancellation(), {"resume", printer});
+}
 
 void jobs(Operation& job) {
-    cups_job_t* jobs = nullptr;
-    const auto count = cupsGetJobs2(CUPS_HTTP_DEFAULT, &jobs, nullptr, 1, CUPS_WHICHJOBS_ACTIVE);
-    const auto release = [count](cups_job_t* data) { cupsFreeJobs(count, data); };
-    std::unique_ptr<cups_job_t, decltype(release)> owned(jobs, release);
-    if (count < 0 || (!count && cupsLastError() >= IPP_STATUS_ERROR_BAD_REQUEST)) throw std::runtime_error(cupsLastErrorString());
-    for (int i = 0; i < count; ++i) {
-        const auto& item = jobs[i];
-        job.send({{"kind", "job"}, {"printer", item.dest}, {"id", item.id}, {"title", item.title ? item.title : ""},
-            {"state", int(item.state)}, {"size_kib", item.size}});
-    }
+    run<printing::Job>(job.cancellation(), {"jobs"}, [&](const printing::Job& item) {
+        validate(item.printer);
+        validate(item.title);
+        job.send({{"kind", "job"}, {"printer", item.printer}, {"id", item.id}, {"title", item.title},
+            {"state", item.state}, {"size_kib", item.size_kib}});
+    });
 }
 
 void print(Operation& job, const std::string& printer, const std::string& path) {
-    if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("expected a regular file");
-    const auto id = cupsPrintFile2(CUPS_HTTP_DEFAULT, printer.c_str(), path.c_str(), std::filesystem::path(path).filename().c_str(), 0, nullptr);
-    if (!id) throw std::runtime_error(cupsLastErrorString());
+    int id = 0;
+    run<int>(job.cancellation(), {"submit", printer, path}, [&](int value) {
+        if (id || value <= 0) throw std::runtime_error("invalid print job ID");
+        id = value;
+    });
+    if (!id) throw std::runtime_error("missing print job ID");
     job.send({{"kind", "submitted"}, {"id", id}});
 }
 
-void cancel_print(Operation&, const std::string& printer, int id) {
-    if (cupsCancelJob2(CUPS_HTTP_DEFAULT, printer.c_str(), id, 0) >= IPP_STATUS_ERROR_BAD_REQUEST)
-        throw std::runtime_error(cupsLastErrorString());
+void cancel_print(Operation& job, const std::string& printer, int id) {
+    run(job.cancellation(), {"cancel", printer, std::to_string(id)});
 }
 
+}
 }

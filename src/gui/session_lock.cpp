@@ -41,7 +41,7 @@ SessionLock& handle(lua_State* lua, bool allow_closed = false) {
 int open(lua_State* lua) {
     auto& gui = gui_state(lua);
     if (!gui.session_lock) {
-        if (gui.owner.reload_watch.running()) throw std::runtime_error("session locking requires a persistent --no-watch entry");
+        if (gui.owner.reload) throw std::runtime_error("session locking requires a persistent --no-watch entry");
         std::string service = "hyprworks", session = "auto";
         if (!lua_isnoneornil(lua, 1)) {
             luaL_checktype(lua, 1, LUA_TTABLE);
@@ -336,8 +336,7 @@ void register_session_lock(lua_State* lua) {
         {"on_surface", guarded<subscribe<&SessionLock::on_surface>>}, {"on_prompt", guarded<subscribe<&SessionLock::on_prompt>>},
         {"on_result", guarded<subscribe<&SessionLock::on_result>>}, {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, methods);
     lua_pushliteral(lua, "hyprworks session lock"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);
     lua_pushcfunction(lua, operation_call<open>); lua_setfield(lua, -2, "session_lock");

@@ -1,7 +1,6 @@
 # Hyprworks API guide
 
-See [README.md](README.md) for installation and the [runtime architecture](ARCHITECTURE.md)
-for the ownership and execution contracts.
+See [README.md](README.md) for installation and command-line options.
 
 ## Entry and lifetime
 
@@ -17,6 +16,11 @@ invocation with the same entry and arguments. Handles and Lua state belong to
 one invocation. An active session lock or pinentry connection prevents reload.
 `--no-watch` disables automatic reloads; SIGHUP still requests a reload.
 SIGINT and SIGTERM request shutdown. Shutdown takes precedence over reload.
+
+Automatic reload compiles the entry and previously loaded local modules
+(256 paths total). Read or syntax errors leave the current invocation running.
+After deleting a module, remove its import and use SIGHUP or `hw.reload()` to
+bypass this check. New imports and execution errors can stop the replacement.
 
 ## Finite operations
 
@@ -106,6 +110,16 @@ Sample counters at a chosen interval with `hw.timer` and compute rates from
 successive readings using `hw.monotonic()`. System settings follow the service's
 authorization policy and can trigger an interactive authorization prompt.
 
+`hw.printing` runs CUPS in the private `hyprworks-print` helper. The helper
+does not prompt for a CUPS password. Printer records
+include `printer-info`, `printer-location`, `printer-state` and
+`printer-is-accepting-jobs` as strings when available. Job records include
+`printer`, `id`, `title`, `state` and `size_kib`. Printer names are limited to
+255 bytes and each property and job title to 1023 bytes. Oversized metadata
+produces an error. `op:cancel()` stops the helper.
+Use `hw.printing.cancel(printer, id, callback)` to cancel a job already accepted
+by CUPS.
+
 ### GSettings
 
 `hw.gsettings.get(schema, key, callback)` emits a `setting` record with the
@@ -151,17 +165,22 @@ These operations work without a GUI. Supply the final callback as above.
 
 ## Surfaces and elements
 
-Surfaces host element descriptions. `set_content` and `replace_children` commit
-validated replacements; `{preserve_state = true}` retains matching explicit-ID
-and kind focus, selection and scrolling. Explicit property values take
-precedence. Reacquire element handles after structural changes.
+Create a surface with `hw.window(options)`, `hw.layer(options)` or
+`hw.popup(options)`. Use `surface:set_content(root)` to set its tree and
+`surface:find(id)` to get an element. `element:set(properties)` changes
+individual properties. `element:replace_children(children)` replaces a subtree.
+Reacquire element handles after structural changes.
+
+Pass `{preserve_state = true}` as the second argument to `set_content` or
+`replace_children` to retain focus, selection and scrolling for matching
+IDs and kinds. Explicit property values take precedence.
 
 Buttons activate on Space or Enter release; toggles change on Space release.
 Focus and tree changes cancel pending presses. `on_input` exposes key repetition.
 Nested scroll containers pass remaining movement to their ancestors and report
 clamped offsets through `on_change`.
 
-### Authored appearance and range controls
+### Appearance and range controls
 
 Descriptions supply `kind`; text and inputs supply a Pango `font` with family
 and size. Appearance is authored through colors, spacing, borders, focus, selection
@@ -184,6 +203,10 @@ surface-scale events for output scaling.
 SVGs use intrinsic dimensions or explicit `pixels`, with `viewBox` aspect ratio.
 Percentage-sized SVGs require `pixels`.
 
+When `set_content` or `replace_children` changes an input between plain and
+password mode, `preserve_state = true` keeps compatible focus but resets the
+editing state. The new input starts empty unless it supplies `text` explicitly.
+
 Input `element:state()` includes `anchor` and `cursor`. Both are zero-based
 byte offsets into the committed UTF-8 text. `0` is before the first character
 and `#text` is after the last. Either end can come first.
@@ -198,47 +221,13 @@ They return `true` or `nil, error` for a stale handle, a non-input element,
 an invalid UTF-8 boundary, invalid text or an exceeded size limit. Failed edits
 leave the input unchanged.
 
-For example, select a filename stem while keeping its extension:
-
-```lua
-local hw = require("hyprworks")
-local window = assert(hw.window {
-    title = "Rename", width = 360, height = 48,
-    on_close = function() hw.quit(0) end,
-})
-local stem = arg[1] or "Résumé"
-assert(window:set_content {
-    kind = "input", id = "filename", text = stem .. ".txt", font = "Sans 12",
-    background = "#202630", color = "#ffffff", padding = 8,
-    selection_color = "#365b91", caret_color = "#ffffff", caret_width = 2,
-})
-local input = assert(window:find("filename"))
-assert(input:focus())
-assert(input:set_selection(0, #stem))
-```
-
 Sliders and scroll containers require a boolean `horizontal`. A slider owns
 normalized range state and positions its direct child marked `thumb = true`.
 Its children are drawing/layout elements: boxes, rows, columns, text and images.
 Other children draw the track or labels. `step` supplies the keyboard
 increment; `jump = true` enables track-click positioning.
-A scrollbar is a slider whose `scroll_target` names a scroll container:
-
-```lua
-assert(surface:set_content {
-    kind = "row", gap = 8,
-    children = {
-        {kind = "scroll", id = "content", horizontal = false, grow = 1,
-            children = {{kind = "box", height = 1200, background = "#202630"}}},
-        {kind = "slider", id = "scrollbar", horizontal = false,
-            scroll_target = "content", width = 12, jump = true, step = 0.05,
-            background = "#141a22",
-            children = {{kind = "box", thumb = true, background = "#8ab4f8", radius = 6}}},
-    },
-})
-```
-
-The target belongs to a separate tree branch. Scrollbar thumb length defaults to
+A scrollbar is a slider whose `scroll_target` names a scroll container in a
+separate tree branch. Scrollbar thumb length defaults to
 the viewport/content ratio; explicit dimensions override it. Scroll containers own
 offsets and coalesce `on_change`. `element:state()` exposes range, press, focus,
 text and geometry. Preserved sliders retain drag state while their relationships
@@ -285,10 +274,9 @@ initial delivery.
 Action results stay with their binding until callback admission or `close()`,
 which consumes an outstanding result once.
 
-Service calls, authentication, compositor requests and transfers have no
-runtime-imposed expiry. They end through completion, explicit cancellation,
-resource closure or peer loss. A connected peer that does not respond can keep
-an operation pending; admission limits still apply.
+One-shot Hyprland requests time out after five seconds. Administrative GDBus
+calls allow two minutes for authorization and completion. Other service calls
+can remain pending until cancellation, closure or peer loss.
 
 Queued D-Bus, shortcut, notification, Polkit and menu events remain owned until
 callback admission or retirement. An absent callback pauses delivery; installing
@@ -297,21 +285,53 @@ one resumes it. Retained queues allow 256 D-Bus, shortcut or notification events
 share a 16 MiB payload budget and a 256-descriptor limit. Exceeding a queue limit
 fails the invocation.
 
-Use native events to update state and timers for debounce, retry and display
-deadlines. Lua callbacks run serially on the invocation thread. Operational
+Lua callbacks run serially on the invocation thread. Operational
 failures return `nil, error`; malformed arguments raise Lua errors.
 
-Lua readers check declared types at ingress and use stored table fields. Omitted
-properties retain their current values. Element kinds consume their own properties
-and ignore extra fields; structural properties belong to tree descriptions.
-Input callbacks return a boolean or `nil`.
+Property updates preserve omitted values and ignore extra fields. Input
+callbacks return a boolean or `nil`.
 
 `hw.notifications {name = ..., vendor = ..., version = ...}` supplies the
 server identity. Optional `capabilities` are strings; optional `default_timeout`
 is an integer number of milliseconds used when a sender delegates expiry.
 Omit it or set it to zero to keep delegated notifications until dismissal.
 Positive sender timeouts take precedence.
-`notifications:close(id, reason)` requires the protocol close reason.
+`notifications:dismiss(id, reason)` closes one notification. The protocol
+reasons are `1` (expired), `2` (dismissed by the user), `3` (requested by the
+sender) and `4` (undefined). `notifications:close()` stops the server and
+clears all notifications and pending events.
+
+### Audio, media players and tray items
+
+These observers provide `snapshot`, `status`, `on_status`, `on_change`,
+`on_result`, `refresh`, `restart` and `close`. Pass identities from the
+current snapshot to actions. Each observer accepts one action at a time.
+
+- `hw.audio()` lists `inputs` and `outputs`. Use `set_volume(direction, id,
+  volumes)`, `set_mute(direction, id, boolean)` and `set_default(direction, id)`.
+  Direction is `"input"` or `"output"`; supply volumes in device channel order.
+- `hw.mpris()` lists `players`. `action(player, name)` accepts `play`, `pause`,
+  `play_pause`, `stop`, `next`, `previous`, `raise` and `quit`. `seek(player,
+  offset)` and `set_position(player, track_id, position)` use microseconds.
+  `set_volume`, `set_rate`, `set_shuffle`, `set_loop_status` and `open_uri`
+  take the player followed by the new value or URI.
+- `hw.tray {own_watcher = false}` lists StatusNotifier `items`. Use
+  `action(item, name, x, y)` with `activate`, `secondary_activate` or
+  `context_menu`, and `scroll(item, delta, direction)` with `"vertical"` or
+  `"horizontal"`.
+- `hw.dbusmenu {owner = item.owner, path = item.menu_path}` opens a menu.
+  Its `items` carry `id` and `parent`. Use `about_to_show(id)` and
+  `event(id, name, timestamp)` with `clicked`, `hovered`, `opened` or `closed`.
+  `on_activation` receives `(menu, {id, timestamp})`.
+
+### Hyprland global shortcuts
+
+`hw.hyprland.shortcuts {app_id = ..., shortcuts = {...}}` registers 1–128
+entries with `id`, `description` and `trigger_description`. A headless
+invocation can supply `display`. Call `hw.hyprland.shortcuts()` to share the
+existing handle. `on_event` receives `(handle, event)` with `id`, `pressed`,
+`seconds` (a decimal string) and `nanoseconds`. Use `status`, `on_status`,
+`restart` and `close` to manage the connection.
 
 ### Window catalog
 
@@ -334,8 +354,7 @@ Each entry exposes `startup_wm_class`, the desktop file's `StartupWMClass` value
 for matching window classes to applications. It preserves the declared spelling
 and is an empty string when absent. Metadata changes update the snapshot revision.
 
-Discovery and monitoring use GIO. Entries are sorted by desktop ID and retain
-non-visible metadata; applications choose visibility filtering and ranking.
+GIO tracks entries, including hidden ones, sorted by desktop ID.
 
 `entries:launch(id [, uris, action, activation_token, scope])` returns an asynchronous action ID. Omit
 `action` for a normal launch with up to 256 URIs. A desktop action accepts no URIs.
@@ -357,13 +376,9 @@ An already-running single-instance application can handle the request in its
 existing process, which stays in its original scope. Omit the scope for normal
 GIO activation.
 
-Only one launch or undelivered result is admitted. `cancel(id)` requests
-cancellation; it cannot undo a submitted launch. `close()` returns an outstanding
-result or `nil`. Launches run in the installed private `hyprworks-launch` helper.
-Cancellation or parent termination ends the helper; its reaping does not retain
-the invocation. The parent authorizes submission after helper
-setup; `may_have_executed` is false before authorization and conservatively true
-afterward. A missing reply or helper exit alone is never acknowledgment.
+Only one launch or undelivered result is allowed. `cancel(id)` stops the
+helper. Once `may_have_executed` is true, the launch may already have been
+submitted. `close()` returns the outstanding result or `nil`.
 
 ### Content types
 
@@ -452,17 +467,6 @@ as an `a{sa{sv}}` table. Property values use `{signature = "...", value = ...}`;
 byte arrays use byte strings. Read the complete settings, edit only the intended
 fields, and pass the complete table to `update_profile`. Settings are bounded to
 2048 values and 64 KiB. An edited or replaced profile retires its old ID.
-
-```lua
-local settings = assert(connection:profile_settings(profile.id))
-settings.connection.autoconnect = {signature = "b", value = false}
-local action = assert(connection:update_profile(profile.id, settings, 1))
-```
-
-The example uses NetworkManager's `TO_DISK` flag. Applications choose update
-flags, persistence, permissions, IP configuration and authentication settings;
-Hyprworks does not rebuild security groups or supply desktop-specific defaults.
-NetworkManager validates the submitted settings.
 
 `add_and_activate` requires an explicit `connection.uuid` to correlate agent
 requests. Its `a{sv}` options require typed strings `persist` (`disk`, `memory`,
@@ -628,9 +632,7 @@ capability strings.
 | `login:set_idle(boolean)` | Publish the current session's idle hint |
 
 Session-targeting methods require a current session and reject stale or
-cross-seat identities. `activate` does not lock, wait for a locked hint, select
-another user, or impose a graphical-session workflow. Applications compose those
-steps explicitly when their policy requires them.
+cross-seat identities. `activate` does not lock the current session.
 
 Acquired `inhibitors` contain `id`, `what`, `who`, `why` and `mode`; their IDs equal
 their acquisition action IDs. `login:release(id)` closes an acquired lease and
@@ -722,7 +724,6 @@ available seat. The callback receives the handle. `idle:status()` returns
 `available`, `idle` and numeric `seat`; seat/protocol removal reports unavailable.
 `idle:close()` or Lua `<close>` releases the notification.
 `surface:inhibit_idle(boolean)` controls a surface-scoped idle inhibitor.
-Applications choose automatic locking, suspension and logind idle hints.
 
 `hw.displays()` returns the invocation's display controller.
 `displays:snapshot()` contains `available`, decimal-string `revision` and `heads`.
@@ -733,16 +734,8 @@ optional `current_mode`. Each mode has decimal-string `id`, integer `width`,
 `height`, optional `refresh_mhz` and boolean `preferred`.
 
 `displays:on_change(callback)` receives the handle, initially and on committed
-snapshots. `displays:test(revision, configuration)` and `apply` require every
-head exactly once:
-
-```lua
-local configuration = {
-    {id = head.id, enabled = true, mode = head.current_mode,
-     x = 0, y = 0, transform = 0, scale = 1},
-}
-local action = assert(displays:test(snapshot.revision, configuration))
-```
+snapshots. `displays:test(revision, configuration)` and `apply` require an
+array containing each head exactly once.
 
 For an enabled head, supply either `mode` or
 `custom_mode = {width, height, refresh_mhz?}` using named fields, plus `x`, `y`,
@@ -1054,8 +1047,7 @@ their terminating NUL.
 Accepted results contain `uris` (`as`), choice answers and an optional offered
 `current_filter` (`(sa(us))`); opening may also return `writable` (`b`). Native
 admission normalizes local file URIs. SaveFile returns one URI;
-SaveFiles returns one URI per suggested name, in the same order. The UI owns
-browsing, naming and overwrite decisions.
+SaveFiles returns one URI per suggested name, in the same order.
 
 #### GlobalShortcuts and InputCapture
 
@@ -1125,9 +1117,8 @@ These requests use `respond` and share dialog cancellation and owner checks:
   `GetAppState` reports observed mapped windows and focus; window-catalog changes
    emit `RunningApplicationsChanged`.
 - `wallpaper`: typed options contain local-file `uri` (`s`), `set-on` (`s`:
-  `background`, `lockscreen`, `both`) and `show-preview` (`b`). Lua applies the
-  wallpaper through its chosen rendering/persistence policy, then responds with
-  code 0 and no result fields. Acceptance alone performs no wallpaper mutation.
+  `background`, `lockscreen`, `both`) and `show-preview` (`b`). Response code 0
+  takes no result fields and does not change the wallpaper.
 - `usb`: `options.devices` has signature `a(sa{sv}a{sv})`, carrying device ID,
   properties and requested access. Accepted `devices` uses `a(sa{sv})`, with IDs
    from the offered subset and `writable` (`b`) within the requested access.
@@ -1214,8 +1205,11 @@ assert(p:close_input())
   defaults to 64 KiB and can be set to 1 byte–1 MiB. `discarded` is zero on a
   successful drain, or the unsent byte count if the child closed its input.
   `close_input()` sends pipe EOF after queued bytes drain.
-- `on_output(p, "stdout"|"stderr", bytes)` delivers binary chunks as they arrive,
-  before `on_exit`. `read_output(stream, offset, limit)` returns a slice of the
+- `p:on_output(callback)` delivers `(p, "stdout"|"stderr", bytes)` in binary
+  chunks up to 64 KiB per stream per turn, even with `output_limit = 0`.
+  Register before returning to the event loop to receive the entire stream.
+  Late subscribers can recover only undelivered bytes still in the retained
+  tail. `read_output(stream, offset, limit)` returns a slice of the
   retained tail (zero-based offset within that tail, up to 64 KiB).
 - `stdin_file` redirects input from a path; `stdout_file` and `stderr_file`
   send output directly to **new**, mode-0600 files. Paths are relative to the
@@ -1228,19 +1222,41 @@ assert(p:close_input())
    columns)` updates the terminal; `signal(number)` targets the child's
    process group through its pidfd. For canonical terminal EOF,
   send the configured EOF character (normally `"\4"`). `hangup()` closes the
-  master immediately and continues watching
-   the child until exit or timeout. `close()` requests cancellation without
-   waiting, suppresses callbacks and returns signal success or an error.
-    The runtime retains descriptors and reaps on descriptor readiness. Invocation shutdown
-   drains background jobs before releasing their input storage and wake descriptor.
+  master immediately and continues watching the child until exit or timeout.
+- `p:on_exit(callback)` delivers `(p, result)` after pending output. `result`
+  includes `outcome`, `exit_code`, `signal`, `stdout`, `stderr`, `truncated`,
+  `stdin_discarded` and an optional `error`. `p:result()` returns the same
+  fields after completion. `p:start(argv, options)` starts another child on
+  the handle and resets the stream offsets and result. A cancelled child must
+  finish draining before restart.
+- `close()` requests cancellation without waiting, suppresses callbacks and
+  returns signal success or an error. After cancellation or timeout the
+  runtime closes any remaining output pipes once the child exits, even if
+  descendants still hold the write ends.
 
 `hw.process.scope(name, argv, directory?)` detaches `systemd-run --user --scope`
 for `app-hyprworks-NAME.scope`. Names accept ASCII letters, digits, `_` and `-`
 up to 128 bytes. Success confirms execution of `systemd-run`; check `scopes()`
 for resulting units. The invocation does not reap the application.
 
+Native callers can pass a `std::array<std::string, 2>` by pointer as the
+second argument to `host::Process::dispatch`. Each call replaces its contents
+with that turn's stdout and stderr, in that order. Leave managed children
+waitable. If another reaper collects the status or the host ignores `SIGCHLD`,
+the process reports `failed` with a reaping error.
+
+### Timers and clock changes
+
 `hw.ready()` announces systemd readiness. `hw.monotonic()` returns monotonic
-seconds for elapsed-time measurements.
+seconds for elapsed-time measurements. `hw.on_clock_change(callback)` schedules
+an initial call and observes wall-clock adjustments and `/etc/localtime`
+changes. The callback takes no arguments. Pass `nil` to unsubscribe.
+
+`hw.timer(milliseconds, callback [, repeating])` returns a timer. Delay is a
+nonnegative integer and must be positive for repeating timers. The callback
+receives `(timer, ticks)` with elapsed ticks coalesced. Use `timer:start(ms
+[, repeating])`, `stop()`, `on_tick(callback)` and `close()`. Stopped and
+expired timers keep their slots until closed. Each invocation has 128 slots.
 
 ### Clipboard and files
 
@@ -1316,7 +1332,12 @@ retain their payload after the drag source is retired.
 or directory and return its path; the caller removes it. `hw.fs.mkdir(path)`
 creates one directory. `hw.fs.create(path, bytes)` requires a new destination.
 `hw.fs.write(path, bytes)` atomically replaces it. `hw.fs.read(path, limit)`
-reads a bounded file. `hw.fs.watch(path, callback)` watches for changes.
+reads a bounded file. `hw.fs.watch(path, callback [, directory])` watches a
+file by name or, with `directory = true`, a directory's immediate children.
+The callback receives `(watch, event)`. On `event.overflow`, reread the
+source. On `event.invalidated`, call `watch:start(path [, directory])` once
+the directory exists again. `watch:on_change(callback)` replaces the callback;
+`watch:close()` releases one of the invocation's 64 slots.
 
 For existing preferences use `hw.fs.update(path, limit, edit)`. It takes
 an exclusive, nonblocking lock on `path .. ".lock"` **before reading**, passes
@@ -1379,32 +1400,15 @@ streams exclusive until the connection closes.
 
 ### Polkit authentication
 
-`hw.polkit()` opens the login session's authentication agent. Hyprworks verifies
-the authority and owns the authentication helper; Lua supplies the prompt and
-the user's choice of identity.
+`hw.polkit()` opens the login session's authentication agent. Use `on_status`
+for registration changes. `on_event` receives `(agent, event)`:
 
-```lua
-local agent = assert(hw.polkit())
-agent:on_status(function(handle)
-    local status = handle:status()
-    if status.phase == "failed" then show_agent_error(status.error) end
-end)
-agent:on_event(function(handle, event)
-    if event.kind == "request" then
-        show_authentication(event.message, event.icon, event.identities,
-            function(uid) assert(handle:authenticate(event.id, uid)) end,
-            function() assert(handle:cancel(event.id)) end)
-    elseif event.kind == "prompt" then
-        show_prompt(event.text, event.echo, function(response)
-            assert(handle:respond(event.id, event.prompt, response))
-        end)
-    elseif event.kind == "info" or event.kind == "error" then
-        show_authentication_message(event.text)
-    elseif event.kind == "completed" then
-        hide_authentication(event.authorized, event.cancelled)
-    end
-end)
-```
+| `event.kind` | Fields and response |
+|---|---|
+| `request` | `id`, `message`, `icon`, `identities`. Call `agent:authenticate(id, uid)` or `agent:cancel(id)`. |
+| `prompt` | `id`, `prompt`, `text`, `echo`. Call `agent:respond(id, prompt, response)`. |
+| `info`, `error` | `text` |
+| `completed` | `authorized`, `cancelled` |
 
 `hw.polkit` accepts optional `session` and `locale`. Request and prompt IDs are
 opaque decimal strings. Choose one of the offered
@@ -1414,12 +1418,8 @@ when `echo` is false and clear the editor after submission or dismissal.
 `completed` reports authentication; Polkit returns the authorization decision
 to the requesting application.
 
-The agent admits one request at a time.
-Authentication has no runtime-imposed timeout. Each request runs one helper
-session and forwards its messages without inventing retry prompts or automatically
-starting another attempt. Requests end through helper completion, explicit
-cancellation or authority loss. An absent event callback leaves a live request
-pending. `close()` releases the registration and callbacks; `restart()` registers
+One request stays active until completion, cancellation or authority loss.
+`close()` releases the registration and callbacks; `restart()` registers
 with the original options.
 
 ### Workspace captures

@@ -34,10 +34,11 @@ int dispatch_callback(lua_State* lua, Binding& binding, const int& callback,
 template<class Binding>
 int deliver_observer(lua_State* lua, Binding& binding) {
     const auto generation = binding.generation;
-    const bool status = std::exchange(binding.status_pending, false), change = std::exchange(binding.change_pending, false);
     const auto no_args = [](lua_State*) { return 0; };
-    if (status && dispatch_callback(lua, binding, binding.on_status, generation, no_args) < 0) return -1;
-    if (change && dispatch_callback(lua, binding, binding.on_change, generation, no_args) < 0) return -1;
+    if (std::exchange(binding.status_pending, false) &&
+        dispatch_callback(lua, binding, binding.on_status, generation, no_args) < 0) return -1;
+    if (binding.generation == generation && std::exchange(binding.change_pending, false) &&
+        dispatch_callback(lua, binding, binding.on_change, generation, no_args) < 0) return -1;
     return 0;
 }
 

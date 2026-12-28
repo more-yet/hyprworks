@@ -193,8 +193,7 @@ void register_desktop(lua_State* lua) {
     luaL_newlib(lua, apps);
     luaL_newmetatable(lua, mime_type);
     const luaL_Reg mime_methods[] = {{"close", guarded<mime_close>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, mime_methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, mime_methods);
     lua_pushcfunction(lua, guarded<mime_close>); lua_setfield(lua, -2, "__close");
     lua_pushcfunction(lua, release_userdata<MimeBinding>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks MIME lookup"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
@@ -205,7 +204,7 @@ void register_desktop(lua_State* lua) {
         {"on_result", guarded<observe_result<desktop_handle>>},
         {"refresh", guarded<desktop_refresh>}, {"restart", guarded<desktop_restart>},
         {"launch", guarded<desktop_launch>}, {"cancel", guarded<desktop_cancel>}, {"close", guarded<desktop_close>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, desktop_methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, desktop_methods);
     lua_pushcfunction(lua, guarded<desktop_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks desktop entries"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<desktop_open>); lua_setfield(lua, -2, "entries");

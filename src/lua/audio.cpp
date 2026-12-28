@@ -135,8 +135,7 @@ void register_audio(lua_State* lua) {
         {"set_default", guarded<audio_set_default>},
         {"close", guarded<audio_close>}, {nullptr, nullptr}
     };
-    luaL_setfuncs(lua, audio_methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, audio_methods);
     lua_pushcfunction(lua, guarded<audio_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks audio connection"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);

@@ -17,13 +17,10 @@
 #include <thread>
 #include <sys/eventfd.h>
 #include <sys/pidfd.h>
-#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <pthread.h>
-#include <sys/inotify.h>
 #include <sys/stat.h>
-#include <sys/random.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -208,6 +205,10 @@ struct Process::State {
     std::optional<ProcessOutcome> stopping;
     std::array<std::uint64_t, 2> received{};
 
+    int exit_fd() const noexcept {
+        return exited && !stopping && !io_failed ? -1 : pidfd;
+    }
+
     void end_input() noexcept {
         pending.stdin_discarded += queue.size() - sent;
         close_fd(input); std::string{}.swap(queue); sent = 0; input_close_requested = true;
@@ -223,11 +224,15 @@ struct Process::State {
 
     bool finish() {
         siginfo_t info{};
-        if (waitid(P_PIDFD, static_cast<id_t>(pidfd), &info, WEXITED | WNOHANG) < 0) {
-            if (errno == EINTR) return false;
-            check(-1, "reap process");
+        int status;
+        do { status = waitid(P_PIDFD, static_cast<id_t>(pidfd), &info, WEXITED | WNOHANG); }
+        while (status < 0 && errno == EINTR);
+        if (status < 0) pending.error = std::string("reap process: ") + std::strerror(errno);
+        else if (!info.si_pid) {
+            exited = false;
+            return false;
         }
-        if (!info.si_pid) return false;
+        close_fd(output); close_fd(error);
         end_input();
         if (info.si_code == CLD_EXITED) pending.exit_code = info.si_status;
         else pending.signal = info.si_status;
@@ -319,7 +324,7 @@ std::expected<void, std::string> Process::start(std::span<const std::string> arg
                     return;
                 }
                 if (!path.empty()) {
-                    if (path.empty() || path.size() > 16384 || path.contains('\0'))
+                    if (path.size() > 16384 || path.contains('\0'))
                         throw std::runtime_error("invalid redirection path");
                     spawn_check(posix_spawn_file_actions_addopen(&actions, target, path.c_str(),
                         target ? O_WRONLY | O_CREAT | O_EXCL : O_RDONLY | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW, 0600));
@@ -439,7 +444,7 @@ ProcessWait Process::prepare_wait() {
     ProcessWait wait;
     wait.generation = ++state.generation;
     if (state.pidfd < 0) return wait;
-    wait.fds = {{{state.output, POLLIN, 0}, {state.error, POLLIN, 0}, {state.exited ? -1 : state.pidfd, POLLIN, 0},
+    wait.fds = {{{state.output, POLLIN, 0}, {state.error, POLLIN, 0}, {state.exit_fd(), POLLIN, 0},
         {queued() ? state.input : -1, POLLOUT, 0}}};
     if (state.io_failed) wait.fds[0].fd = wait.fds[1].fd = wait.fds[3].fd = -1;
     if (state.terminal && queued()) wait.fds[0].events |= POLLOUT;
@@ -447,11 +452,12 @@ ProcessWait Process::prepare_wait() {
     return wait;
 }
 
-bool Process::dispatch(const ProcessWait& ready) {
+bool Process::dispatch(const ProcessWait& ready, std::array<std::string, 2>* chunks) {
+    if (chunks) for (auto& chunk : *chunks) chunk.clear();
     auto& state = *state_;
     if (ready.generation != state.generation || ready.fds[0].fd != (state.io_failed ? -1 : state.output) ||
         ready.fds[1].fd != (state.io_failed ? -1 : state.error) ||
-        ready.fds[2].fd != (state.exited ? -1 : state.pidfd) ||
+        ready.fds[2].fd != state.exit_fd() ||
         ready.fds[3].fd != (!state.io_failed && queued() ? state.input : -1)) return false;
     ++state.generation;
     if (state.pidfd < 0) return false;
@@ -489,24 +495,22 @@ bool Process::dispatch(const ProcessWait& ready) {
                     check(-1, "read process output");
                 }
                 const auto count = static_cast<std::size_t>(size);
+                if (chunks) (*chunks)[stream].append(buffer, count);
                 state.received[stream] += count;
-                if (count > state.limit - text.size()) {
+                if (count >= state.limit) {
+                    state.pending.truncated |= count > state.limit || !text.empty();
+                    text.assign(buffer + count - state.limit, state.limit);
+                } else if (count > state.limit - text.size()) {
                     state.pending.truncated = true;
-                    const auto retained = std::min(count, state.limit);
-                    const auto previous = std::min(text.size(), state.limit - retained);
-                    text.erase(0, text.size() - previous);
-                    text.append(buffer + count - retained, retained);
+                    text.erase(0, text.size() + count - state.limit);
+                    text.append(buffer, count);
                 } else text.append(buffer, count);
             }
         }
-        if (!state.exited && ready.fds[2].revents) {
-            siginfo_t info{};
-            check(waitid(P_PIDFD, static_cast<id_t>(state.pidfd), &info, WEXITED | WNOHANG | WNOWAIT), "observe process exit");
-            state.exited = info.si_pid != 0;
-        }
-        if (state.exited && state.io_failed) { close_fd(state.output); close_fd(state.error); }
+        if (ready.fds[2].revents) state.exited = true;
         if (state.exited && state.output < 0 && state.error < 0) return state.finish();
         if (Clock::now() >= state.deadline) state.terminate(ProcessOutcome::timed_out);
+        if (state.exited && (state.io_failed || state.stopping)) return state.finish();
         return false;
     } catch (const std::exception& error) {
         state.pending.error = error.what();

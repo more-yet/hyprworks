@@ -134,7 +134,9 @@ inline int check_option(lua_State* lua, int index, const char* absent, const cha
 inline lua_Integer integer_field(lua_State* lua, int table, const char* name, std::optional<lua_Integer> absent,
                           lua_Integer minimum = 0, lua_Integer maximum = 16384) {
     field(lua, table, name);
-    const auto value = absent && lua_isnil(lua, -1) ? *absent : check_integer(lua, -1);
+    const bool use_default = absent && lua_isnil(lua, -1);
+    if (!use_default && !lua_isinteger(lua, -1)) luaL_error(lua, "%s must be an integer", name);
+    const auto value = use_default ? *absent : lua_tointeger(lua, -1);
     if (value < minimum || value > maximum)
         luaL_error(lua, "%s is out of range", name);
     lua_pop(lua, 1);
@@ -143,9 +145,9 @@ inline lua_Integer integer_field(lua_State* lua, int table, const char* name, st
 
 inline bool boolean_field(lua_State* lua, int table, const char* name, std::optional<bool> absent) {
     field(lua, table, name);
-    if (!absent || !lua_isnil(lua, -1))
-        luaL_checktype(lua, -1, LUA_TBOOLEAN);
-    const bool value = absent && lua_isnil(lua, -1) ? *absent : lua_toboolean(lua, -1);
+    const bool use_default = absent && lua_isnil(lua, -1);
+    if (!use_default && !lua_isboolean(lua, -1)) luaL_error(lua, "%s must be a boolean", name);
+    const bool value = use_default ? *absent : lua_toboolean(lua, -1);
     lua_pop(lua, 1);
     return value;
 }
@@ -154,7 +156,7 @@ inline bool text_field(lua_State* lua, int table, const char* name, std::string&
     field(lua, table, name);
     bool changed = false;
     if (!lua_isnil(lua, -1)) {
-        luaL_checktype(lua, -1, LUA_TSTRING);
+        if (lua_type(lua, -1) != LUA_TSTRING) luaL_error(lua, "%s must be a string", name);
         std::size_t size;
         const char* text = lua_tolstring(lua, -1, &size);
         if (size > limit || std::string_view(text, size).contains('\0'))

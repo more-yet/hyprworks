@@ -1,5 +1,6 @@
 #include "applications.hpp"
 #include "launch.hpp"
+#include "worker_wait.hpp"
 #include <hyprworks/host.hpp>
 #include <gio/gdesktopappinfo.h>
 #include <filesystem>
@@ -103,16 +104,14 @@ void dissociate(Operation&, const std::string& type, const std::string& id) {
 
 void open_uri(Operation& job, const std::string& uri, const std::string& scope) {
     if (!g_uri_is_valid(uri.c_str(), G_URI_FLAGS_NONE, nullptr)) throw std::runtime_error("invalid URI");
+    WorkerWait worker(job.cancellation());
     native::LaunchJob launch;
     auto result = launch.start({native::LaunchKind::uri, uri, {}, {}, {}, scope});
     if (!result) throw std::runtime_error(result.error());
     for (;;) {
         job.check();
         auto wait = launch.prepare_wait();
-        if (poll(wait.fds.data(), wait.fds.size(), 100) < 0) {
-            if (errno == EINTR) continue;
-            throw std::system_error(errno, std::generic_category(), "poll launch helper");
-        }
+        if (!worker.wait(wait.fds)) continue;
         if (auto outcome = launch.dispatch(wait)) {
             if (outcome->outcome != ActionOutcome::acknowledged) throw std::runtime_error(outcome->error);
             return;

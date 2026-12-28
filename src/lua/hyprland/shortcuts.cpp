@@ -102,7 +102,7 @@ void register_shortcuts(lua_State* lua) {
     luaL_newmetatable(lua, shortcut_metatable);
     const luaL_Reg shortcut_methods[] = {{"status", guarded<shortcut_status>}, {"on_status", guarded<observe_status<shortcut_handle>>},
         {"on_event", guarded<observe_event<shortcut_handle>>}, {"restart", guarded<shortcut_restart>}, {"close", guarded<shortcut_close>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, shortcut_methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, shortcut_methods);
     lua_pushcfunction(lua, guarded<shortcut_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks global shortcuts"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<shortcut_open>); lua_setfield(lua, -2, "shortcuts");

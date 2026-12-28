@@ -174,9 +174,10 @@ std::expected<void, std::string> FileWatch::add(const std::string& path, bool di
         added.name_offset = added.path.size() - (directory ? 0 : target.filename().native().size());
         for (const auto& existing : targets_)
             if (existing.path == added.path && existing.name_offset == added.name_offset) return {};
-        if (targets_.size() == 256) throw std::runtime_error("file watch target limit reached (256)");
+        if (targets_.size() == max_targets)
+            throw std::runtime_error("file watch target limit reached (" + std::to_string(max_targets) + ")");
         if (targets_.size() == targets_.capacity())
-            targets_.reserve(std::min<std::size_t>(256, std::max<std::size_t>(4, targets_.size() * 2)));
+            targets_.reserve(std::min(max_targets, std::max<std::size_t>(4, targets_.size() * 2)));
         if (fd_ < 0) {
             fd_ = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
             check(fd_, "create file watch");

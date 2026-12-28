@@ -1,8 +1,8 @@
 # Hyprworks
 
-Hyprworks is a C++23 runtime for Lua applications on Linux and Hyprland.
-It provides a command-line runner, an embeddable Lua runtime and a native
-library that can be used independently of Lua.
+Hyprworks runs Lua applications on Linux and Hyprland. Use the `hyprworks`
+command, embed the Lua runtime in C++23, or use the native library directly.
+See the [API guide](API.md) for Lua functions and C++ integration.
 
 ## Capabilities
 
@@ -26,11 +26,8 @@ Hyprworks targets current Arch Linux with systemd. The build requires:
 
 [CMakeLists.txt](CMakeLists.txt) specifies minimum versions.
 
-Service APIs require their corresponding providers at runtime. For example,
-networking uses NetworkManager, Bluetooth uses BlueZ, and keyring operations use
-the Secret Service on the session bus. Audio control and recording use the
-PulseAudio protocol. Portal streaming uses PipeWire. See the [API guide](API.md)
-for individual service requirements.
+Service APIs require their providers at runtime, such as NetworkManager for
+networking and BlueZ for Bluetooth.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -39,11 +36,8 @@ cmake --build build
 sudo cmake --install build
 ```
 
-The installation includes `hyprworks`, `hyprworks-clipboard`, private launch and
-print helpers, libraries, headers, CMake targets, portal metadata, the `hyprworks`
-PAM service and reference documentation. Packagers can stage it with `DESTDIR`.
-Native clients must rebuild for each release because the library SONAMEs include
-the full version.
+Use `DESTDIR` to stage an installation. Keep the private launch and print
+helpers in their installed locations relative to the native library.
 
 ## Command line
 
@@ -61,13 +55,5 @@ over the system search path.
 | `-h`, `--help` | Print usage |
 | `-- ARGUMENT ...` | Pass arguments to Lua starting at `arg[1]` |
 
-Automatic reload watches the entry and loaded local modules. An unreadable entry
-or entry syntax error leaves the current invocation running. `--check` and the
-reload preflight only compile the entry. Module and execution errors can still
-stop a new invocation.
-
-## Reference
-
-- [API guide](API.md): Lua and C++ interfaces, requirements and limits.
-- [Architecture](ARCHITECTURE.md): source layout, execution and ownership.
-- [Road to 1.0](ROADMAP.md): compatibility goals and release criteria.
+Hyprworks watches the entry and loaded local modules by default. See
+[entry and lifetime](API.md#entry-and-lifetime) for reload behavior.

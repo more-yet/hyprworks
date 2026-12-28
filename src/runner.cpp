@@ -30,8 +30,11 @@ void start_signals() {
         throw std::system_error(errno, std::generic_category(), "create signal pipe");
     signals.fd = pipe[0]; signal_write_fd = pipe[1];
     struct sigaction action{};
-    action.sa_handler = receive_signal;
     sigemptyset(&action.sa_mask);
+    action.sa_handler = SIG_DFL;
+    if (sigaction(SIGCHLD, &action, nullptr) < 0)
+        throw std::system_error(errno, std::generic_category(), "restore child exit status reporting");
+    action.sa_handler = receive_signal;
     for (const int signal : {SIGINT, SIGTERM, SIGHUP}) sigaddset(&action.sa_mask, signal);
     for (const int signal : {SIGINT, SIGTERM, SIGHUP})
         if (sigaction(signal, &action, nullptr) < 0)

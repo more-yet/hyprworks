@@ -897,7 +897,7 @@ void register_windows(lua_State* lua) {
     const luaL_Reg methods[] = {{"snapshot", guarded<get_snapshot>}, {"status", guarded<get_status>},
         {"on_change", guarded<on_change>}, {"on_status", guarded<on_status>},
         {"restart", guarded<restart>}, {"close", guarded<shutdown>}, {"capture", operation_call<capture_window>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, methods, 0); lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, methods);
     lua_pushcfunction(lua, guarded<shutdown>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks window catalog"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<open>); lua_setfield(lua, -2, "windows");

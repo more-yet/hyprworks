@@ -246,11 +246,12 @@ struct TrayConnection::State {
                 state.snapshot = std::move(next); changed = true;
             }
             changed |= std::ranges::any_of(state.pending.items, [&](const Item& item) { return lost(item.key); });
+            if (state.command && (watch || lost(state.command_item))) {
+                state.result = ActionResult{state.last_request, ActionOutcome::failed, true, "tray owner changed"};
+                state.command = sd_bus_slot_unref(state.command);
+            }
             if (!changed) return 0;
             if (watch) state.watcher_owner.clear();
-            if (state.command && (watch || lost(state.command_item))) {
-                state.result = ActionResult{state.last_request, ActionOutcome::failed, true, "tray owner changed"}; state.command = sd_bus_slot_unref(state.command);
-            }
             state.query = sd_bus_slot_unref(state.query); state.pending = {}; state.invalidate();
         } catch (...) { state.callback_error = std::current_exception(); }
         return 0;

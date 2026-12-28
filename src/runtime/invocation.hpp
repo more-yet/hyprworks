@@ -32,13 +32,25 @@ struct StorageBinding;
 struct BrightnessBinding;
 struct BusBinding;
 
+struct Reload {
+    host::FileWatch watch;
+    std::string directory;
+    std::vector<std::string> files;
+    std::optional<host::Clock::time_point> deadline;
+    std::size_t offset = 0;
+    bool rearm = false;
+
+    explicit Reload(const std::string& entry);
+    void track(std::string file);
+    std::expected<void, std::string> preflight();
+};
+
 struct InvocationState : RuntimeContext {
     InvocationState();
     ~InvocationState();
     EventLoop loop = EventLoop::headless;
-    std::string entry_file, configuration_directory;
     int clock_fd = -1, on_clock_change = LUA_NOREF;
-    std::size_t clock_offset = 0, timezone_offset = 0, reload_offset = 0;
+    std::size_t clock_offset = 0, timezone_offset = 0;
     bool clock_pending = false;
     host::FileWatch timezone_watch;
     bool loaded = false;
@@ -49,7 +61,6 @@ struct InvocationState : RuntimeContext {
     std::vector<std::shared_ptr<ProcessBinding>> processes;
     std::vector<std::shared_ptr<WatchBinding>> watches;
     std::vector<std::shared_ptr<BusBinding>> buses;
-    std::optional<host::Clock::time_point> reload_at;
     std::unique_ptr<DesktopBinding> desktop;
     std::unique_ptr<SettingsWatches> settings;
     std::array<std::shared_ptr<MimeBinding>, 4> mime_jobs;

@@ -13,16 +13,21 @@ namespace hyprworks::lua {
 
 constexpr std::size_t max_script_bytes = 4 * 1024 * 1024;
 
-namespace {
-void watch_configuration_file(InvocationState& state, const std::string& file) {
-    const auto path = std::filesystem::absolute(file).lexically_normal();
-    const auto resolved = std::filesystem::weakly_canonical(path);
-    const std::filesystem::path root(state.configuration_directory);
-    if (std::mismatch(root.begin(), root.end(), resolved.begin(), resolved.end()).first != root.end()) return;
-    if (auto watched = state.reload_watch.add(path.string()); !watched)
-        throw std::runtime_error(path.string() + ": " + watched.error());
+Reload::Reload(const std::string& entry)
+    : directory(std::filesystem::weakly_canonical(std::filesystem::path(entry).parent_path()).string()) {
+    track(entry);
 }
 
+void Reload::track(std::string file) {
+    if (std::ranges::contains(files, file)) return;
+    if (files.size() == host::FileWatch::max_targets)
+        throw std::runtime_error(file + ": reload watch target limit reached (" + std::to_string(files.size()) + ")");
+    if (auto watched = watch.add(file); !watched)
+        throw std::runtime_error(file + ": " + watched.error());
+    files.push_back(std::move(file));
+}
+
+namespace {
 int search_configuration_module(lua_State* lua) {
     auto& state = invocation(lua);
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
@@ -31,9 +36,12 @@ int search_configuration_module(lua_State* lua) {
     lua_pushvalue(lua, 1);
     lua_call(lua, 1, 2);
     if (lua_isfunction(lua, -2) && lua_type(lua, -1) == LUA_TSTRING) {
-        std::size_t length;
-        const char* filename = lua_tolstring(lua, -1, &length);
-        watch_configuration_file(state, std::string(filename, length));
+        auto& reload = *state.reload;
+        const auto path = std::filesystem::absolute(check_view(lua, -1)).lexically_normal();
+        const auto resolved = std::filesystem::weakly_canonical(path);
+        const std::filesystem::path root(reload.directory);
+        if (std::mismatch(root.begin(), root.end(), resolved.begin(), resolved.end()).first == root.end())
+            reload.track(path.string());
     }
     return 2;
 }
@@ -128,7 +136,7 @@ int execute_entry(lua_State* lua, const std::string& path, const std::string& mo
     lua_getfield(lua, -2, "path");
     lua_concat(lua, 2);
     lua_setfield(lua, -2, "path");
-    if (invocation(lua).reload_watch.running()) {
+    if (invocation(lua).reload) {
         lua_getfield(lua, -1, "searchers");
         lua_rawgeti(lua, -1, 2);
         lua_pushcclosure(lua, guarded<search_configuration_module>, 1);
@@ -149,17 +157,56 @@ int execute_entry(lua_State* lua, const std::string& path, const std::string& mo
     return 0;
 }
 
-}
-
-std::expected<void, std::string> check_entry(const std::string& entry_file) {
+std::expected<void, std::string> check_sources(const std::string& entry, std::span<const std::string> modules) {
     try {
         std::unique_ptr<lua_State, decltype(&lua_close)> lua(luaL_newstate(), lua_close);
         if (!lua) return std::unexpected("cannot allocate Lua state");
-        compile_entry(lua.get(), entry_file);
+        compile_entry(lua.get(), entry);
+        for (const auto& module : modules) {
+            lua_pop(lua.get(), 1);
+            std::error_code error;
+            if (!std::filesystem::is_regular_file(module, error))
+                return std::unexpected(module + ": " + (error ? error.message() : "file is not regular"));
+            if (luaL_loadfile(lua.get(), module.c_str()) != LUA_OK)
+                return std::unexpected(error_message(lua.get()));
+        }
         return {};
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
     }
+}
+
+}
+
+std::expected<void, std::string> check_entry(const std::string& entry_file) {
+    return check_sources(entry_file, {});
+}
+
+std::expected<void, std::string> Reload::preflight() {
+    if (rearm) {
+        watch.stop();
+        rearm = false;
+        for (const auto& file : files) {
+            std::filesystem::path target(file);
+            for (;;) {
+                const auto result = watch.add(target.native());
+                if (result) {
+                    std::error_code error;
+                    if (target.native() != file && std::filesystem::is_directory(target, error))
+                        deadline = host::Clock::now() + std::chrono::milliseconds(50);
+                    break;
+                }
+                rearm = true;
+                target = target.parent_path();
+                std::error_code error;
+                if (target == target.root_path() || std::filesystem::is_directory(target, error)) {
+                    deadline = host::Clock::now() + std::chrono::seconds(1);
+                    return std::unexpected(file + ": " + result.error());
+                }
+            }
+        }
+    }
+    return check_sources(files.front(), std::span(files).subspan(1));
 }
 
 InvocationState::InvocationState() = default;
@@ -197,16 +244,12 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
         return std::unexpected("invalid entry path or too many script arguments");
     try {
         const auto path = std::filesystem::absolute(entry_file).lexically_normal();
-        state.entry_file = path.string();
-        if (watch) {
-            state.configuration_directory = std::filesystem::weakly_canonical(path.parent_path()).string();
-            if (auto watched = state.reload_watch.start(state.entry_file); !watched) throw std::runtime_error(watched.error());
-        }
+        if (watch) state.reload = std::make_unique<Reload>(path.native());
         state.lua = luaL_newstate();
         if (!state.lua) throw std::runtime_error("cannot allocate Lua state");
         *static_cast<RuntimeContext**>(lua_getextraspace(state.lua)) = &state;
         lua_pushcfunction(state.lua, traceback);
-        compile_entry(state.lua, state.entry_file);
+        compile_entry(state.lua, path.native());
         if (state.loop == EventLoop::gui && !start_gui(state)) {
             state.loaded = true;
             return {};
@@ -214,7 +257,7 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
         const auto module_path = path.parent_path().string() + "/?.lua;" + path.parent_path().string() + "/?/init.lua;";
         lua_sethook(state.lua, interrupt_hook, LUA_MASKCOUNT, 10000);
         const int status = protected_call(state.lua, [&](lua_State* lua) {
-            return execute_entry(lua, state.entry_file, module_path, arguments);
+            return execute_entry(lua, path.native(), module_path, arguments);
         }, 0, 1, 1);
         if (status < 0 && lua_touserdata(state.lua, -1) != &interrupted)
             throw std::runtime_error(error_message(state.lua));

@@ -80,7 +80,7 @@ public:
     std::string_view error() const noexcept;
     const std::optional<ProcessResult>& result() const noexcept;
     ProcessWait prepare_wait();
-    bool dispatch(const ProcessWait& ready);
+    bool dispatch(const ProcessWait& ready, std::array<std::string, 2>* chunks = nullptr);
 private:
     struct State;
     std::unique_ptr<State> state_;
@@ -123,6 +123,7 @@ struct FileUpdate {
 
 class FileWatch {
 public:
+    static constexpr std::size_t max_targets = 256;
     FileWatch() = default;
     ~FileWatch();
     FileWatch(const FileWatch&) = delete;

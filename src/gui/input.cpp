@@ -983,7 +983,7 @@ static void position_input_cursor(Surface& surface, Element& element, double x, 
     ++element.edit_revision; invalidate_element(surface, target);
 }
 
-static bool change_range(Surface& surface, int index, double value) {
+bool change_range(Surface& surface, int index, double value) {
     auto& element = surface.elements[static_cast<std::size_t>(index)];
     value = std::clamp(value, 0.0, 1.0);
     if (value == element.value) return false;

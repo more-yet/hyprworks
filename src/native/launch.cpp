@@ -1,4 +1,5 @@
 #include "launch.hpp"
+#include "helper.hpp"
 #include "launch_protocol.hpp"
 #include "reaper.hpp"
 #include "system.hpp"
@@ -20,6 +21,15 @@
 extern char** environ;
 
 namespace hyprworks::native {
+
+std::string helper_path(const char* name) {
+    static const char anchor = 0;
+    Dl_info info{};
+    if (!dladdr(&anchor, &info) || !info.dli_fname) throw std::runtime_error("cannot locate Hyprworks library");
+    const auto library = std::filesystem::canonical(info.dli_fname).parent_path();
+    return (library / HYPRWORKS_HELPER_FROM_LIBRARY / name).lexically_normal().string();
+}
+
 namespace {
 
 using namespace launch_protocol;
@@ -40,14 +50,6 @@ void move_fd(int& fd) {
     check(replacement, "move launch descriptor");
     close_fd(fd);
     fd = replacement;
-}
-
-std::string helper_path() {
-    static const char anchor = 0;
-    Dl_info info{};
-    if (!dladdr(&anchor, &info) || !info.dli_fname) throw std::runtime_error("cannot locate launch helper library");
-    const auto library = std::filesystem::canonical(info.dli_fname).parent_path();
-    return (library / HYPRWORKS_LAUNCH_HELPER_RELATIVE).lexically_normal().string();
 }
 
 std::string payload(const LaunchRequest& request) {
@@ -98,7 +100,7 @@ std::expected<void, std::string> LaunchJob::start(const LaunchRequest& request) 
     bool have_actions = false, have_attributes = false;
     try {
         const auto data = payload(request);
-        std::vector<std::string> arguments{helper_path(), std::to_string(getpid())};
+        std::vector<std::string> arguments{helper_path("hyprworks-launch"), std::to_string(getpid())};
         if (!request.scope.empty()) {
             arguments.emplace_back("--scoped");
             system::scope_command(request.scope, arguments);

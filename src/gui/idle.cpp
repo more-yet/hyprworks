@@ -87,8 +87,7 @@ int dispatch_idle(Gui& gui) {
 void register_idle(lua_State* lua) {
     luaL_newmetatable(lua, metatable);
     const luaL_Reg methods[]{{"status", guarded<status>}, {"close", guarded<close>}, {nullptr, nullptr}};
-    luaL_setfuncs(lua, methods, 0);
-    lua_pushvalue(lua, -1); lua_setfield(lua, -2, "__index");
+    userdata_methods(lua, methods);
     lua_pushcfunction(lua, guarded<close>); lua_setfield(lua, -2, "__close");
     lua_pushcfunction(lua, release_userdata<IdleNotification>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks idle notification"); lua_setfield(lua, -2, "__metatable");

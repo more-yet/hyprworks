@@ -442,6 +442,7 @@ int process_input(Surface& surface, Input& event);
 int dispatch_input(Gui& gui);
 int dispatch_clipboard(Gui& gui);
 int dispatch_scroll(Surface& surface);
+bool change_range(Surface& surface, int index, double value);
 void set_selection(Surface& surface, int index, int anchor, int cursor);
 bool replace_text(Surface& surface, Element& element, int begin, int end, std::string_view inserted);
 void transfer_io(Transfer& transfer, short events);

@@ -287,6 +287,7 @@ void register_portal(lua_State* lua) {
     userdata_methods(lua, methods);
     lua_pushcfunction(lua, release_userdata<PortalHandle>); lua_setfield(lua, -2, "__gc");
     lua_pushcfunction(lua, guarded<portal_close>); lua_setfield(lua, -2, "__close");
+    lua_pushliteral(lua, "hyprworks portal"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<open_portal>); lua_setfield(lua, -2, "portal");
 }
