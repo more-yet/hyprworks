@@ -37,10 +37,7 @@ int mime_lookup(lua_State* lua) {
 }
 
 DesktopBinding& desktop_handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<DesktopBinding**>(luaL_checkudata(lua, 1, desktop_metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "desktop entries are closed");
-    return binding;
+    return check_observer<DesktopBinding>(lua, desktop_metatable, allow_closed, "desktop entries are closed");
 }
 
 int desktop_open(lua_State* lua) {

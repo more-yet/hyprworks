@@ -7,10 +7,7 @@ namespace {
 constexpr char metatable[] = "hyprworks.brightness";
 
 BrightnessBinding& handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<BrightnessBinding**>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "brightness connection is closed");
-    return binding;
+    return check_observer<BrightnessBinding>(lua, metatable, allow_closed, "brightness connection is closed");
 }
 int open(lua_State* lua) {
     return open_observer(lua, invocation(lua).brightness, metatable);

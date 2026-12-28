@@ -9,8 +9,10 @@ namespace hyprworks {
 constexpr std::size_t queue_limit = 128;
 
 Operation::~Operation() {
-    cancel();
-    if (thread_.joinable()) thread_.join();
+    if (thread_.joinable()) {
+        cancel();
+        thread_.join();
+    }
     g_object_unref(cancel_);
 }
 

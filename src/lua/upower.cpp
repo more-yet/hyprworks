@@ -9,11 +9,7 @@ namespace {
 constexpr char power_metatable[] = "hyprworks.upower";
 
 PowerBinding& power_handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<PowerBinding**>(luaL_checkudata(lua, 1, power_metatable));
-    if (invocation(lua).closing)
-        luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "UPower connection is closed");
-    return binding;
+    return check_observer<PowerBinding>(lua, power_metatable, allow_closed, "UPower connection is closed");
 }
 
 int power_open(lua_State* lua) {
@@ -84,12 +80,8 @@ int power_refresh(lua_State* lua) {
 
 int power_close(lua_State* lua) {
     auto& binding = power_handle(lua, true);
-    binding.closed = true;
-    ++binding.generation;
     binding.connection.stop();
-    binding.change_pending = binding.status_pending = false;
-    unref(lua, binding.on_change);
-    unref(lua, binding.on_status);
+    close_observer(lua, binding);
     return 0;
 }
 

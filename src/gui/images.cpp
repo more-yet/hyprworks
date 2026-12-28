@@ -253,22 +253,6 @@ void Image::publish() {
     state.store(State::ready, std::memory_order_release);
 }
 
-std::shared_ptr<Image> Image::crop(std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height) const {
-    assert(ready() && surface);
-    if (x < 0 || y < 0 || width < 1 || height < 1 ||
-        width > this->width - x || height > this->height - y) throw std::runtime_error("crop is outside the image");
-    auto image = std::make_shared<Image>(images);
-    image->width = static_cast<int>(width); image->height = static_cast<int>(height); image->allocate();
-    const auto stride = cairo_image_surface_get_stride(surface);
-    const auto target_stride = cairo_image_surface_get_stride(image->surface);
-    const auto* data = cairo_image_surface_get_data(surface);
-    auto* target = cairo_image_surface_get_data(image->surface);
-    for (int row = 0; row < height; ++row)
-        std::memcpy(target + row * target_stride, data + (row + y) * stride + x * 4, static_cast<std::size_t>(width) * 4);
-    cairo_surface_mark_dirty(image->surface); image->publish();
-    return image;
-}
-
 bool Images::submit(const std::shared_ptr<Image>& image) {
     assert(&image->images == this);
     if (image->state.load(std::memory_order_acquire) != Image::State::pending) return true;

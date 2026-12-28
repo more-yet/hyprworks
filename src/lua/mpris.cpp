@@ -9,10 +9,7 @@ namespace {
 constexpr char media_metatable[] = "hyprworks.mpris";
 
 MediaBinding& media_handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<MediaBinding**>(luaL_checkudata(lua, 1, media_metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "MPRIS connection is closed");
-    return binding;
+    return check_observer<MediaBinding>(lua, media_metatable, allow_closed, "MPRIS connection is closed");
 }
 
 int media_open(lua_State* lua) {

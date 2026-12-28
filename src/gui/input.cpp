@@ -656,7 +656,7 @@ static void publish_selection(Seat& seat, std::vector<ClipboardFormat> formats, 
 
 static void copy_selection(Seat& seat, std::string_view text) {
     auto payload = std::make_shared<ClipboardPayload>();
-    payload->data = text; payload->size = text.size();
+    payload->data = text;
     publish_selection(seat, {{"text/plain;charset=utf-8", payload}, {"text/plain", payload}});
 }
 
@@ -716,8 +716,7 @@ static int clipboard_types(lua_State* lua) {
 }
 
 static int clipboard_read(lua_State* lua) {
-    std::size_t size;
-    const char* mime = check_string(lua, 2, &size);
+    const auto mime = check_view(lua, 2);
     luaL_checktype(lua, 3, LUA_TTABLE); luaL_checktype(lua, 4, LUA_TFUNCTION);
     field(lua, 3, "file");
     std::size_t length = 0;
@@ -730,7 +729,7 @@ static int clipboard_read(lua_State* lua) {
     try {
         auto* offer = selection_offer(seat, primary);
         if (!offer) throw std::runtime_error("seat has no selection");
-        const auto& type = offered_mime(*offer, {mime, size});
+        const auto& type = offered_mime(*offer, mime);
         Transfer transfer; transfer.callback = callback; transfer.limit = static_cast<std::size_t>(limit);
         if (path) transfer.destination = std::make_unique<host::AtomicFileWriter>(std::string(path, length));
         receive_offer(*offer, type, std::move(transfer));
@@ -775,12 +774,12 @@ static int read_clipboard_formats(lua_State* lua, std::vector<ClipboardFormat>& 
                 struct stat st{};
                 if (payload.file < 0 || fstat(payload.file, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 256 * 1024 * 1024)
                     return luaL_error(lua, "clipboard file must be readable, regular and at most 256 MiB");
-                payload.size = static_cast<std::size_t>(st.st_size);
+                payload.file_size = static_cast<std::size_t>(st.st_size);
             } else {
-                std::size_t length; const char* data = check_string(lua, -1, &length);
-                if (length > 16 * 1024 * 1024 - memory) return luaL_error(lua, "clipboard representations exceed 16 MiB");
-                payload.data.assign(data, length);
-                memory += length; payload.size = length;
+                const auto data = check_view(lua, -1);
+                if (data.size() > 16 * 1024 * 1024 - memory) return luaL_error(lua, "clipboard representations exceed 16 MiB");
+                payload.data = data;
+                memory += data.size();
             }
             lua_pop(lua, 4);
         }
@@ -834,8 +833,7 @@ static int drag_accept(lua_State* lua) {
 
 static int drag_read(lua_State* lua) {
     auto& seat = clipboard_seat(lua);
-    std::size_t size;
-    const char* mime = check_string(lua, 2, &size);
+    const auto mime = check_view(lua, 2);
     luaL_checktype(lua, 3, LUA_TTABLE); luaL_checktype(lua, 4, LUA_TFUNCTION);
     const auto limit = integer_field(lua, 3, "limit", std::nullopt, 0, 16 * 1024 * 1024);
     if (!seat.drag_dropped || !seat.drag_accepted || !seat.drag_offer ||
@@ -845,7 +843,7 @@ static int drag_read(lua_State* lua) {
     lua_pushvalue(lua, 4); int callback = luaL_ref(lua, LUA_REGISTRYINDEX);
     try {
         Transfer transfer; transfer.callback = callback; transfer.limit = static_cast<std::size_t>(limit);
-        receive_offer(*seat.drag_offer, offered_mime(*seat.drag_offer, {mime, size}), std::move(transfer));
+        receive_offer(*seat.drag_offer, offered_mime(*seat.drag_offer, mime), std::move(transfer));
         const auto found = std::ranges::find_if(seat.offers, [&](const auto& offer) { return offer.get() == seat.drag_offer; });
         seat.gui->clipboard.transfers.back().drop = std::move(*found);
         seat.offers.erase(found); seat.drag_offer = nullptr;
@@ -916,12 +914,12 @@ void transfer_io(Transfer& transfer, short events) {
         if (events & POLLNVAL) throw std::runtime_error("invalid clipboard descriptor");
         if (!events) return;
         for (unsigned batch = 0;; ++batch) {
-            if (transfer.source && transfer.offset == transfer.source->size) break;
+            if (transfer.source && transfer.offset == transfer.source->size()) break;
             if (batch == 8) return;
             char bytes[8192]; ssize_t count;
             if (transfer.source) {
                 const auto& source = *transfer.source;
-                auto size = std::min(sizeof(bytes), source.size - transfer.offset);
+                auto size = std::min(sizeof(bytes), source.size() - transfer.offset);
                 const char* data = bytes;
                 if (source.file >= 0) {
                     const auto n = pread(source.file, bytes, size, static_cast<off_t>(transfer.offset));

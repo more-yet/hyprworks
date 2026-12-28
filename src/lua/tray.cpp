@@ -9,10 +9,7 @@ namespace {
 constexpr char tray_metatable[] = "hyprworks.tray", menu_metatable[] = "hyprworks.dbusmenu";
 
 TrayBinding& tray_handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<TrayBinding**>(luaL_checkudata(lua, 1, tray_metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "connection is closed");
-    return binding;
+    return check_observer<TrayBinding>(lua, tray_metatable, allow_closed, "connection is closed");
 }
 
 MenuBinding& menu_handle(lua_State* lua, bool allow_closed = false) {
@@ -231,13 +228,12 @@ int menu_about_to_show(lua_State* lua) {
 int menu_event(lua_State* lua) {
     const auto id = check_integer(lua, 2);
     luaL_argcheck(lua, id >= 0 && id <= INT32_MAX, 2, "invalid menu item ID");
-    std::size_t length;
-    const char* event = check_string(lua, 3, &length);
+    const auto event = check_view(lua, 3);
     const auto timestamp = check_integer(lua, 4);
-    luaL_argcheck(lua, length <= 128 && timestamp >= 0 && timestamp <= UINT32_MAX, 3, "invalid menu event or timestamp");
+    luaL_argcheck(lua, event.size() <= 128 && timestamp >= 0 && timestamp <= UINT32_MAX, 3, "invalid menu event or timestamp");
     auto& binding = menu_handle(lua);
     if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "a result awaits delivery"); return 2; }
-    const auto result = binding.connection.event(static_cast<std::int32_t>(id), std::string(event, length), static_cast<std::uint32_t>(timestamp));
+    const auto result = binding.connection.event(static_cast<std::int32_t>(id), std::string(event), static_cast<std::uint32_t>(timestamp));
     return request_result(lua, result);
 }
 

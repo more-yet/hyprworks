@@ -372,8 +372,10 @@ current snapshot to actions. Each observer accepts one action at a time.
 ### Hyprland workspaces
 
 `hw.hyprland.workspaces([directory])` shares one observer per normalized
-session directory, up to 32 per invocation. It defaults to the current Hyprland
-session. `snapshot()` returns `nil` until available, then `revision`,
+session path, up to 32 per invocation. It defaults to the current Hyprland
+session. Explicit paths must be absolute. Repeated separators and `.` are
+ignored; Linux resolves `..` after following any preceding symlink.
+`snapshot()` returns `nil` until available, then `revision`,
 `workspaces`, `outputs` and optional `focused_output` in a table.
 
 Pass a workspace's `type` and `address` to `switch(type, address)`. It returns
@@ -1665,7 +1667,7 @@ failure reports that the file was published but durability is uncertain.
 
 ## Embedding
 
-Use `find_package(hyprworks 0.10.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
+Use `find_package(hyprworks 1.0.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
 The shared libraries use full-version SONAMEs. Rebuild native clients for each

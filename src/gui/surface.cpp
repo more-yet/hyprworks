@@ -362,12 +362,11 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
     const auto string = [&](int index, const char* name, std::string Element::*member,
                             std::size_t limit, Damage damage) {
         if (!present(index, name)) return false;
-        std::size_t size;
-        const char* data = check_string(lua, -1, &size);
-        if (size > remaining || size > limit || !valid_text({data, size}))
+        const auto text = check_view(lua, -1);
+        if (!valid_text(text, std::min(remaining, limit)))
             luaL_error(lua, "%s exceeds its text budget or is invalid UTF-8", name);
-        remaining -= size;
-        patch.strings.push_back({member, std::string(data, size), damage});
+        remaining -= text.size();
+        patch.strings.push_back({member, std::string(text), damage});
         lua_pop(lua, 1); return true;
     };
     const auto number = [&](const char* name, double Element::*member, double min, double max, Damage damage) {
@@ -501,13 +500,13 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
                 image.pixels = image.icon_size;
             } else {
                 field(lua, -1, "data");
-                std::size_t length; const char* bytes = check_string(lua, -1, &length);
+                const auto bytes = check_view(lua, -1);
                 image.channels = static_cast<int>(integer_field(lua, -2, "channels", 0, 0, 4));
                 if (image.channels) {
                     image.width = static_cast<int>(integer_field(lua, -2, "width", std::nullopt, 1, 4096));
                     image.height = static_cast<int>(integer_field(lua, -2, "height", std::nullopt, 1, 4096));
                 } else image.pixels = static_cast<int>(integer_field(lua, -2, "pixels", 0, 0, 4096));
-                image.set_data({bytes, length});
+                image.set_data(bytes);
                 lua_pop(lua, 1);
             }
         }
@@ -854,9 +853,8 @@ int set_content(lua_State* lua) {
 int find_element(lua_State* lua) {
     auto& gui = gui_state(lua);
     const auto identity = handle(lua, 1, surface_type);
-    std::size_t length; const char* id = check_string(lua, 2, &length);
+    const auto name = check_view(lua, 2);
     const auto& surface = live_surface(gui, identity);
-    const std::string_view name(id, length);
     const auto found = std::ranges::lower_bound(surface.named_elements, name, {},
         [&](int index) -> const std::string& { return surface.elements[static_cast<std::size_t>(index)].id; });
     if (found != surface.named_elements.end() && surface.elements[static_cast<std::size_t>(*found)].id == name) {

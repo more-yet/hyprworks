@@ -252,18 +252,19 @@ int process_running(lua_State* lua) {
 
 int process_callback(lua_State* lua) {
     auto& binding = process_handle(lua);
-    replace_callback(lua, 2, binding.on_exit, binding.closed);
-    binding.exit_pending = binding.on_exit >= 0 && binding.child->result().has_value();
+    binding.exit_pending = replace_callback(lua, 2, binding.on_exit, binding.closed) && binding.child->result();
     return 0;
 }
 
 int process_close(lua_State* lua) {
     auto& binding = process_handle(lua);
     const auto cancelled = binding.child->cancel();
-    binding.closed = true; binding.exit_pending = binding.drain_pending = false; ++binding.generation;
+    binding.exit_pending = binding.drain_pending = false; ++binding.generation;
     binding.chunks = {};
-    unref(lua, binding.handle);
-    if (!binding.child->running()) untrack(lua, invocation(lua).processes, binding);
+    if (binding.child->running()) {
+        binding.closed = true;
+        unref(lua, binding.handle);
+    } else untrack(lua, invocation(lua).processes, binding);
     unref(lua, binding.on_exit); unref(lua, binding.on_output); unref(lua, binding.on_drain);
     return operation_result(lua, cancelled);
 }
@@ -278,8 +279,8 @@ int on_drain(lua_State* lua) {
     replace_callback(lua, 2, binding.on_drain, binding.closed); return 0;
 }
 int process_write(lua_State* lua) {
-    std::size_t n; const char* data = check_string(lua, 2, &n);
-    const auto result = process_handle(lua).child->write({data, n});
+    const auto data = check_view(lua, 2);
+    const auto result = process_handle(lua).child->write(data);
     return protected_call(lua, [&](lua_State* lua) {
         if (result) { lua_pushinteger(lua, static_cast<lua_Integer>(*result)); return 1; }
         lua_pushnil(lua); lua_pushstring(lua, result.error().c_str()); return 2;
@@ -339,10 +340,9 @@ int launch_application(lua_State* lua) {
 
 std::string_view file_path(lua_State* lua, int index) {
     if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    std::size_t n;
-    const char* p = check_string(lua, index, &n);
-    luaL_argcheck(lua, n <= 16384, index, "path exceeds 16 KiB");
-    return {p, n};
+    const auto path = check_view(lua, index);
+    luaL_argcheck(lua, path.size() <= 16384, index, "path exceeds 16 KiB");
+    return path;
 }
 
 int read_file(lua_State* lua) {
@@ -372,8 +372,8 @@ int make_directory(lua_State* lua) {
 template<bool replace>
 int write_file(lua_State* lua) {
     const auto path = file_path(lua, 1);
-    std::size_t n; const char* contents = check_string(lua, 2, &n);
-    return operation_result(lua, host::write_file(std::string(path), {contents, n}, replace));
+    const auto contents = check_view(lua, 2);
+    return operation_result(lua, host::write_file(std::string(path), contents, replace));
 }
 
 constexpr char lock_type[] = "hyprworks.file_lock";
@@ -483,7 +483,7 @@ int dispatch_utilities(lua_State* lua, InvocationState& state) {
         if (!timer) continue;
         if (state.requests.load(std::memory_order_relaxed)) return 0;
         auto& binding = *timer;
-        if (binding.closed || !binding.pending) continue;
+        if (!binding.pending) continue;
         const auto ticks = std::exchange(binding.pending, 0);
         const auto generation = binding.generation;
         if (dispatch_callback(lua, binding, binding.callback, generation, [&](lua_State* lua) {
@@ -534,7 +534,7 @@ int dispatch_utilities(lua_State* lua, InvocationState& state) {
         if (!watch) continue;
         if (state.requests.load(std::memory_order_relaxed)) return 0;
         auto& binding = *watch;
-        if (binding.closed || !binding.pending.changed) continue;
+        if (!binding.pending.changed) continue;
         const auto event = std::exchange(binding.pending, {});
         const auto generation = binding.generation;
         if (dispatch_callback(lua, binding, binding.callback, generation, [&](lua_State* lua) {

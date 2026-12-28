@@ -5,6 +5,14 @@
 
 namespace hyprworks::lua {
 
+template<class Binding>
+Binding& check_observer(lua_State* lua, const char* metatable, bool allow_closed, const char* closed_error) {
+    auto& binding = **static_cast<Binding**>(luaL_checkudata(lua, 1, metatable));
+    if (context(lua).closing) luaL_error(lua, "invocation is shutting down");
+    if (binding.closed && !allow_closed) luaL_error(lua, "%s", closed_error);
+    return binding;
+}
+
 template<auto Handle>
 int observe_status(lua_State* lua) {
     auto& binding = Handle(lua, false);
@@ -70,15 +78,20 @@ int restart_queued_observer(lua_State* lua, Binding& binding, const char* pendin
     return operation_result(lua, start_observer(binding));
 }
 
-template<class Binding, class Push>
-int close_queued_observer(lua_State* lua, Binding& binding, Push push) {
-    const auto stopped = binding.connection.stop();
-    const auto queued = std::exchange(binding.results, {});
+template<class Binding>
+void close_observer(lua_State* lua, Binding& binding) {
     binding.closed = true;
     ++binding.generation;
     binding.change_pending = binding.status_pending = false;
     unref(lua, binding.on_change);
     unref(lua, binding.on_status);
+}
+
+template<class Binding, class Push>
+int close_queued_observer(lua_State* lua, Binding& binding, Push push) {
+    const auto stopped = binding.connection.stop();
+    const auto queued = std::exchange(binding.results, {});
+    close_observer(lua, binding);
     unref(lua, binding.on_result);
     return protected_call(lua, [&](lua_State* lua) {
         lua_createtable(lua, static_cast<int>(stopped.size() + queued.size()), 0);
@@ -122,10 +135,8 @@ template<class Binding, class Push>
 int close_action_observer(lua_State* lua, Binding& binding, Push push_result) {
     auto result = binding.connection.stop();
     if (binding.result) result = std::exchange(binding.result, {});
-    ++binding.generation;
-    binding.closed = true;
-    binding.status_pending = binding.change_pending = false;
-    unref(lua, binding.on_status); unref(lua, binding.on_change); unref(lua, binding.on_result);
+    close_observer(lua, binding);
+    unref(lua, binding.on_result);
     return protected_call(lua, [&](lua_State* lua) {
         if (result) push_result(lua, *result); else lua_pushnil(lua);
         return 1;

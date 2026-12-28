@@ -157,15 +157,13 @@ std::expected<WorkspaceBinding*, hyprland::Error> find_workspace(InvocationState
 int workspace_open(lua_State* lua) {
     auto& state = invocation(lua);
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    std::size_t length = 0;
-    const char* path = lua_isnoneornil(lua, 1) ? nullptr : check_string(lua, 1, &length);
-    auto target = path ? std::expected<hyprland::SessionTarget, hyprland::Error>(hyprland::SessionTarget{std::string(path, length)}) :
-                         hyprland::session_from_environment();
-    if (!target)
-        return workspace_failure(lua, target.error());
-    target->directory = std::filesystem::path(target->directory).lexically_normal().string();
-    if (target->directory.size() > 1 && target->directory.back() == '/')
-        target->directory.pop_back();
+    std::expected<hyprland::SessionTarget, hyprland::Error> target = lua_isnoneornil(lua, 1)
+        ? hyprland::session_from_environment() : hyprland::SessionTarget{std::string(check_view(lua, 1))};
+    if (!target) return workspace_failure(lua, target.error());
+    std::filesystem::path directory;
+    for (const auto& part : std::filesystem::path(target->directory))
+        if (!part.empty() && part != ".") directory /= part;
+    target->directory = directory.string();
     const auto existing = find_workspace(state, *target);
     if (!existing) return workspace_failure(lua, existing.error());
     if (*existing) {

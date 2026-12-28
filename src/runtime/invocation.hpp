@@ -48,12 +48,12 @@ struct Reload {
 struct InvocationState : RuntimeContext {
     InvocationState();
     ~InvocationState();
+    bool stopping() noexcept;
     EventLoop loop = EventLoop::headless;
     int clock_fd = -1, on_clock_change = LUA_NOREF;
     std::size_t clock_offset = 0, timezone_offset = 0;
     bool clock_pending = false;
     host::FileWatch timezone_watch;
-    bool loaded = false;
     WaitSet wait;
     std::array<std::shared_ptr<OperationBinding>, 8> operations;
     std::vector<std::shared_ptr<WorkspaceBinding>> workspaces;

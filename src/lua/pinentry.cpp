@@ -8,10 +8,7 @@ namespace {
 constexpr char metatable[] = "hyprworks.pinentry";
 
 PinentryBinding& handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<PinentryBinding**>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) throw std::runtime_error("invocation is shutting down");
-    if (binding.closed && !allow_closed) throw std::runtime_error("pinentry connection is closed");
-    return binding;
+    return check_observer<PinentryBinding>(lua, metatable, allow_closed, "pinentry connection is closed");
 }
 
 int open(lua_State* lua) {
@@ -63,9 +60,8 @@ int respond(lua_State* lua) {
 
 int close(lua_State* lua) {
     auto& binding = handle(lua, true);
-    binding.connection.stop(); binding.closed = true; ++binding.generation;
-    binding.change_pending = binding.status_pending = false;
-    unref(lua, binding.on_change); unref(lua, binding.on_status);
+    binding.connection.stop();
+    close_observer(lua, binding);
     return 0;
 }
 

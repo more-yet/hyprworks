@@ -278,9 +278,7 @@ int image_load(lua_State* lua) {
         image->pixels = static_cast<int>(integer_field(lua, 2, "pixels", 0, 0, 4096));
         if (!text_field(lua, 2, "path", image->path, 4096)) {
             field(lua, 2, "data");
-            std::size_t size;
-            const auto* data = check_string(lua, -1, &size);
-            image->set_data({data, size});
+            image->set_data(check_view(lua, -1));
         }
         return 0;
     }, 0, 0, 1) < 0) return -1;
@@ -326,15 +324,19 @@ std::shared_ptr<MediaFileBinding>& media_slot(Gui& gui) {
     return *slot;
 }
 
+std::string_view image_destination(lua_State* lua) {
+    const auto path = check_view(lua, 2);
+    luaL_argcheck(lua, !path.empty() && path.size() <= 4096 && !path.contains('\0'), 2, "invalid image destination");
+    return path;
+}
+
 int image_save(lua_State* lua) {
     const auto& source = checked_image(lua, 1);
-    std::size_t length;
-    const auto* filename = check_string(lua, 2, &length);
-    luaL_argcheck(lua, length && length <= 4096 && !std::string_view(filename, length).contains('\0'), 2, "invalid image destination");
+    const auto path = image_destination(lua);
     luaL_checktype(lua, 3, LUA_TFUNCTION);
     auto& gui = gui_state(lua);
     auto& slot = media_slot(gui);
-    auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::png, std::string(filename, length), 0, source);
+    auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::png, std::string(path), 0, source);
     return open_active(lua, slot, binding, media_type, &binding->callback, 3);
 }
 
@@ -353,15 +355,13 @@ int png_size(lua_State* lua) {
 }
 
 int save_png_descriptor(lua_State* lua) {
-    std::size_t length;
-    const auto* path = check_string(lua, 2, &length);
-    luaL_argcheck(lua, length && length <= 4096 && !std::string_view(path, length).contains('\0'), 2, "invalid image destination");
+    const auto path = image_destination(lua);
     luaL_checktype(lua, 3, LUA_TFUNCTION);
     const auto input = read_descriptor(lua, 1);
     sealed_png_size(input);
     auto& gui = gui_state(lua);
     auto& slot = media_slot(gui);
-    auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::copied_png, std::string(path, length), 0, nullptr, input);
+    auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::copied_png, std::string(path), 0, nullptr, input);
     return open_active(lua, slot, binding, media_type, &binding->callback, 3);
 }
 
@@ -369,9 +369,21 @@ int image_crop(lua_State* lua) {
     const auto& source = checked_image(lua, 1);
     const auto x = check_integer(lua, 2), y = check_integer(lua, 3);
     const auto width = check_integer(lua, 4), height = check_integer(lua, 5);
-    if (width > 0 && width <= source->width && height > 0 && height <= source->height)
-        collect_images(lua, source->images, static_cast<std::size_t>(width * height) * 4);
-    auto image = source->crop(x, y, width, height);
+    if (x < 0 || y < 0 || width < 1 || height < 1 || width > source->width - x || height > source->height - y)
+        throw std::runtime_error("crop is outside the image");
+    collect_images(lua, source->images, static_cast<std::size_t>(width * height) * 4);
+    auto image = std::make_shared<Image>(source->images);
+    image->width = static_cast<int>(width);
+    image->height = static_cast<int>(height);
+    image->allocate();
+    const auto stride = cairo_image_surface_get_stride(source->surface);
+    const auto target_stride = cairo_image_surface_get_stride(image->surface);
+    const auto* data = cairo_image_surface_get_data(source->surface);
+    auto* target = cairo_image_surface_get_data(image->surface);
+    for (int row = 0; row < height; ++row)
+        std::memcpy(target + row * target_stride, data + (row + y) * stride + x * 4, static_cast<std::size_t>(width) * 4);
+    cairo_surface_mark_dirty(image->surface);
+    image->publish();
     return protected_call(lua, [&](lua_State* lua) { return push_image(lua, image); }, 1);
 }
 

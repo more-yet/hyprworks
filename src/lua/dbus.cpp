@@ -58,17 +58,16 @@ int fd_read(lua_State* lua) {
     return protected_call(lua, [&](lua_State* lua) { lua_pushlstring(lua, bytes.data(), bytes.size()); return 1; }, 1);
 }
 int sealed_bytes(lua_State* lua) {
-    std::size_t size;
-    const char* bytes = check_string(lua, 1, &size);
-    if (size > sealed_limit) throw std::runtime_error("sealed bytes exceed 8 MiB");
+    const auto bytes = check_view(lua, 1);
+    if (bytes.size() > sealed_limit) throw std::runtime_error("sealed bytes exceed 8 MiB");
     const int raw = memfd_create("hyprworks-bytes", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (raw < 0) throw std::runtime_error("cannot create sealed bytes");
     const auto fd = dbus::FileDescriptor::duplicate(raw);
     close(raw);
     if (!fd) throw std::runtime_error(fd.error());
     std::size_t offset = 0;
-    while (offset < size) {
-        const auto count = pwrite(fd->get(), bytes + offset, size - offset, static_cast<off_t>(offset));
+    while (offset < bytes.size()) {
+        const auto count = pwrite(fd->get(), bytes.data() + offset, bytes.size() - offset, static_cast<off_t>(offset));
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) throw std::runtime_error("cannot write sealed bytes");
         offset += static_cast<std::size_t>(count);
@@ -362,9 +361,7 @@ int bus_release_name(lua_State* lua) {
 int bus_owned_names(lua_State* lua) {
     const auto names = bus_handle(lua).connection.owned_names();
     return protected_call(lua, [&](lua_State* lua) {
-        lua_createtable(lua, static_cast<int>(names.size()), 0);
-        lua_Integer index = 1;
-        for (const auto& name : names) { lua_pushlstring(lua, name.data(), name.size()); lua_rawseti(lua, -2, index++); }
+        push_strings(lua, names);
         return 1;
     }, 1);
 }

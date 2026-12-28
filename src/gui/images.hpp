@@ -27,7 +27,6 @@ struct Image {
     explicit Image(Images& owner) : images(owner) {}
     void allocate();
     void set_data(std::string_view data);
-    std::shared_ptr<Image> crop(std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height) const;
     bool ready() const { return state.load(std::memory_order_acquire) == State::ready; }
     void publish();
     ~Image();

@@ -105,9 +105,7 @@ void interrupt_hook(lua_State* lua, lua_Debug*) {
     auto& state = invocation(lua);
     if (state.signals && state.signals->pending.load(std::memory_order_relaxed) && read_signals(state))
         luaL_error(lua, "cannot read runtime signal descriptor");
-    if (reload_blocked(state))
-        state.requests.fetch_and(~SignalSource::reload, std::memory_order_acq_rel);
-    if (state.closing || state.requests.load(std::memory_order_relaxed)) {
+    if (state.stopping()) {
         lua_pushlightuserdata(lua, &interrupted);
         lua_error(lua);
     }
@@ -239,7 +237,7 @@ bool Invocation::reload_requested() const noexcept {
 
 std::expected<void, std::string> Invocation::load(const std::string& entry_file, std::span<const std::string> arguments, bool watch) {
     auto& state = *state_;
-    if (state.loaded || state.closing)
+    if (state.lua || state.closing)
         return std::unexpected("an invocation can load only one entry script");
     if (entry_file.empty() || entry_file.contains('\0') || arguments.size() > 4096)
         return std::unexpected("invalid entry path or too many script arguments");
@@ -251,11 +249,9 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
         *static_cast<RuntimeContext**>(lua_getextraspace(state.lua)) = &state;
         lua_pushcfunction(state.lua, traceback);
         compile_entry(state.lua, path.native());
-        if (state.loop == EventLoop::gui && !start_gui(state)) {
-            state.loaded = true;
-            return {};
-        }
-        const auto module_path = path.parent_path().string() + "/?.lua;" + path.parent_path().string() + "/?/init.lua;";
+        if (state.loop == EventLoop::gui && !start_gui(state)) return {};
+        const auto directory = path.parent_path().string();
+        const auto module_path = directory + "/?.lua;" + directory + "/?/init.lua;";
         lua_sethook(state.lua, interrupt_hook, LUA_MASKCOUNT, 10000);
         const int status = protected_call(state.lua, [&](lua_State* lua) {
             return execute_entry(lua, path.native(), module_path, arguments);
@@ -263,7 +259,6 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
         if (status < 0 && lua_touserdata(state.lua, -1) != &interrupted)
             throw std::runtime_error(error_message(state.lua));
         lua_settop(state.lua, 0);
-        state.loaded = true;
         return {};
     } catch (const std::exception& error) {
         close();

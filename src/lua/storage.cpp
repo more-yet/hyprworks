@@ -6,10 +6,7 @@ namespace {
 constexpr char metatable[] = "hyprworks.storage";
 
 StorageBinding& handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<StorageBinding**>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "storage connection is closed");
-    return binding;
+    return check_observer<StorageBinding>(lua, metatable, allow_closed, "storage connection is closed");
 }
 int open(lua_State* lua) {
     return open_observer(lua, invocation(lua).storage, metatable);

@@ -209,7 +209,8 @@ extern const ext_data_control_offer_v1_listener control_offer_listener;
 struct ClipboardPayload {
     std::string data;
     int file = -1;
-    std::size_t size = 0;
+    std::size_t file_size = 0;
+    std::size_t size() const { return file >= 0 ? file_size : data.size(); }
     ~ClipboardPayload();
 };
 struct ClipboardFormat {
@@ -408,8 +409,8 @@ inline bool focusable(const Element& element) {
         element.kind == Kind::slider || element.kind == Kind::input);
 }
 
-inline bool valid_text(std::string_view text) {
-    return text.empty() || (text.size() <= max_text && g_utf8_validate(text.data(), static_cast<gssize>(text.size()), nullptr));
+inline bool valid_text(std::string_view text, std::size_t limit = max_text) {
+    return text.empty() || (text.size() <= limit && g_utf8_validate(text.data(), static_cast<gssize>(text.size()), nullptr));
 }
 
 inline bool text_boundary(std::string_view text, std::int64_t offset) {

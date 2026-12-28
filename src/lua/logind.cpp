@@ -8,10 +8,7 @@ constexpr char metatable[] = "hyprworks.logind";
 constexpr std::array operations{"suspend", "hibernate", "hybrid_sleep", "suspend_then_hibernate", "reboot", "power_off"};
 
 LogindBinding& handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<LogindBinding**>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "logind connection is closed");
-    return binding;
+    return check_observer<LogindBinding>(lua, metatable, allow_closed, "logind connection is closed");
 }
 int open(lua_State* lua) {
     return open_observer(lua, invocation(lua).logind, metatable);
@@ -100,16 +97,9 @@ template<auto method> int hint(lua_State* lua) {
     return action(lua, [&](auto& connection) { return (connection.*method)(value); });
 }
 int inhibit(lua_State* lua) {
-    std::array<const char*, 4> values{};
-    std::array<std::size_t, 4> lengths{};
-    for (int i = 0; i < 4; ++i) {
-        const auto index = static_cast<std::size_t>(i);
-        values[index] = check_string(lua, i + 2, &lengths[index]);
-    }
-    return action(lua, [&](auto& connection) {
-        return connection.inhibit({values[0], lengths[0]}, {values[1], lengths[1]},
-            {values[2], lengths[2]}, {values[3], lengths[3]});
-    });
+    const auto what = check_view(lua, 2), who = check_view(lua, 3);
+    const auto why = check_view(lua, 4), mode = check_view(lua, 5);
+    return action(lua, [&](auto& connection) { return connection.inhibit(what, who, why, mode); });
 }
 template<auto method> int retire(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);

@@ -9,10 +9,7 @@ namespace {
 constexpr char metatable[] = "hyprworks.keyring";
 
 KeyringBinding& handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<KeyringBinding**>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "keyring is closed");
-    return binding;
+    return check_observer<KeyringBinding>(lua, metatable, allow_closed, "keyring is closed");
 }
 
 int open(lua_State* lua) {

@@ -9,10 +9,7 @@ constexpr char metatable[] = "hyprworks.connectivity";
 using connectivity::Service;
 
 ConnectivityBinding& handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<ConnectivityBinding**>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "connectivity connection is closed");
-    return binding;
+    return check_observer<ConnectivityBinding>(lua, metatable, allow_closed, "connectivity connection is closed");
 }
 int open(lua_State* lua) {
     return open_observer(lua, invocation(lua).connectivity, metatable);
@@ -34,12 +31,6 @@ void push_ids(lua_State* lua, const char* key, const std::vector<std::uint64_t>&
     lua_createtable(lua, static_cast<int>(values.size()), 0);
     lua_Integer index = 1;
     for (const auto id : values) { identifier(lua, id); lua_rawseti(lua, -2, index++); }
-    lua_setfield(lua, -2, key);
-}
-void push_strings(lua_State* lua, const char* key, const std::vector<std::string>& values) {
-    lua_createtable(lua, static_cast<int>(values.size()), 0);
-    lua_Integer index = 1;
-    for (const auto& value : values) { lua_pushlstring(lua, value.data(), value.size()); lua_rawseti(lua, -2, index++); }
     lua_setfield(lua, -2, key);
 }
 void push_service(lua_State* lua, const connectivity::ServiceStatus& status) {
@@ -107,7 +98,8 @@ void push_bluetooth(lua_State* lua, const connectivity::Bluetooth& bluetooth) {
         string_field(lua, "name", device.name); string_field(lua, "address", device.address); string_field(lua, "icon", device.icon);
         bool_field(lua, "paired", device.paired); bool_field(lua, "connected", device.connected);
         bool_field(lua, "trusted", device.trusted); bool_field(lua, "blocked", device.blocked);
-        bool_field(lua, "services_resolved", device.services_resolved); push_strings(lua, "uuids", device.uuids);
+        bool_field(lua, "services_resolved", device.services_resolved);
+        push_strings(lua, device.uuids); lua_setfield(lua, -2, "uuids");
         if (device.rssi) number_field(lua, "rssi", *device.rssi);
         if (device.battery) number_field(lua, "battery", *device.battery);
         lua_rawseti(lua, -2, index++);
@@ -132,7 +124,8 @@ int snapshot(lua_State* lua) {
             lua_pushstring(lua, request.service == Service::network ? "network" : "bluetooth"); lua_setfield(lua, -2, "service");
             lua_pushstring(lua, kinds[static_cast<unsigned>(request.kind)]); lua_setfield(lua, -2, "kind");
             string_field(lua, "name", request.name); string_field(lua, "setting", request.setting); string_field(lua, "uuid", request.uuid);
-            string_field(lua, "value", request.value); push_strings(lua, "hints", request.hints);
+            string_field(lua, "value", request.value);
+            push_strings(lua, request.hints); lua_setfield(lua, -2, "hints");
             number_field(lua, "flags", request.flags); number_field(lua, "passkey", request.passkey); number_field(lua, "entered", request.entered);
             lua_rawseti(lua, -2, index++);
         }
@@ -266,13 +259,13 @@ int respond(lua_State* lua) {
     connectivity::Answer answer;
     lua_pushvalue(lua, 3);
     if (protected_call(lua, [&](lua_State* lua) {
-        field(lua, 2, "accept"); luaL_checktype(lua, -1, LUA_TBOOLEAN); answer.accept = lua_toboolean(lua, -1); lua_pop(lua, 1);
+        answer.accept = boolean_field(lua, 2, "accept", std::nullopt);
         if (!answer.accept) return 0;
         field(lua, 2, "value");
         if (!lua_isnil(lua, -1)) {
-            std::size_t size; const auto* text = check_string(lua, -1, &size);
-            if (size > 4096) luaL_error(lua, "credential exceeds 4096 bytes");
-            answer.value.assign(text, size);
+            const auto text = check_view(lua, -1);
+            if (text.size() > 4096) luaL_error(lua, "credential exceeds 4096 bytes");
+            answer.value = text;
         }
         lua_pop(lua, 1);
         field(lua, 2, "secrets");

@@ -1,4 +1,4 @@
-#include "../lua/binding.hpp"
+#include "../lua/handles.hpp"
 #include "gui.hpp"
 #include "windows.hpp"
 #include "image_lua.hpp"
@@ -466,14 +466,6 @@ int capture_close(lua_State* lua) {
     return 0;
 }
 
-int capture_gc(lua_State* lua) {
-    auto* binding = static_cast<std::shared_ptr<CaptureBinding>*>(luaL_checkudata(lua, 1, capture_type));
-    if (*binding) close_capture_binding(**binding);
-    lua_pushnil(lua); lua_setmetatable(lua, 1);
-    std::destroy_at(binding);
-    return 0;
-}
-
 void admit_capture(Capture& capture, ext_image_capture_source_v1* source, bool cursor, int fps) {
     const std::unique_ptr<ext_image_capture_source_v1, decltype(&ext_image_capture_source_v1_destroy)>
         owned_source(source, ext_image_capture_source_v1_destroy);
@@ -503,41 +495,32 @@ ext_image_capture_source_v1* window_source(Capture& capture, WindowCatalog& cata
 
 template<class ResolveSource>
 int open_capture(lua_State* lua, Gui& gui, int options, int callback, ResolveSource resolve_source) {
-    luaL_checktype(lua, options, LUA_TTABLE); luaL_checktype(lua, callback, LUA_TFUNCTION);
+    luaL_checktype(lua, callback, LUA_TFUNCTION);
     const auto max_width = static_cast<int>(integer_field(lua, options, "max_width", 4096, 1, 8192));
     const auto max_height = static_cast<int>(integer_field(lua, options, "max_height", 4096, 1, 8192));
     const auto max_fps = static_cast<int>(integer_field(lua, options, "max_fps", 30, 1, 60));
     const bool cursor = boolean_field(lua, options, "cursor", false);
     const bool once = boolean_field(lua, options, "once", false);
+    const auto slot = std::ranges::find(gui.capture_bindings, nullptr);
+    if (slot == gui.capture_bindings.end()) throw std::runtime_error("at most eight captures may be active");
     auto binding = std::make_shared<CaptureBinding>(gui);
     binding->once = once;
     auto& capture = binding->capture;
     capture.max_width = max_width; capture.max_height = max_height;
-    lua_pushvalue(lua, callback);
-    const int result = protected_call(lua, [&](lua_State* lua) {
-        auto* handle = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<CaptureBinding>), 0)) std::shared_ptr<CaptureBinding>();
-        luaL_setmetatable(lua, capture_type);
-        *handle = binding;
-        lua_pushvalue(lua, -1); binding->handle = luaL_ref(lua, LUA_REGISTRYINDEX);
-        lua_pushvalue(lua, 2); binding->callback = luaL_ref(lua, LUA_REGISTRYINDEX);
-        return 1;
-    }, 1, 0, 1);
-    if (result < 0) { close_capture_binding(*binding); return result; }
+    const int result = open_active(lua, *slot, binding, capture_type, &binding->callback, callback);
+    if (result < 0) return result;
     try {
         admit_capture(capture, resolve_source(capture), cursor, max_fps);
-        const auto slot = std::ranges::find(gui.capture_bindings, nullptr);
-        assert(slot != gui.capture_bindings.end());
-        *slot = std::move(binding);
     } catch (...) { close_capture_binding(*binding); throw; }
     return 1;
 }
 
 int capture_window(lua_State* lua) {
     auto& value = catalog(lua);
-    std::size_t length;
-    const char* id = check_string(lua, 2, &length);
+    const auto id = check_view(lua, 2);
+    luaL_checktype(lua, 3, LUA_TTABLE);
     return open_capture(lua, *value.gui, 3, 4, [&](Capture& capture) {
-        return window_source(capture, value, {id, length});
+        return window_source(capture, value, id);
     });
 }
 
@@ -545,12 +528,9 @@ int capture_output(lua_State* lua) {
     luaL_checktype(lua, 1, LUA_TTABLE);
     auto& gui = gui_state(lua);
     field(lua, 1, "output");
-    std::size_t length;
-    const auto* name = check_string(lua, -1, &length);
-    luaL_argcheck(lua, length && length <= 256, 1, "capture requires an output name");
-    const auto found = std::ranges::find_if(gui.outputs, [&](const auto& output) {
-        return output->state.name == std::string_view(name, length);
-    });
+    const auto name = check_view(lua, -1);
+    luaL_argcheck(lua, !name.empty() && name.size() <= 256, 1, "capture requires an output name");
+    const auto found = std::ranges::find_if(gui.outputs, [&](const auto& output) { return output->state.name == name; });
     if (found == gui.outputs.end()) throw std::runtime_error("capture output is unavailable");
     const auto output = (*found)->id;
     return open_capture(lua, gui, 1, 2, [&](Capture& capture) {
@@ -565,10 +545,9 @@ int capture_workspace(lua_State* lua) {
     luaL_checktype(lua, 1, LUA_TTABLE);
     const auto target_field = [&](const char* key, std::size_t limit) {
         field(lua, 1, key);
-        std::size_t size;
-        const char* value = check_string(lua, -1, &size);
-        if (!size || size > limit) luaL_error(lua, "invalid workspace %s", key);
-        return std::string_view(value, size);
+        const auto value = check_view(lua, -1);
+        if (value.empty() || value.size() > limit) luaL_error(lua, "invalid workspace %s", key);
+        return value;
     };
     const auto name = target_field("name", 4096), output = target_field("output", 256);
     static const char* modes[] = {"windows_only", "everything", nullptr};
@@ -916,7 +895,7 @@ void register_windows(lua_State* lua) {
     const luaL_Reg capture_methods[] = {{"close", guarded<capture_close>}, {nullptr, nullptr}};
     userdata_methods(lua, capture_methods);
     lua_pushcfunction(lua, guarded<capture_close>); lua_setfield(lua, -2, "__close");
-    lua_pushcfunction(lua, guarded<capture_gc>); lua_setfield(lua, -2, "__gc");
+    lua_pushcfunction(lua, release_userdata<CaptureBinding>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks capture"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
 }
 

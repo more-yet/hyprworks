@@ -94,10 +94,16 @@ bool reload_blocked(const InvocationState& state) {
         (state.pinentry && state.pinentry->connection.status().phase == pinentry::Phase::ready);
 }
 
+bool InvocationState::stopping() noexcept {
+    if (closing) return true;
+    const auto pending = requests.load(std::memory_order_acquire);
+    if ((pending & SignalSource::reload) && reload_blocked(*this))
+        return requests.fetch_and(~SignalSource::reload, std::memory_order_acq_rel) & SignalSource::quit;
+    return pending != 0;
+}
+
 bool Invocation::running() const noexcept {
-    if (reload_blocked(*state_))
-        state_->requests.fetch_and(~SignalSource::reload, std::memory_order_acq_rel);
-    return state_->loaded && !state_->closing && !state_->requests.load(std::memory_order_acquire);
+    return state_->lua && !state_->stopping();
 }
 
 void Invocation::close() noexcept {
@@ -176,7 +182,6 @@ void Invocation::close() noexcept {
     state.storage.reset();
     state.brightness.reset();
     state.pinentry.reset();
-    state.loaded = false;
 }
 
 std::expected<void, std::string> Invocation::run() {

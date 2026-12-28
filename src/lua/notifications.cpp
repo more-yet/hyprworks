@@ -10,10 +10,7 @@ namespace {
 constexpr char notification_metatable[] = "hyprworks.notifications";
 
 NotificationBinding& notification_handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<NotificationBinding**>(luaL_checkudata(lua, 1, notification_metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "notification server is closed");
-    return binding;
+    return check_observer<NotificationBinding>(lua, notification_metatable, allow_closed, "notification server is closed");
 }
 
 int notification_open(lua_State* lua) {
@@ -26,9 +23,9 @@ int notification_open(lua_State* lua) {
             luaL_checktype(lua, 2, LUA_TTABLE);
             for (const auto& [name, target] : {std::pair{"name", &options.name}, {"vendor", &options.vendor}, {"version", &options.version}}) {
                 field(lua, 2, name);
-                std::size_t length; const char* text = check_string(lua, -1, &length);
-                luaL_argcheck(lua, length <= 128, 2, "server information exceeds 128 bytes");
-                target->assign(text, length);
+                const auto text = check_view(lua, -1);
+                luaL_argcheck(lua, text.size() <= 128, 2, "server information exceeds 128 bytes");
+                *target = text;
                 lua_pop(lua, 1);
             }
             field(lua, 2, "capabilities");
@@ -38,9 +35,9 @@ int notification_open(lua_State* lua) {
                 luaL_argcheck(lua, count <= 64, 2, "at most 64 notification capabilities");
                 for (std::size_t i = 0; i < count; ++i) {
                     lua_rawgeti(lua, -1, static_cast<lua_Integer>(i + 1));
-                    std::size_t length; const char* text = check_string(lua, -1, &length);
-                    luaL_argcheck(lua, length <= 128, 2, "capability exceeds 128 bytes");
-                    options.capabilities.emplace_back(text, length); lua_pop(lua, 1);
+                    const auto text = check_view(lua, -1);
+                    luaL_argcheck(lua, text.size() <= 128, 2, "capability exceeds 128 bytes");
+                    options.capabilities.emplace_back(text); lua_pop(lua, 1);
                 }
             }
             lua_pop(lua, 1);

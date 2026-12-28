@@ -7,10 +7,7 @@ namespace {
 constexpr char metatable[] = "hyprworks.power_profiles";
 
 PowerProfilesBinding& handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<PowerProfilesBinding**>(luaL_checkudata(lua, 1, metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "power profiles connection is closed");
-    return binding;
+    return check_observer<PowerProfilesBinding>(lua, metatable, allow_closed, "power profiles connection is closed");
 }
 int open(lua_State* lua) {
     return open_observer(lua, invocation(lua).power_profiles, metatable);
@@ -26,11 +23,7 @@ int snapshot(lua_State* lua) {
         string_field(lua, "owner", snapshot->owner); string_field(lua, "error", snapshot->error);
         string_field(lua, "profile", snapshot->profile);
         string_field(lua, "performance_degraded", snapshot->performance_degraded);
-        lua_createtable(lua, static_cast<int>(snapshot->profiles.size()), 0);
-        lua_Integer index = 1;
-        for (const auto& profile : snapshot->profiles) {
-            lua_pushlstring(lua, profile.data(), profile.size()); lua_rawseti(lua, -2, index++);
-        }
+        push_strings(lua, snapshot->profiles);
         lua_setfield(lua, -2, "profiles");
         return 1;
     }, 1);
@@ -43,11 +36,10 @@ int restart(lua_State* lua) {
 }
 int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 int set_profile(lua_State* lua) {
-    std::size_t length;
-    const auto* value = check_string(lua, 2, &length);
+    const auto value = check_view(lua, 2);
     auto& binding = handle(lua);
     if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("power profiles results await delivery")));
-    return request_result(lua, binding.connection.set_profile({value, length}));
+    return request_result(lua, binding.connection.set_profile(value));
 }
 int cancel(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);

@@ -8,10 +8,7 @@ namespace {
 constexpr char polkit_type[] = "hyprworks.polkit";
 
 PolkitBinding& handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<PolkitBinding**>(luaL_checkudata(lua, 1, polkit_type));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "Polkit agent is closed");
-    return binding;
+    return check_observer<PolkitBinding>(lua, polkit_type, allow_closed, "Polkit agent is closed");
 }
 
 int open(lua_State* lua) {
@@ -74,9 +71,8 @@ int authenticate(lua_State* lua) {
 }
 int respond(lua_State* lua) {
     const auto request = check_uint64(lua, 2, 1), prompt = check_uint64(lua, 3, 1);
-    std::size_t size;
-    const char* response = check_string(lua, 4, &size);
-    return operation_result(lua, handle(lua).agent.respond(request, prompt, {response, size}));
+    const auto response = check_view(lua, 4);
+    return operation_result(lua, handle(lua).agent.respond(request, prompt, response));
 }
 int cancel(lua_State* lua) {
     const auto request = check_uint64(lua, 2, 1);

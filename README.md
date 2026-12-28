@@ -4,6 +4,19 @@ Hyprworks runs Lua applications on Linux and Hyprland. Use the `hyprworks`
 command, embed the Lua runtime in C++23, or use the native library directly.
 See the [API guide](API.md) for Lua functions and C++ integration.
 
+## Upgrading to 1.0
+
+The documented Lua API and command-line options are the compatibility
+contract for 1.x. Minor releases may add fields, methods and options.
+Applications should ignore unfamiliar fields. Incompatible changes to
+these contracts require a new major version.
+
+Lua applications using the documented 0.10.0 API can keep their existing
+entry and modules. Run `hyprworks --check` with `HYPRWORKS_CONFIG_DIR` set
+to check the entry, then run the application to check its imports and services.
+Rebuild C++ clients for each release. The libraries use full-version SONAMEs
+and the [CMake package](API.md#embedding) requires an exact version.
+
 ## Capabilities
 
 - Wayland windows, layers, popups, rendering, input, scrolling and AT-SPI accessibility.
@@ -59,3 +72,14 @@ over the system search path.
 
 Hyprworks watches the entry and loaded local modules by default. See
 [entry and lifetime](API.md#entry-and-lifetime) for reload behavior.
+
+## Known limitations
+
+- Hyprland can omit preferred scale updates for mapped popups. A popup
+  follows the last scale the compositor sent for that surface.
+- For a GStreamer sink that accepts any media type, specify
+  `video/x-raw,format=BGRA` after `pipewiresrc` to negotiate ScreenCast video.
+- GVfs can temporarily omit an item restored and immediately trashed again.
+- Under image memory pressure Lua may run a full collection, which can
+  interrupt rendering on large heaps. Retained images still count toward
+  the 128 MiB limit.

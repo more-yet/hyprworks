@@ -10,10 +10,7 @@ namespace {
 constexpr char audio_metatable[] = "hyprworks.audio";
 
 AudioBinding& audio_handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<AudioBinding**>(luaL_checkudata(lua, 1, audio_metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "audio connection is closed");
-    return binding;
+    return check_observer<AudioBinding>(lua, audio_metatable, allow_closed, "audio connection is closed");
 }
 
 int audio_open(lua_State* lua) {

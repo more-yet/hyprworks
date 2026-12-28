@@ -17,10 +17,7 @@ std::expected<void, std::string> start_shortcuts(InvocationState& state) {
 }
 
 ShortcutBinding& shortcut_handle(lua_State* lua, bool allow_closed = false) {
-    auto& binding = **static_cast<ShortcutBinding**>(luaL_checkudata(lua, 1, shortcut_metatable));
-    if (invocation(lua).closing) luaL_error(lua, "invocation is shutting down");
-    if (binding.closed && !allow_closed) luaL_error(lua, "shortcut connection is closed");
-    return binding;
+    return check_observer<ShortcutBinding>(lua, shortcut_metatable, allow_closed, "shortcut connection is closed");
 }
 
 int shortcut_open(lua_State* lua) {
