@@ -53,13 +53,24 @@ struct stat status(int parent, const Path& name) {
     return info;
 }
 
-void describe(Operation& job, const Path& path, const struct stat& info) {
+void describe(Operation& job, const std::string& path, const char* name, const struct stat& info) {
     const auto type = S_ISREG(info.st_mode) ? "file" : S_ISDIR(info.st_mode) ? "directory" :
         S_ISLNK(info.st_mode) ? "symlink" : "special";
-    job.send({{"kind", "entry"}, {"path", path.string()}, {"name", path.filename().string()}, {"type", type},
-        {"mode", info.st_mode & 07777U}, {"uid", info.st_uid}, {"gid", info.st_gid},
-        {"size", info.st_size}, {"modified", info.st_mtim.tv_sec}, {"modified_ns", info.st_mtim.tv_nsec},
-        {"device", std::to_string(info.st_dev)}, {"inode", std::to_string(info.st_ino)}});
+    Record entry;
+    entry.reserve(12);
+    entry.emplace_back("kind", "entry");
+    entry.emplace_back("path", path);
+    entry.emplace_back("name", name);
+    entry.emplace_back("type", type);
+    entry.emplace_back("mode", info.st_mode & 07777U);
+    entry.emplace_back("uid", info.st_uid);
+    entry.emplace_back("gid", info.st_gid);
+    entry.emplace_back("size", info.st_size);
+    entry.emplace_back("modified", info.st_mtim.tv_sec);
+    entry.emplace_back("modified_ns", info.st_mtim.tv_nsec);
+    entry.emplace_back("device", std::to_string(info.st_dev));
+    entry.emplace_back("inode", std::to_string(info.st_ino));
+    job.send(std::move(entry));
 }
 
 Path target(const Path& input) {
@@ -191,18 +202,23 @@ void trash_entries(Operation& job, bool empty) {
 }
 
 void enumerate(Operation& job, const std::string& path) {
+    auto child = path;
+    if (!child.ends_with('/')) child += '/';
+    const auto prefix = child.size();
     children(job, AT_FDCWD, path, [&](int fd, const char* name) {
         struct stat info{};
         if (fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) < 0) {
             if (errno == ENOENT) return;
             check(-1, name);
         }
-        describe(job, Path(path) / name, info);
+        child.replace(prefix, std::string::npos, name);
+        describe(job, child, name, info);
     });
 }
 
 void metadata(Operation& job, const std::string& path) {
-    describe(job, path, status(AT_FDCWD, path));
+    const Path target(path);
+    describe(job, path, target.filename().c_str(), status(AT_FDCWD, target));
 }
 
 void usage(Operation& job, const std::string& path) {

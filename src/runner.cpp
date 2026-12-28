@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
         const char* directory = std::getenv("HYPRWORKS_CONFIG_DIR");
         if (!directory || !std::filesystem::path(directory).is_absolute())
             throw std::runtime_error("set HYPRWORKS_CONFIG_DIR to an absolute directory");
-        const auto filename = (std::filesystem::path(directory) / entry_name).lexically_normal().string();
+        const auto filename = (std::filesystem::path(directory) / entry_name).string();
         if (check) {
             if (auto result = hyprworks::lua::check_entry(filename); !result) {
                 std::cerr << result.error() << '\n';

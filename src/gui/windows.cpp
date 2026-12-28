@@ -623,13 +623,13 @@ void start_capture(Capture& capture, const std::string& window, std::uint32_t ou
     admit_capture(capture, source, cursor, fps);
 }
 
-std::shared_ptr<Image> advance_capture(Capture& capture) {
+std::shared_ptr<Image> advance_capture(Capture& capture, std::shared_ptr<Image> image) {
     if (!capture.session) return {};
     const auto now = Clock::now();
     try {
         if (std::exchange(capture.ready, false)) {
             if (!capture.constraints || capture.width != capture.buffer_width || capture.height != capture.buffer_height ||
-                capture.format != capture.buffer_format) return {};
+                capture.format != capture.buffer_format) return image;
             const double width = capture.buffer_width, height = capture.buffer_height;
             const bool rotated = capture.transform & 1;
             const double logical_width = rotated ? height : width, logical_height = rotated ? width : height;
@@ -641,10 +641,12 @@ std::shared_ptr<Image> advance_capture(Capture& capture) {
                 capture_error(capture, "crop is outside the image");
                 return {};
             }
-            auto image = std::make_shared<Image>(capture.gui->images);
-            image->width = crop.width;
-            image->height = crop.height;
-            image->allocate();
+            if (!image || image.use_count() != 1 || image->width != crop.width || image->height != crop.height) {
+                image = std::make_shared<Image>(capture.gui->images);
+                image->width = crop.width;
+                image->height = crop.height;
+                image->allocate();
+            }
             std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> source(cairo_image_surface_create_for_data(
                 static_cast<unsigned char*>(capture.pixels),
                 capture.buffer_format == WL_SHM_FORMAT_ARGB8888 ? CAIRO_FORMAT_ARGB32 : CAIRO_FORMAT_RGB24,
@@ -665,10 +667,11 @@ std::shared_ptr<Image> advance_capture(Capture& capture) {
             cairo_set_operator(paint.get(), CAIRO_OPERATOR_SOURCE);
             cairo_paint(paint.get());
             if (cairo_status(paint.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error("cannot scale captured frame");
-            image->publish();
+            if (image->ready()) cairo_surface_flush(image->surface);
+            else image->publish();
             return image;
         }
-        if (!capture.can_request() || now < capture.next_frame) return {};
+        if (!capture.can_request() || now < capture.next_frame) return image;
         const bool replace = !capture.buffer || capture.buffer_width != capture.width || capture.buffer_height != capture.height ||
             capture.buffer_format != capture.format;
         if (replace) {
@@ -692,6 +695,7 @@ std::shared_ptr<Image> advance_capture(Capture& capture) {
                 static_cast<int>(capture.buffer_width), static_cast<int>(capture.buffer_height));
         ext_image_copy_capture_frame_v1_capture(capture.frame);
         capture.next_frame = now + capture.interval;
+        return image;
     } catch (const std::exception&) { capture_error(capture, "cannot allocate or scale captured frame"); }
     return {};
 }
@@ -866,6 +870,10 @@ int dispatch_captures(Gui& gui) {
         if (!binding) continue;
         auto& capture = binding->capture;
         if (gui.owner.requests.load(std::memory_order_relaxed)) break;
+        if (capture.ready) {
+            const auto limit = static_cast<std::size_t>(capture.max_width) * static_cast<std::size_t>(capture.max_height) * 4;
+            collect_images(lua, gui.images, std::min(capture.bytes, limit));
+        }
         const auto image = advance_capture(capture);
         const char* error = std::exchange(capture.error, nullptr);
         if (!image && !error) continue;
@@ -884,7 +892,7 @@ int dispatch_captures(Gui& gui) {
                 lua_pushinteger(lua, capture.buffer_width); lua_setfield(lua, -2, "source_width");
                 lua_pushinteger(lua, capture.buffer_height); lua_setfield(lua, -2, "source_height");
             }
-            if (capture.closed || binding->callback != reference) return 0;
+            if (capture.closed || binding->callback != reference || gui.owner.requests.load(std::memory_order_relaxed)) return 0;
             if (binding->once || error) close_capture_binding(*binding);
             lua_call(lua, 2, 0); return 0;
         }, 0, 1) < 0) return -1;

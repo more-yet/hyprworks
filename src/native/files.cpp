@@ -171,7 +171,7 @@ std::expected<void, std::string> FileWatch::start(const std::string& path, bool 
 std::expected<void, std::string> FileWatch::add(const std::string& path, bool directory) {
     try {
         valid_path(path);
-        const auto target = std::filesystem::absolute(path).lexically_normal();
+        const auto target = std::filesystem::absolute(path);
         const auto parent = directory ? target : target.parent_path();
         Target added{.path = target.string(), .name_offset = 0};
         added.name_offset = added.path.size() - (directory ? 0 : target.filename().native().size());

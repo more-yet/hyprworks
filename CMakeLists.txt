@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 0.9.0 LANGUAGES C CXX)
+project(hyprworks VERSION 0.10.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_options(-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+set(CMAKE_INSTALL_LIBEXECDIR "lib/hyprworks" CACHE STRING "Private helper directory")
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -19,7 +20,7 @@ pkg_check_modules(HYPRWORKS_NATIVE REQUIRED IMPORTED_TARGET
 pkg_check_modules(HYPRWORKS_LUA REQUIRED IMPORTED_TARGET
     libpulse
     lua>=5.5.1 wayland-client>=1.26.0 xkbcommon>=1.13.2
-    cairo pangocairo libpng librsvg-2.0 libturbojpeg>=3.0 libwebp fontconfig atspi-2
+    cairo pangocairo libpng librsvg-2.0 libturbojpeg>=3.0 libwebp atspi-2
     libpipewire-0.3>=1.4 libeis-1.0>=1.4 gio-unix-2.0>=2.90.1
     json-c>=0.19 libsystemd>=262 libavcodec libavformat libavutil libswscale)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-unix-2.0>=2.90.1)

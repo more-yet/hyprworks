@@ -1002,6 +1002,12 @@ static void position_input_cursor(Surface& surface, Element& element, double x, 
     set_selection(surface, target, select ? element.anchor : cursor, cursor);
 }
 
+void toggle(Surface& surface, int index) {
+    auto& element = surface.elements[static_cast<std::size_t>(index)];
+    element.value = element.value == 0 ? 1 : 0;
+    invalidate_element(surface, index, accessibility_changed);
+}
+
 bool change_range(Surface& surface, int index, double value) {
     auto& element = surface.elements[static_cast<std::size_t>(index)];
     value = std::clamp(value, 0.0, 1.0);
@@ -1109,7 +1115,7 @@ int process_input(Surface& s, Input& event) {
             auto& element = s.elements[static_cast<std::size_t>(target)];
             gui.event_serial = s.press_serial;
             if (element.kind == Kind::button) return target;
-            if (element.kind == Kind::toggle) { element.value = element.value == 0 ? 1 : 0; return target; }
+            if (element.kind == Kind::toggle) { toggle(s, target); return target; }
         }
     }
     if (((event.type == Input::Type::motion && owns_press) ||
@@ -1190,10 +1196,7 @@ int process_input(Surface& s, Input& event) {
         if (pressed != s.focused) return -1;
         gui.event_serial = s.key_serial;
         if (element.kind == Kind::button) return pressed;
-        if (element.kind == Kind::toggle) {
-            element.value = element.value == 0 ? 1 : 0;
-            return pressed;
-        }
+        if (element.kind == Kind::toggle) { toggle(s, pressed); return pressed; }
         return -1;
     }
     if ((element.kind == Kind::button && (event.key == XKB_KEY_space || event.key == XKB_KEY_Return)) ||

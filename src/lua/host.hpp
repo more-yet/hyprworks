@@ -2,6 +2,7 @@
 
 #include <hyprworks/host.hpp>
 #include <lua.hpp>
+#include <memory>
 #include <vector>
 #include <stdexcept>
 
@@ -17,7 +18,7 @@ struct TimerBinding {
 
 struct ProcessBinding {
     static constexpr std::size_t limit = 64;
-    host::Process process;
+    std::shared_ptr<host::Process> child = std::make_shared<host::Process>();
     host::ProcessWait wait;
     std::size_t offset = 0;
     int handle = LUA_NOREF, on_exit = LUA_NOREF, on_output = LUA_NOREF, on_drain = LUA_NOREF;
@@ -25,8 +26,8 @@ struct ProcessBinding {
     std::array<std::uint64_t, 2> delivered{};
     bool drain_pending = false;
     bool output_pending() const {
-        return on_output >= 0 && (delivered[0] < process.output_offset(false) + process.output(false).size() ||
-            delivered[1] < process.output_offset(true) + process.output(true).size());
+        return on_output >= 0 && (delivered[0] < child->output_offset(false) + child->output(false).size() ||
+            delivered[1] < child->output_offset(true) + child->output(true).size());
     }
     std::uint64_t generation = 0;
     bool exit_pending = false, closed = false;

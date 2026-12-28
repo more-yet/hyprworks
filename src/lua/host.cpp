@@ -137,10 +137,12 @@ void parse_arguments(lua_State* lua, int argument, std::vector<std::string>& arg
     std::size_t bytes = 0;
     for (std::size_t i = 0; i < size; ++i) {
         lua_rawgeti(lua, argument, static_cast<lua_Integer>(i + 1));
-        std::size_t length;
-        const char* value = check_string(lua, -1, &length);
-        luaL_argcheck(lua, length <= 65536 && (bytes += length + 1) <= 1024 * 1024, argument, "process argument budget exceeded");
-        arguments.emplace_back(value, length);
+        const auto value = check_view(lua, -1);
+        if (!i && value.empty()) luaL_error(lua, "expected a nonempty executable");
+        if (value.contains('\0')) luaL_error(lua, "process arguments cannot contain NUL");
+        if (value.size() > 65536 || (bytes += value.size() + 1) > 1024 * 1024)
+            luaL_error(lua, "process argument budget exceeded");
+        arguments.emplace_back(value);
         lua_pop(lua, 1);
     }
 }
@@ -148,7 +150,7 @@ void parse_arguments(lua_State* lua, int argument, std::vector<std::string>& arg
 void parse_process_options(lua_State* lua, int argument, host::ProcessOptions& options) {
     luaL_checktype(lua, argument, LUA_TTABLE);
     text_field(lua, argument, "directory", options.directory);
-    options.timeout = std::chrono::milliseconds(integer_field(lua, argument, "timeout", std::nullopt, LUA_MININTEGER, LUA_MAXINTEGER));
+    options.timeout = std::chrono::milliseconds(integer_field(lua, argument, "timeout", std::nullopt, 0, 86'400'000));
     options.output_limit = static_cast<std::size_t>(integer_field(lua, argument, "output_limit", std::nullopt, 0, 16 * 1024 * 1024));
     options.input_limit = static_cast<std::size_t>(integer_field(lua, argument, "input_limit", 65536, 1, 1024 * 1024));
     field(lua, argument, "pty");
@@ -171,12 +173,15 @@ void parse_process_options(lua_State* lua, int argument, host::ProcessOptions& o
         std::size_t bytes = 0;
         lua_pushnil(lua);
         while (lua_next(lua, -2)) {
-            std::size_t k, v;
-            const char* key = check_string(lua, -2, &k);
-            const char* value = check_string(lua, -1, &v);
-            if (options.environment.size() == 128 || k > 255 || v > 65536 || (bytes += k + v + 2) > 1024 * 1024)
+            const auto key = check_view(lua, -2);
+            const auto value = check_view(lua, -1);
+            if (key.empty() || key.contains('=') || key.contains('\0') || value.contains('\0'))
+                luaL_error(lua, "invalid process environment");
+            if (options.environment.size() == 128 || key.size() > 255 || value.size() > 65536 ||
+                (bytes += key.size() + value.size() + 2) > 1024 * 1024)
                 luaL_error(lua, "process environment exceeds budget");
-            options.environment.emplace_back(std::string(key, k), std::string(value, v)); lua_pop(lua, 1);
+            options.environment.emplace_back(key, value);
+            lua_pop(lua, 1);
         }
     }
     lua_pop(lua, 1);
@@ -206,7 +211,7 @@ int process_open(lua_State* lua) {
     if (protected_call(lua, [&](lua_State* lua) { parse_arguments(lua, 2, arguments); parse_process_options(lua, 3, options); return 0; }, 0, 0, 2) < 0) return -1;
     auto& slot = vacant_slot(state.processes);
     auto binding = std::make_shared<ProcessBinding>();
-    const auto result = binding->process.start(arguments, options);
+    const auto result = binding->child->start(arguments, options);
     if (!result) return operation_result(lua, result);
     return open_active(lua, slot, binding, process_metatable);
 }
@@ -223,10 +228,13 @@ int process_start(lua_State* lua) {
     if (binding.generation != generation) throw std::runtime_error("process changed while parsing options");
     const bool closed = binding.closed;
     if (closed && std::ranges::any_of(invocation(lua).processes, [&](const auto& p) { return p.get() == &binding; }))
-        return operation_result(lua, std::unexpected(std::string("process is still draining")));
+        throw std::runtime_error("process is still draining");
+    if (binding.child->running()) throw std::runtime_error("process is already running");
+    auto child = std::make_shared<host::Process>();
     if (resume_handle(lua, invocation(lua).processes, binding) < 0) return -1;
-    const auto result = binding.process.start(arguments, options);
+    const auto result = child->start(arguments, options);
     if (result) {
+        binding.child = std::move(child);
         binding.exit_pending = binding.drain_pending = false;
         binding.delivered = {}; binding.chunks = {}; ++binding.generation;
     } else if (closed) untrack(lua, invocation(lua).processes, binding);
@@ -234,28 +242,28 @@ int process_start(lua_State* lua) {
 }
 
 int process_result(lua_State* lua) {
-    const auto result = process_handle(lua).process.result();
-    return protected_call(lua, [&](lua_State* lua) { push_process_result(lua, result); return 1; }, 1);
+    const auto child = process_handle(lua).child;
+    return protected_call(lua, [&](lua_State* lua) { push_process_result(lua, child->result()); return 1; }, 1);
 }
 
 int process_running(lua_State* lua) {
-    lua_pushboolean(lua, process_handle(lua).process.running()); return 1;
+    lua_pushboolean(lua, process_handle(lua).child->running()); return 1;
 }
 
 int process_callback(lua_State* lua) {
     auto& binding = process_handle(lua);
     replace_callback(lua, 2, binding.on_exit, binding.closed);
-    binding.exit_pending = binding.on_exit >= 0 && binding.process.result().has_value();
+    binding.exit_pending = binding.on_exit >= 0 && binding.child->result().has_value();
     return 0;
 }
 
 int process_close(lua_State* lua) {
     auto& binding = process_handle(lua);
-    const auto cancelled = binding.process.cancel();
+    const auto cancelled = binding.child->cancel();
     binding.closed = true; binding.exit_pending = binding.drain_pending = false; ++binding.generation;
     binding.chunks = {};
     unref(lua, binding.handle);
-    if (!binding.process.running()) untrack(lua, invocation(lua).processes, binding);
+    if (!binding.child->running()) untrack(lua, invocation(lua).processes, binding);
     unref(lua, binding.on_exit); unref(lua, binding.on_output); unref(lua, binding.on_drain);
     return operation_result(lua, cancelled);
 }
@@ -271,39 +279,41 @@ int on_drain(lua_State* lua) {
 }
 int process_write(lua_State* lua) {
     std::size_t n; const char* data = check_string(lua, 2, &n);
-    const auto result = process_handle(lua).process.write({data, n});
+    const auto result = process_handle(lua).child->write({data, n});
     return protected_call(lua, [&](lua_State* lua) {
         if (result) { lua_pushinteger(lua, static_cast<lua_Integer>(*result)); return 1; }
         lua_pushnil(lua); lua_pushstring(lua, result.error().c_str()); return 2;
     }, 2);
 }
-int close_input(lua_State* lua) { return operation_result(lua, process_handle(lua).process.close_input()); }
+int close_input(lua_State* lua) { return operation_result(lua, process_handle(lua).child->close_input()); }
 int process_hangup(lua_State* lua) {
     auto& binding = process_handle(lua);
-    const auto queued = binding.process.queued();
-    const auto result = binding.process.hangup();
+    const auto queued = binding.child->queued();
+    const auto result = binding.child->hangup();
     if (result && queued) binding.drain_pending = true;
     return operation_result(lua, result);
 }
 int process_resize(lua_State* lua) {
     const auto rows = check_integer(lua, 2), columns = check_integer(lua, 3);
     luaL_argcheck(lua, rows > 0 && rows <= 65535 && columns > 0 && columns <= 65535, 2, "invalid terminal dimensions");
-    return operation_result(lua, process_handle(lua).process.resize(static_cast<unsigned short>(rows), static_cast<unsigned short>(columns)));
+    return operation_result(lua, process_handle(lua).child->resize(static_cast<unsigned short>(rows), static_cast<unsigned short>(columns)));
 }
 int process_signal(lua_State* lua) {
     const auto n = check_integer(lua, 2);
     luaL_argcheck(lua, n > 0 && n < NSIG, 2, "invalid signal");
-    return operation_result(lua, process_handle(lua).process.signal(static_cast<int>(n)));
+    return operation_result(lua, process_handle(lua).child->signal(static_cast<int>(n)));
 }
 int read_output(lua_State* lua) {
     static const char* streams[] = {"stdout", "stderr", nullptr};
     const bool error = check_option(lua, 2, streams) == 1;
     const auto offset = check_integer(lua, 3), limit = check_integer(lua, 4);
     luaL_argcheck(lua, offset >= 0 && limit >= 0 && limit <= 65536, 3, "invalid output range");
-    const auto bytes = process_handle(lua).process.output(error);
-    luaL_argcheck(lua, static_cast<std::size_t>(offset) <= bytes.size(), 3, "offset exceeds stream size");
-    const std::string chunk(bytes.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(limit)));
-    return protected_call(lua, [&](lua_State* lua) { lua_pushlstring(lua, chunk.data(), chunk.size()); return 1; }, 1);
+    const auto& child = process_handle(lua).child;
+    luaL_argcheck(lua, static_cast<std::size_t>(offset) <= child->output(error).size(), 3, "offset exceeds stream size");
+    return protected_call(lua, [child, error, offset, limit](lua_State* lua) {
+        const auto chunk = child->output(error).substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(limit));
+        lua_pushlstring(lua, chunk.data(), chunk.size()); return 1;
+    }, 1);
 }
 
 int launch_application(lua_State* lua) {
@@ -317,10 +327,9 @@ int launch_application(lua_State* lua) {
     if (protected_call(lua, [&](lua_State* lua) {
         parse_arguments(lua, 2, arguments);
         if (!lua_isnil(lua, 3)) {
-            std::size_t length;
-            const char* value = check_string(lua, 3, &length);
-            luaL_argcheck(lua, length <= 16384, 3, "directory exceeds 16 KiB");
-            directory.assign(value, length);
+            const auto value = check_view(lua, 3);
+            if (value.size() > 16384 || value.contains('\0')) luaL_error(lua, "directory is too long or contains NUL");
+            directory = value;
         }
         return 0;
     }, 0, 0, 2) < 0) return -1;
@@ -487,17 +496,17 @@ int dispatch_utilities(lua_State* lua, InvocationState& state) {
         if (state.requests.load(std::memory_order_relaxed)) return 0;
         auto& binding = *process;
         if (binding.closed) {
-            if (!binding.process.running()) untrack(lua, state.processes, binding);
+            if (!binding.child->running()) untrack(lua, state.processes, binding);
             continue;
         }
         const auto generation = binding.generation;
         for (unsigned i = 0; i < 2 && binding.on_output >= 0 && generation == binding.generation; ++i) {
             auto chunk = std::exchange(binding.chunks[i], {});
             if (chunk.empty()) {
-                const auto offset = binding.process.output_offset(i != 0);
+                const auto offset = binding.child->output_offset(i != 0);
                 binding.delivered[i] = std::max(binding.delivered[i], offset);
                 const auto start = static_cast<std::size_t>(binding.delivered[i] - offset);
-                chunk = binding.process.output(i != 0).substr(start, 65536);
+                chunk = binding.child->output(i != 0).substr(start, 65536);
                 if (chunk.empty()) continue;
             }
             const int status = dispatch_callback(lua, binding, binding.on_output, generation, [&](lua_State* lua) {
@@ -512,12 +521,12 @@ int dispatch_utilities(lua_State* lua, InvocationState& state) {
         if (generation != binding.generation) continue;
         if (std::exchange(binding.drain_pending, false) &&
             dispatch_callback(lua, binding, binding.on_drain, generation, [&](lua_State* lua) {
-                lua_pushinteger(lua, static_cast<lua_Integer>(binding.process.input_discarded())); return 1;
+                lua_pushinteger(lua, static_cast<lua_Integer>(binding.child->input_discarded())); return 1;
             }) < 0) return -1;
         if (generation != binding.generation || binding.output_pending() || !std::exchange(binding.exit_pending, false) || binding.on_exit < 0) continue;
-        const auto result = binding.process.result();
+        const auto child = binding.child;
         if (dispatch_callback(lua, binding, binding.on_exit, generation, [&](lua_State* lua) {
-            push_process_result(lua, result);
+            push_process_result(lua, child->result());
             return 1;
         }) < 0) return -1;
     }

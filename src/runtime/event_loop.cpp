@@ -113,7 +113,7 @@ void Invocation::close() noexcept {
     if (state.keyring) state.keyring->result.reset();
     for (auto& timer : state.timers) if (timer) timer->timer.stop();
     for (auto& process : state.processes) if (process) {
-        try { (void)process->process.cancel(); } catch (...) {}
+        try { (void)process->child->cancel(); } catch (...) {}
     }
     for (auto& watch : state.watches) if (watch) watch->watch.stop();
     for (auto& binding : state.mime_jobs) if (binding) close_mime(state.lua, *binding);
@@ -129,9 +129,9 @@ void Invocation::close() noexcept {
         std::array<pollfd, 1 + 4 * ProcessBinding::limit> fds{};
         std::size_t count = 1;
         fds[0] = {state.wake_fd, POLLIN, 0};
-        for (auto& binding : state.processes) if (binding && binding->process.running()) {
+        for (auto& binding : state.processes) if (binding && binding->child->running()) {
             drained = false;
-            binding->wait = binding->process.prepare_wait();
+            binding->wait = binding->child->prepare_wait();
             binding->offset = count;
             for (const auto& fd : binding->wait.fds) fds[count++] = fd;
         }
@@ -145,10 +145,10 @@ void Invocation::close() noexcept {
             std::uint64_t value;
             while (read(state.wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
         }
-        for (auto& binding : state.processes) if (binding && binding->process.running()) {
+        for (auto& binding : state.processes) if (binding && binding->child->running()) {
             for (std::size_t i = 0; i < binding->wait.fds.size(); ++i)
                 binding->wait.fds[i].revents = fds[binding->offset + i].revents;
-            try { (void)binding->process.dispatch(binding->wait); } catch (...) {}
+            try { (void)binding->child->dispatch(binding->wait); } catch (...) {}
         }
     }
     for (auto& binding : state.mime_jobs) binding.reset();
@@ -231,7 +231,7 @@ void Invocation::prepare_wait() {
         if (timer->pending) wait.include_deadline(WaitSet::Clock::time_point::min());
     }
     for (const auto& process : state.processes) if (process) {
-        if (process->process.running()) append_wait(*process, process->process);
+        if (process->child->running()) append_wait(*process, *process->child);
         if (process->exit_pending || process->drain_pending || process->output_pending()) wait.include_deadline(WaitSet::Clock::time_point::min());
     }
     for (const auto& watch : state.watches) if (watch) {
@@ -246,7 +246,7 @@ void Invocation::prepare_wait() {
         wait.include_deadline(reload->deadline);
     }
     for (const auto& binding : state.operations)
-        if (binding && binding->job.pending()) wait.include_deadline(WaitSet::Clock::time_point::min());
+        if (binding && binding->job.ready_or_arm()) wait.include_deadline(WaitSet::Clock::time_point::min());
     for (const auto& binding : state.mime_jobs)
         if (binding && binding->job.done()) wait.include_deadline(WaitSet::Clock::time_point::min());
     if (state.gui) prepare_gui(*state.gui, wait);
@@ -289,10 +289,10 @@ void Invocation::dispatch() {
     });
     for (auto& timer : state.timers) if (timer) timer->pending += timer->timer.dispatch(now);
     for (auto& process : state.processes)
-        if (process && process->process.running() && !process->output_pending() && consume_wait(*process)) {
-            const auto queued = process->process.queued();
-            process->exit_pending |= process->process.dispatch(process->wait, process->on_output >= 0 ? &process->chunks : nullptr);
-            process->drain_pending |= queued && !process->process.queued();
+        if (process && process->child->running() && !process->output_pending() && consume_wait(*process)) {
+            const auto queued = process->child->queued();
+            process->exit_pending |= process->child->dispatch(process->wait, process->on_output >= 0 ? &process->chunks : nullptr);
+            process->drain_pending |= queued && !process->child->queued();
         }
     for (auto& watch : state.watches) {
         if (watch && watch->watch.running() && ready.fds[watch->offset].revents) {

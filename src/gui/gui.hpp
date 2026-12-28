@@ -150,7 +150,7 @@ struct Surface {
     bool press_touch = false;
     bool closed = false, configured = false, dirty = true, layout_dirty = true, waiting_buffer = false;
     bool configure_pending = false, close_pending = false, grab_pending = false;
-    bool mapped = false, popup_reposition_pending = false;
+    bool mapped = false, refresh_scale = false, popup_reposition_pending = false;
     bool dismiss_focus_loss = false, dismiss_escape = false, dismiss_grab_cleared = false, focus_seen = false;
     const char* close_reason = nullptr;
     int on_configure = -2, on_frame = -2, on_close = -2, on_grab_cleared = -2, on_input = -2, on_focus_change = -2;
@@ -453,6 +453,7 @@ int process_input(Surface& surface, Input& event);
 int dispatch_input(Gui& gui);
 int dispatch_clipboard(Gui& gui);
 int dispatch_scroll(Surface& surface);
+void toggle(Surface& surface, int index);
 bool change_range(Surface& surface, int index, double value);
 void set_selection(Surface& surface, int index, int anchor, int cursor);
 bool replace_text(Surface& surface, Element& element, int begin, int end, std::string_view inserted);

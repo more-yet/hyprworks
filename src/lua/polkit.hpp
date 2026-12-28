@@ -14,7 +14,9 @@ struct PolkitBinding {
     std::size_t offset = 0;
     bool pending() const { return status_pending || (on_event >= 0 && !events.empty()); }
     bool current(const polkit::Event& event) const {
-        return event.kind == polkit::EventKind::completed || agent.pending(event.id, event.prompt);
+        if (event.kind == polkit::EventKind::request || event.kind == polkit::EventKind::prompt)
+            return agent.pending(event.id, event.prompt);
+        return true;
     }
     void retain(polkit::Update update) {
         status_pending |= update.status_changed;

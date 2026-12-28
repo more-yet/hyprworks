@@ -27,14 +27,20 @@ void signature(const Body& values, std::string_view expected) {
     }
     if (!expected.empty()) throw std::runtime_error("incomplete brightness reply");
 }
-std::uint32_t attribute(sd_device* device, const char* key) {
+bool supported(std::string_view subsystem, std::string_view device_name) {
+    return subsystem == "backlight" || (subsystem == "leds" && device_name.ends_with(":kbd_backlight"));
+}
+
+std::optional<std::uint32_t> attribute(sd_device* device, const char* key) {
     const char* value;
     std::size_t length;
-    dbus::check(sd_device_get_sysattr_value_with_size(device, key, &value, &length));
+    const int result = sd_device_get_sysattr_value_with_size(device, key, &value, &length);
+    if (result == -ENOENT || result == -ENODEV || result == -ENODATA || result == -EIO || result == -EACCES) return {};
+    dbus::check(result);
     while (length && (value[length - 1] == '\n' || value[length - 1] == '\0')) --length;
     std::uint32_t number;
     const auto parsed = std::from_chars(value, value + length, number);
-    if (parsed.ec != std::errc{} || parsed.ptr != value + length) throw std::runtime_error("invalid brightness attribute");
+    if (parsed.ec != std::errc{} || parsed.ptr != value + length) return {};
     return number;
 }
 
@@ -107,19 +113,14 @@ struct Connection::State {
             const char *device_name, *subsystem, *device_path;
             dbus::check(sd_device_get_sysname(device, &device_name));
             dbus::check(sd_device_get_subsystem(device, &subsystem));
-            if (std::string_view(subsystem) == "leds" && !std::string_view(device_name).ends_with(":kbd_backlight")) continue;
+            if (!supported(subsystem, device_name)) continue;
+            const auto maximum = attribute(device, "max_brightness");
+            if (!maximum || !*maximum) continue;
+            const auto value = attribute(device, "brightness");
+            if (!value || *value > *maximum) continue;
             if (next.size() == device_limit) throw std::runtime_error("brightness device limit reached (32)");
             dbus::check(sd_device_get_syspath(device, &device_path));
-            Device item;
-            item.path = device_path; item.name = device_name; item.subsystem = subsystem;
-            try {
-                item.maximum = attribute(device, "max_brightness");
-                item.value = attribute(device, "brightness");
-            } catch (const std::system_error& error) {
-                if (error.code().value() == ENOENT || error.code().value() == ENODEV) continue;
-                throw;
-            }
-            if (!item.maximum || item.value > item.maximum) throw std::runtime_error("invalid brightness range");
+            Device item{.path = device_path, .name = device_name, .subsystem = subsystem, .value = *value, .maximum = *maximum};
             const auto found = std::ranges::find(data.devices, item.path, &Device::path);
             item.id = found != data.devices.end() && found->name == item.name && found->subsystem == item.subsystem &&
                 found->maximum == item.maximum ? found->id : allocate_id();
@@ -291,6 +292,10 @@ Update Connection::dispatch(const WaitSet& ready) {
                 dbus::check(received);
                 if (!raw) break;
                 std::unique_ptr<sd_device, decltype(&sd_device_unref)> device(raw, sd_device_unref);
+                const char *device_name, *subsystem;
+                dbus::check(sd_device_get_sysname(raw, &device_name));
+                dbus::check(sd_device_get_subsystem(raw, &subsystem));
+                if (!supported(subsystem, device_name)) continue;
                 sd_device_action_t action;
                 dbus::check(sd_device_get_action(raw, &action));
                 if (action == SD_DEVICE_REMOVE || action == SD_DEVICE_ADD) {

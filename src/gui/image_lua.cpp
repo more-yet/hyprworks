@@ -3,8 +3,14 @@
 
 namespace hyprworks::lua {
 
+void collect_images(lua_State* lua, const Images& images, std::size_t bytes) {
+    if (bytes > Images::limit - images.bytes.load(std::memory_order_relaxed) && lua_gc(lua, LUA_GCISRUNNING))
+        lua_gc(lua, LUA_GCCOLLECT);
+}
+
 int push_image(lua_State* lua, const std::shared_ptr<Image>& image) {
     assert(image && image->ready() && image->surface);
+    if (lua_gc(lua, LUA_GCISRUNNING)) lua_gc(lua, LUA_GCSTEP, image->bytes);
     auto* storage = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<Image>), 0)) std::shared_ptr<Image>();
     luaL_setmetatable(lua, image_type);
     *storage = image;

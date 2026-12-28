@@ -6,6 +6,8 @@
 
 namespace hyprworks {
 
+constexpr std::size_t queue_limit = 128;
+
 Operation::~Operation() {
     cancel();
     if (thread_.joinable()) thread_.join();
@@ -54,16 +56,19 @@ void Operation::cancel() {
 
 void Operation::send(Record record) {
     std::unique_lock lock(mutex_);
-    writable_.wait(lock, [&] { return events_.size() < 128 || g_cancellable_is_cancelled(cancel_); });
+    writable_.wait(lock, [&] { return events_.size() < queue_limit || g_cancellable_is_cancelled(cancel_); });
     check();
-    const bool empty = events_.empty();
     events_.push_back(std::move(record));
-    if (empty) notify();
+    if (std::exchange(waiting_, false)) {
+        lock.unlock();
+        notify();
+    }
 }
 
-bool Operation::pending() {
+bool Operation::ready_or_arm() {
     std::lock_guard lock(mutex_);
-    return result_ || !events_.empty();
+    waiting_ = !result_ && events_.empty();
+    return !waiting_;
 }
 
 std::optional<Record> Operation::join_if_finished() {
@@ -80,7 +85,7 @@ bool Operation::take(Record& event) {
     if (events_.empty()) return false;
     event = std::move(events_.front());
     events_.pop_front();
-    writable_.notify_one();
+    if (events_.size() == queue_limit - 1) writable_.notify_one();
     return true;
 }
 

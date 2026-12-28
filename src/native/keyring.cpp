@@ -51,37 +51,35 @@ struct KeyringServiceClass {
 G_DEFINE_TYPE(KeyringService, keyring_service, SECRET_TYPE_SERVICE)
 
 struct PromptCall {
+    enum class Response { pending, accepted, dismissed, invalid };
+
     SecretPrompt* prompt;
     AsyncLifetime* lifetime;
     GVariantType* expected;
     guint subscription = 0;
-    bool seen = false, dismissed = false, finished = false, returned = false;
+    Response response = Response::pending;
     GVariant* value = nullptr;
-    GError* error = nullptr;
 
     ~PromptCall() {
         g_object_unref(prompt);
         if (expected) g_variant_type_free(expected);
         if (value) g_variant_unref(value);
-        if (error) g_error_free(error);
     }
 };
 
-void finish_prompt(GTask* task) {
+void finish_prompt(GTask* task, GError* error) {
     auto& call = *static_cast<PromptCall*>(g_task_get_task_data(task));
-    if (call.returned || !call.finished || (!call.seen && call.value && !call.error)) return;
-    call.returned = true;
     g_object_ref(task);
-    g_dbus_connection_signal_unsubscribe(g_dbus_proxy_get_connection(G_DBUS_PROXY(call.prompt)),
-        std::exchange(call.subscription, 0));
-    if (!call.error && call.seen && call.dismissed) {
-        call.error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED, "keyring prompt dismissed");
-    } else if (!call.error && !call.value) {
-        call.error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED, "keyring prompt returned no result");
-    } else if (!call.error && call.expected && !g_variant_is_of_type(call.value, call.expected)) {
-        call.error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "invalid keyring prompt result");
-    }
-    if (call.error) g_task_return_error(task, std::exchange(call.error, nullptr));
+    g_dbus_connection_signal_unsubscribe(g_dbus_proxy_get_connection(G_DBUS_PROXY(call.prompt)), call.subscription);
+    if (error) g_task_return_error(task, error);
+    else if (call.response == PromptCall::Response::dismissed)
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "keyring prompt dismissed");
+    else if (call.response == PromptCall::Response::invalid)
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "invalid keyring prompt signal");
+    else if (!call.value)
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "keyring prompt returned no result");
+    else if (call.expected && !g_variant_is_of_type(call.value, call.expected))
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "invalid keyring prompt result");
     else g_task_return_pointer(task, std::exchange(call.value, nullptr), reinterpret_cast<GDestroyNotify>(g_variant_unref));
     g_object_unref(task);
 }
@@ -102,16 +100,13 @@ void prompt_async(SecretService* service, SecretPrompt* prompt, const GVariantTy
         [](GDBusConnection*, const char*, const char*, const char*, const char*, GVariant* parameters, void* data) {
             auto* task = G_TASK(data);
             auto& call = *static_cast<PromptCall*>(g_task_get_task_data(task));
-            if (call.seen) return;
-            call.seen = true;
-            gboolean dismissed = false;
+            if (call.response != PromptCall::Response::pending) return;
             if (g_variant_is_of_type(parameters, G_VARIANT_TYPE("(bv)"))) {
+                gboolean dismissed;
                 g_variant_get_child(parameters, 0, "b", &dismissed);
-            } else if (!call.error) {
-                call.error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "invalid keyring prompt signal");
-            }
-            call.dismissed = dismissed;
-            finish_prompt(task);
+                call.response = dismissed ? PromptCall::Response::dismissed : PromptCall::Response::accepted;
+            } else call.response = PromptCall::Response::invalid;
+            if (call.value) finish_prompt(task, nullptr);
         }, g_object_ref(task), g_object_unref);
     secret_prompt_perform(prompt, nullptr, nullptr, cancellable,
         [](GObject* object, GAsyncResult* result, void* data) {
@@ -120,12 +115,7 @@ void prompt_async(SecretService* service, SecretPrompt* prompt, const GVariantTy
             call.lifetime->retain(G_OBJECT(result));
             GError* error = nullptr;
             call.value = secret_prompt_perform_finish(SECRET_PROMPT(object), result, &error);
-            if (error) {
-                g_clear_error(&call.error);
-                call.error = error;
-            }
-            call.finished = true;
-            finish_prompt(task);
+            if (!call.value || call.response != PromptCall::Response::pending) finish_prompt(task, error);
             g_object_unref(task);
         }, task);
 }

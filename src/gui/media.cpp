@@ -369,6 +369,8 @@ int image_crop(lua_State* lua) {
     const auto& source = checked_image(lua, 1);
     const auto x = check_integer(lua, 2), y = check_integer(lua, 3);
     const auto width = check_integer(lua, 4), height = check_integer(lua, 5);
+    if (width > 0 && width <= source->width && height > 0 && height <= source->height)
+        collect_images(lua, source->images, static_cast<std::size_t>(width * height) * 4);
     auto image = source->crop(x, y, width, height);
     return protected_call(lua, [&](lua_State* lua) { return push_image(lua, image); }, 1);
 }
@@ -410,6 +412,7 @@ int compose_images(lua_State* lua) {
         return 0;
     }, 0, 0, 1) < 0) return -1;
     auto image = std::make_shared<Image>(gui_state(lua).images);
+    collect_images(lua, image->images, static_cast<std::size_t>(width * height) * 4);
     image->width = width; image->height = height; image->allocate();
     std::unique_ptr<cairo_t, decltype(&cairo_destroy)> painter(cairo_create(image->surface), cairo_destroy);
     cairo_set_source_rgb(painter.get(), 0, 0, 0); cairo_paint(painter.get());
@@ -613,6 +616,7 @@ int dispatch_media(Gui& gui) {
         if (!binding || !binding->image->ready()) continue;
         const auto image = binding->image;
         slot.reset();
+        if (image->surface) collect_images(gui.owner.lua, gui.images, image->bytes + Images::input_limit);
         if (dispatch_callback(gui.owner.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
             lua_createtable(lua, 0, 5);
             lua_pushboolean(lua, image->surface != nullptr); lua_setfield(lua, -2, "success");

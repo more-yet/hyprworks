@@ -82,16 +82,25 @@ struct Agent::State {
         poll_count = 0; more = false; callback_error = {};
     }
 
+    void queue_completion(bool success, bool cancelled) {
+        const auto id = request->id;
+        std::erase_if(events, [id](const auto& event) {
+            return event.id == id && event.kind != EventKind::info && event.kind != EventKind::error;
+        });
+        assert(events.size() < event_limit);
+        events.push_back({.kind = EventKind::completed, .id = id, .request = {}, .text = {},
+            .authorized = success, .cancelled = cancelled});
+    }
+
     void fail(const std::string& error) {
-        const auto id = request ? request->id : 0;
-        std::erase_if(events, [id](const auto& event) { return event.kind != EventKind::completed || event.id == id; });
+        if (request) queue_completion(false, true);
         release();
         status = {Phase::failed, error}; status_pending = true; ++generation;
-        if (id) events.push_back({.kind = EventKind::completed, .id = id, .request = {}, .text = {}, .cancelled = true});
     }
 
     void message(EventKind kind, const char* text, bool echo = false) {
-        if (events.size() >= event_capacity) throw std::runtime_error("authentication event limit reached (32)");
+        const std::size_t slots = kind == EventKind::prompt ? 1 : 2;
+        if (events.size() + slots > event_capacity) throw std::runtime_error("authentication event limit reached (32)");
         const auto length = strnlen(text, 16385);
         if (length > 16384 || !g_utf8_validate(text, static_cast<gssize>(length), nullptr))
             throw std::runtime_error("invalid authentication message");
@@ -134,13 +143,7 @@ struct Agent::State {
     }
 
     void finish(bool success, bool cancelled) {
-        const auto id = request->id;
-        std::erase_if(events, [id](const auto& event) {
-            return event.id == id && (event.kind == EventKind::request || event.kind == EventKind::prompt);
-        });
-        if (events.size() == event_limit) throw std::runtime_error("authentication event limit reached (32)");
-        events.push_back({.kind = EventKind::completed, .id = id, .request = {}, .text = {},
-            .authorized = success, .cancelled = cancelled});
+        queue_completion(success, cancelled);
         release_session();
         if (cancelled) check(sd_bus_reply_method_errorf(call.get(), cancelled_error, "Authentication cancelled"));
         else check(sd_bus_reply_method_return(call.get(), ""));

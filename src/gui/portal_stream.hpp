@@ -26,6 +26,7 @@ struct PortalStream {
     Capture capture;
     std::shared_ptr<Image> image;
     pw_stream* stream = nullptr;
+    spa_io_clock* clock = nullptr;
     spa_hook listener{};
     std::uint32_t format_width = 0, format_height = 0, sequence = 0;
     std::uint64_t serial = 0;
@@ -34,7 +35,6 @@ struct PortalStream {
     bool failed = false;
     PortalStream(Portal& owner, const PortalSource& source, bool cursor);
     ~PortalStream();
-    void publish(std::shared_ptr<Image> image);
     bool advance();
     dbus::Value description(bool remote) const;
 };

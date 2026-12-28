@@ -195,8 +195,10 @@ Set `on_grab_cleared(surface)` at creation to handle loss of the grab.
 
 `hw.on_outputs(callback)` calls `callback()` initially and on changes.
 `hw.outputs()` returns records with a name, numeric `id` and integer `scale`.
-`surface:state()` reports a potentially fractional `scale` and an `outputs`
-list of IDs reported by Wayland. The list can be empty.
+`surface:state().scale` starts at 1 and follows the compositor's preferred
+fractional scale for that surface. A popup can retain its previous scale
+when its parent changes scale. `surface:state().outputs` lists the output
+IDs reported by Wayland and can be empty.
 
 `surface:set_content(root)` sets the tree. Use `surface:find(id)` to get an
 element and `element:set(properties)` to update it. `element:replace_children(children)`
@@ -715,7 +717,9 @@ all leases. Session removal retires its identity and associated outstanding acti
 `brightness:snapshot()` contains `session_path` and `devices`. Devices contain
 generation-bound decimal-string `id`, `path`, `name`, `subsystem`, and integer
 `value` and `maximum`. Discovery covers up to 32 backlights and keyboard-backlight
-LEDs. `brightness:set_brightness(device_id, value)` submits a logind action using
+LEDs. Devices with missing or invalid levels are omitted until a device event
+or `refresh()` finds a valid range and level. They reappear with a new ID.
+`brightness:set_brightness(device_id, value)` submits a logind action using
 an integer level in `[0, maximum]`, not a percentage. Device removal, replacement
 or a changed device range retires the old identity.
 
@@ -1272,8 +1276,13 @@ It returns a handle or `nil, error`. Each invocation has 64 process slots.
 `output_limit` (0–16 MiB **per captured stream**) are
 required. Exceeding the output limit retains a bounded tail and marks the result
 truncated while continuing to drain the child.
+`argv` takes 1–256 strings starting with a nonempty executable. Each argument
+can be up to 64 KiB, with a 1 MiB total including terminators.
 `directory` selects the working directory; `env = {KEY = "value"}` overrides
-the child's inherited environment, including `PATH`.
+the child's inherited environment, including `PATH`. Names must be nonempty
+and cannot contain `=`. Arguments, paths and environment entries cannot
+contain NUL. Invalid arguments raise Lua errors; a failed spawn returns
+`nil, error`.
 
 ```lua
 local p = assert(hw.process.start({"cat"}, {timeout = 5000, output_limit = 65536}))
@@ -1508,11 +1517,16 @@ when `echo` is false and clear the editor after submission or dismissal.
 to the requesting application.
 
 Only one request can be active. Cancellation or authority loss retires the
-prompt and queues a cancelled completion. At 32 undelivered events, the agent
-rejects new requests until callbacks free space. `restart()` uses the original
-options and requires no active request or undelivered events. Like `authenticate`,
-`respond` and `cancel`, it returns `true` or `nil, error`. `close()` cancels
-active work and discards events and callbacks.
+prompt and queues a cancelled completion. When delivery resumes, queued `info`
+and `error` messages arrive in order before `completed`, even after the request
+ends. At 32 undelivered events, the agent rejects new requests until callbacks
+free space. If a helper sends more messages than fit alongside the completion,
+the agent enters `failed` and queues a cancelled completion.
+
+`restart()` uses the original options and requires no active request or
+undelivered events. Like `authenticate`, `respond` and `cancel`, it returns
+`true` or `nil, error`. `close()` cancels active work and discards events and
+callbacks.
 
 ### Workspace captures
 
@@ -1651,7 +1665,7 @@ failure reports that the file was published but durability is uncertain.
 
 ## Embedding
 
-Use `find_package(hyprworks 0.9.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
+Use `find_package(hyprworks 0.10.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
 The shared libraries use full-version SONAMEs. Rebuild native clients for each

@@ -22,15 +22,16 @@ void thumbnail(Operation& job, const std::string& path) {
     const auto size = std::to_string(info.st_size);
     const auto ns = std::to_string(info.st_mtim.tv_nsec);
     Pixbuf image(nullptr, g_object_unref);
-    if (std::filesystem::is_regular_file(target)) {
-        image.reset(gdk_pixbuf_new_from_file_at_scale(target.c_str(), 256, 256, TRUE, nullptr));
+    int width = 0, height = 0;
+    if (std::filesystem::is_regular_file(target) && gdk_pixbuf_get_file_info(target.c_str(), &width, &height) &&
+        width > 0 && width <= 256 && height > 0 && height <= 256) {
+        image.reset(gdk_pixbuf_new_from_file_at_scale(target.c_str(), width, height, TRUE, nullptr));
         if (image && (g_strcmp0(gdk_pixbuf_get_option(image.get(), "tEXt::Thumb::URI"), uri.get()) ||
             g_strcmp0(gdk_pixbuf_get_option(image.get(), "tEXt::Thumb::MTime"), mtime.c_str()) ||
             g_strcmp0(gdk_pixbuf_get_option(image.get(), "tEXt::Thumb::Size"), size.c_str()) ||
             g_strcmp0(gdk_pixbuf_get_option(image.get(), "tEXt::Hyprworks::NS"), ns.c_str()))) image.reset();
     }
     if (!image) {
-        int width = 0, height = 0;
         if (!gdk_pixbuf_get_file_info(source.c_str(), &width, &height) || width <= 0 || height <= 0 ||
             static_cast<std::int64_t>(width) * height > 64 * 1024 * 1024) throw std::runtime_error("invalid or oversized image");
         job.check();

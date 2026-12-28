@@ -206,7 +206,21 @@ struct Process::State {
     std::array<std::uint64_t, 2> received{};
 
     int exit_fd() const noexcept {
-        return exited && !stopping && !io_failed ? -1 : pidfd;
+        const bool draining = !stopping && !io_failed && (output >= 0 || error >= 0);
+        return exited && draining ? -1 : pidfd;
+    }
+
+    void capture(unsigned stream, std::string_view bytes) {
+        auto& text = stream == 0 ? pending.stdout_text : pending.stderr_text;
+        received[stream] += bytes.size();
+        if (bytes.size() >= limit) {
+            text.assign(bytes.substr(bytes.size() - limit));
+            return;
+        }
+        const auto size = text.size() + bytes.size();
+        const auto compact_at = std::clamp(text.capacity(), limit + limit / 16, limit + limit / 4);
+        if (size > compact_at) text.erase(0, size - limit);
+        text.append(bytes);
     }
 
     void end_input() noexcept {
@@ -242,6 +256,9 @@ struct Process::State {
             pending.error = std::string("process cancellation signal: ") + std::strerror(signal_error);
             pending.outcome = ProcessOutcome::failed;
         }
+        pending.truncated = received[0] > limit || received[1] > limit;
+        for (auto* text : {&pending.stdout_text, &pending.stderr_text})
+            if (text->size() > limit) text->erase(0, text->size() - limit);
         result = std::move(pending);
         close_fd(pidfd);
         reaper().release(reaper_slot);
@@ -381,7 +398,9 @@ const std::optional<ProcessResult>& Process::result() const noexcept { return st
 
 std::string_view Process::output(bool stderr_stream) const noexcept {
     const auto& r = state_->result ? *state_->result : state_->pending;
-    return stderr_stream ? r.stderr_text : r.stdout_text;
+    std::string_view text = stderr_stream ? r.stderr_text : r.stdout_text;
+    if (text.size() > state_->limit) text.remove_prefix(text.size() - state_->limit);
+    return text;
 }
 
 std::uint64_t Process::output_offset(bool stderr_stream) const noexcept {
@@ -474,7 +493,6 @@ bool Process::dispatch(const ProcessWait& ready, std::array<std::string, 2>* chu
         }
         for (unsigned stream = 0; stream < 2; ++stream) {
             int& fd = stream == 0 ? state.output : state.error;
-            auto& text = stream == 0 ? state.pending.stdout_text : state.pending.stderr_text;
             if (!(ready.fds[stream].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) || fd < 0) continue;
             for (unsigned reads = 0; reads < 4; ++reads) {
                 char buffer[16384];
@@ -496,15 +514,7 @@ bool Process::dispatch(const ProcessWait& ready, std::array<std::string, 2>* chu
                 }
                 const auto count = static_cast<std::size_t>(size);
                 if (chunks) (*chunks)[stream].append(buffer, count);
-                state.received[stream] += count;
-                if (count >= state.limit) {
-                    state.pending.truncated |= count > state.limit || !text.empty();
-                    text.assign(buffer + count - state.limit, state.limit);
-                } else if (count > state.limit - text.size()) {
-                    state.pending.truncated = true;
-                    text.erase(0, text.size() + count - state.limit);
-                    text.append(buffer, count);
-                } else text.append(buffer, count);
+                state.capture(stream, {buffer, count});
             }
         }
         if (ready.fds[2].revents) state.exited = true;

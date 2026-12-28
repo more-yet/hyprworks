@@ -20,9 +20,6 @@
 namespace hyprworks::lua {
 namespace {
 
-constexpr std::size_t input_limit = 8 * 1024 * 1024;
-constexpr std::size_t image_limit = 128 * 1024 * 1024;
-
 void dimensions(std::int64_t width, std::int64_t height) {
     if (width < 1 || height < 1 || width > 8192 || height > 8192 ||
         std::uint64_t(width) * std::uint64_t(height) > 16 * 1024 * 1024)
@@ -36,7 +33,7 @@ void check_cancelled(const Image& image) {
 void reserve(Image& image, std::size_t bytes) {
     auto used = image.images.bytes.load(std::memory_order_relaxed);
     do {
-        if (bytes > image_limit - used) throw std::runtime_error("image memory limit reached (128 MiB)");
+        if (bytes > Images::limit - used) throw std::runtime_error("image memory limit reached (128 MiB)");
     } while (!image.images.bytes.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
     image.bytes += bytes;
 }
@@ -85,8 +82,8 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
     }
     const auto& path = image.icon.empty() ? image.path : resolved;
     if (!path.empty()) {
-        reserve(image, input_limit);
-        auto data = host::read_file(path, input_limit);
+        reserve(image, Images::input_limit);
+        auto data = host::read_file(path, Images::input_limit);
         if (!data) throw std::runtime_error(data.error());
         image.encoded = std::move(*data);
     }
@@ -222,7 +219,7 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
 
 void Image::set_data(std::string_view data) {
     assert(state == State::pending && !bytes);
-    if (data.size() > input_limit) throw std::runtime_error("image input exceeds 8 MiB");
+    if (data.size() > Images::input_limit) throw std::runtime_error("image input exceeds 8 MiB");
     if (channels && ((channels != 3 && channels != 4) || width < 1 || height < 1 || width > 4096 || height > 4096 ||
         data.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * static_cast<std::size_t>(channels)))
         throw std::runtime_error("raw image requires matching dimensions and RGB or RGBA data");

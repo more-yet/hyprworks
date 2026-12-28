@@ -34,6 +34,8 @@ struct Image {
 };
 
 struct Images {
+    static constexpr std::size_t limit = 128 * 1024 * 1024;
+    static constexpr std::size_t input_limit = 8 * 1024 * 1024;
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<std::shared_ptr<Image>> queue;

@@ -315,6 +315,7 @@ void commit_frame(Surface& surface) {
     if (!surface.frame) throw std::runtime_error("cannot create frame callback");
     wl_callback_add_listener(surface.frame, &frame_listener, &surface);
     wl_surface_commit(surface.native);
+    surface.refresh_scale = false;
 }
 
 }
@@ -511,7 +512,7 @@ wl_buffer* create_shm_buffer(wl_shm* shm, int width, int height, std::uint32_t f
 void render(Surface& surface) {
     if (!surface.frame_ready()) return;
     if (!surface.dirty) {
-        if (surface.on_frame >= 0) commit_frame(surface);
+        if (surface.refresh_scale || surface.on_frame >= 0) commit_frame(surface);
         return;
     }
     auto& gui = *surface.gui;

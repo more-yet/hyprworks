@@ -21,7 +21,7 @@ Hyprworks targets current Arch Linux with systemd. The build requires:
 - A C++23 compiler, CMake 4.5+, Ninja and pkg-config.
 - Lua, json-c, libsystemd, GIO, libsecret, libpulse, polkit-agent, PAM and libgpg-error.
 - Wayland client, scanner and protocols; xkbcommon.
-- Cairo, Pango, Fontconfig, libpng, librsvg, libturbojpeg, libwebp, GdkPixbuf and libarchive.
+- Cairo, Pango, libpng, librsvg, libturbojpeg, libwebp, GdkPixbuf and libarchive.
 - AT-SPI2, PipeWire, libeis, FFmpeg with libx264 encoding, and CUPS.
 
 [CMakeLists.txt](CMakeLists.txt) specifies minimum versions.
@@ -36,8 +36,10 @@ cmake --build build
 sudo cmake --install build
 ```
 
-Use `DESTDIR` to stage an installation. Keep the private launch and print
-helpers in their installed locations relative to the native library.
+Use `DESTDIR` to stage an installation. The private launch and print helpers
+default to `lib/hyprworks` under the install prefix. Set `CMAKE_INSTALL_LIBEXECDIR`
+to choose another directory. The native library locates the helpers relative
+to its own installed path.
 
 ## Command line
 

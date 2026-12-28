@@ -1209,8 +1209,8 @@ int dispatch_portal(Portal& portal) {
             portal.appearance_changed &= ~(1U << i);
         }
     }
-    if (!portal.name_requested &&
-        (portal.gui.windows->phase == WindowCatalog::Phase::ready || portal.gui.windows->phase == WindowCatalog::Phase::failed)) {
+    const auto phase = portal.gui.windows->phase;
+    if (!portal.name_requested && phase != WindowCatalog::Phase::connecting && phase != WindowCatalog::Phase::synchronizing) {
         require(portal.bus.request_name(Portal::backend));
         portal.name_requested = true;
     }

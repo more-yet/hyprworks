@@ -978,8 +978,9 @@ int element_state(lua_State* lua) {
 
 int element_accessibility(lua_State* lua) {
     auto& gui = gui_state(lua); const auto identity = handle(lua, 1, element_type);
-    const auto& surface = live_surface(gui, identity);
+    auto& surface = live_surface(gui, identity);
     const auto& element = surface.elements[static_cast<std::size_t>(identity.element)];
+    if (element.target_index >= 0) layout(surface);
     static const char* roles[] = {"group", "group", "group", "group", "label", "image", "button", "checkbox", "slider", "textbox"};
     const std::string role = element.accessible_role.empty() ? roles[static_cast<unsigned>(element.kind)] : element.accessible_role;
     const auto name = element.accessible_name;

@@ -30,7 +30,7 @@ public:
     void send(Record record);
     void check() const;
     void cancel();
-    bool pending();
+    bool ready_or_arm();
     std::optional<Record> join_if_finished();
     bool take(Record& event);
     GCancellable* cancellation() const { return cancel_; }
@@ -41,6 +41,7 @@ private:
     std::mutex mutex_;
     std::condition_variable writable_;
     std::deque<Record> events_;
+    bool waiting_ = false;
     GCancellable* cancel_ = g_cancellable_new();
     std::optional<Record> result_;
     std::thread thread_;

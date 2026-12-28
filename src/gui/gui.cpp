@@ -53,6 +53,11 @@ const wl_output_listener output_listener{
             if (output.ready && output.state == output.pending) return;
             output.state = output.pending; output.ready = true;
             output.gui->outputs_pending = true;
+            for (const auto& surface : output.gui->surfaces) {
+                if (!surface || !surface->layer) continue;
+                if (surface->output == output.id || std::ranges::contains(surface->outputs, output.id))
+                    surface->refresh_scale = true;
+            }
         });
     },
     .scale = [](void* data, wl_output*, int scale) {
@@ -442,7 +447,7 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
             wait.include_deadline(Clock::time_point::min());
         if (surface->closed || surface->close_pending || (surface->configured && surface->configure_pending) || surface->grab_pending ||
             (surface->mapped && surface->popup_reposition_pending) ||
-            ((surface->dirty || surface->on_frame >= 0) && surface->frame_ready()))
+            ((surface->dirty || surface->refresh_scale || surface->on_frame >= 0) && surface->frame_ready()))
             wait.include_deadline(Clock::time_point::min());
         for (const int index : surface->image_elements) {
             const auto& element = surface->elements[static_cast<std::size_t>(index)];

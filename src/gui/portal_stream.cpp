@@ -4,6 +4,7 @@
 #include "portal_stream.hpp"
 #include <cstring>
 #include <mutex>
+#include <spa/node/io.h>
 #include <spa/param/video/format-utils.h>
 #include <stdexcept>
 
@@ -11,6 +12,19 @@ namespace hyprworks::lua {
 namespace {
 using Clock = dbus::Clock;
 constexpr std::size_t stream_limit = 256 * 1024 * 1024;
+
+void update_clock(PortalStream& stream, std::uint64_t now) {
+    auto* clock = stream.clock;
+    if (!clock || !pw_stream_is_driving(stream.stream)) return;
+    const auto interval = static_cast<std::uint64_t>(stream.capture.interval.count());
+    clock->nsec = now;
+    clock->rate = {1, SPA_NSEC_PER_SEC};
+    clock->position = now;
+    clock->duration = interval;
+    clock->rate_diff = 1.0;
+    clock->next_nsec = now + interval;
+}
+
 const pw_core_events core_events = [] {
     pw_core_events events{};
     events.version = PW_VERSION_CORE_EVENTS;
@@ -33,6 +47,10 @@ const pw_stream_events stream_events = [] {
         if (stream.capture.paused) stream.next_process.reset();
         else stream.next_process = Clock::now();
     };
+    events.io_changed = [](void* data, std::uint32_t id, void* area, std::uint32_t size) {
+        if (id == SPA_IO_Clock)
+            static_cast<PortalStream*>(data)->clock = size >= sizeof(spa_io_clock) ? static_cast<spa_io_clock*>(area) : nullptr;
+    };
     events.param_changed = [](void* data, std::uint32_t id, const spa_pod* parameter) {
         if (id != SPA_PARAM_Format || !parameter) return;
         auto& stream = *static_cast<PortalStream*>(data);
@@ -47,6 +65,7 @@ const pw_stream_events stream_events = [] {
         owner.stream_bytes = owner.stream_bytes - stream.reserved + bytes;
         stream.reserved = bytes;
         stream.format_width = format.size.width; stream.format_height = format.size.height;
+        update_clock(stream, pw_stream_get_nsec(stream.stream));
         std::uint8_t storage[512];
         spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
         const spa_pod* params[] = {
@@ -66,6 +85,8 @@ const pw_stream_events stream_events = [] {
     };
     events.process = [](void* data) {
         auto& stream = *static_cast<PortalStream*>(data);
+        const auto now = pw_stream_get_nsec(stream.stream);
+        update_clock(stream, now);
         auto* buffer = pw_stream_dequeue_buffer(stream.stream);
         if (!buffer) return;
         auto* native = buffer->buffer;
@@ -88,7 +109,7 @@ const pw_stream_events stream_events = [] {
             plane.chunk->stride = static_cast<std::int32_t>(stream.format_width * 4); plane.chunk->flags = 0;
             if (auto* header = static_cast<spa_meta_header*>(spa_buffer_find_meta_data(native, SPA_META_Header, sizeof(spa_meta_header)))) {
                 header->flags = 0; header->seq = stream.sequence++;
-                header->pts = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+                header->pts = static_cast<std::int64_t>(now);
                 header->dts_offset = 0;
             }
         }
@@ -131,11 +152,16 @@ PortalStream::PortalStream(Portal& owner, const PortalSource& source, bool curso
     pw_stream_add_listener(stream, &listener, &stream_events, this);
 }
 
-void PortalStream::publish(std::shared_ptr<Image> frame) {
-    if (!image || image->width != frame->width || image->height != frame->height) {
+bool PortalStream::advance() {
+    const int previous_width = image ? image->width : 0;
+    const int previous_height = image ? image->height : 0;
+    image = advance_capture(capture, std::move(image));
+    if (capture.error) throw std::runtime_error(capture.error);
+    if (failed) throw std::runtime_error("PipeWire stream failed");
+    if (image && (image->width != previous_width || image->height != previous_height)) {
         std::uint8_t storage[512];
         spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
-        const spa_rectangle size{static_cast<std::uint32_t>(frame->width), static_cast<std::uint32_t>(frame->height)};
+        const spa_rectangle size{static_cast<std::uint32_t>(image->width), static_cast<std::uint32_t>(image->height)};
         const spa_fraction rate{static_cast<std::uint32_t>(owner.fps), 1};
         const spa_pod* params[] = {static_cast<spa_pod*>(spa_pod_builder_add_object(&builder,
             SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
@@ -145,7 +171,7 @@ void PortalStream::publish(std::shared_ptr<Image> frame) {
             SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size),
             SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&rate)))};
         int result;
-        if (!image)
+        if (!previous_width)
             result = pw_stream_connect(stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
                 static_cast<pw_stream_flags>(PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_MAP_BUFFERS), params, 1);
         else {
@@ -154,16 +180,9 @@ void PortalStream::publish(std::shared_ptr<Image> frame) {
         }
         if (result < 0) throw std::runtime_error("PipeWire format negotiation failed");
     }
-    image = std::move(frame);
-}
-
-bool PortalStream::advance() {
-    if (auto frame = advance_capture(capture)) publish(std::move(frame));
-    if (capture.error) throw std::runtime_error(capture.error);
-    if (failed) throw std::runtime_error("PipeWire stream failed");
-    if (next_process && Clock::now() >= *next_process) {
+    if (const auto now = Clock::now(); next_process && now >= *next_process) {
+        next_process = now + capture.interval;
         if (pw_stream_trigger_process(stream) < 0) throw std::runtime_error("PipeWire frame submission failed");
-        next_process = Clock::now() + capture.interval;
     }
     return serial != 0;
 }

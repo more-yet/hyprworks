@@ -182,6 +182,7 @@ int property(sd_bus*, const char* name, const char* interface, const char* prope
             return sd_bus_message_append(output, "i", key == "CharacterCount" ? characters(*item) : character_offset(*item, item->cursor));
         }
         if (key == "Text") return sd_bus_message_append(output, "s", "");
+        if (key == "CurrentValue" && item->target_index >= 0) layout(*node.surface);
         const double value = key == "MinimumValue" ? 0 : key == "MaximumValue" ? 1 : key == "MinimumIncrement" ? item->step : item->value;
         return sd_bus_message_append(output, "d", value);
     } catch (const std::exception& failure) { return sd_bus_error_setf(error, SD_BUS_ERROR_FAILED, "%s", failure.what()); }
@@ -275,6 +276,7 @@ int method(sd_bus_message* request, void* data, sd_bus_error* error) noexcept {
             unsigned coordinates = ATSPI_COORD_TYPE_WINDOW;
             if (member != "GetSize") require(sd_bus_message_read(request, "u", &coordinates));
             if (coordinates == ATSPI_COORD_TYPE_SCREEN) throw std::runtime_error("Wayland does not expose global window coordinates");
+            if (item) layout(*node.surface);
             Box box = item ? item->box : Box{0, 0, double(node.surface->width), double(node.surface->height)};
             if (coordinates == ATSPI_COORD_TYPE_PARENT && item && item->parent >= 0) {
                 const auto& parent = node.surface->elements[static_cast<std::size_t>(item->parent)].box;
@@ -507,10 +509,7 @@ int Accessibility::dispatch() {
             const char* notification = nullptr;
             switch (command.kind) {
                 case Action::Kind::activate:
-                    if (item.kind == Kind::toggle) {
-                        item.value = item.value == 0 ? 1 : 0;
-                        invalidate_element(*node.surface, node.index);
-                    }
+                    if (item.kind == Kind::toggle) toggle(*node.surface, node.index);
                     notification = item.kind == Kind::button ? "activate" : "change";
                     break;
                 case Action::Kind::focus: focus(*node.surface, node.index); reveal_focus(*node.surface, false); break;
@@ -530,17 +529,20 @@ int Accessibility::dispatch() {
             if (gui.owner.requests.load(std::memory_order_relaxed)) return 0;
         }
         if (!embedded) return 0;
+        int child_index = 0;
         for (std::size_t i = 0; i < gui.surfaces.size(); ++i) {
             const auto& surface = gui.surfaces[i];
             auto& notice = notices[i];
             const auto current = surface && visible(*surface, -1) ? path({surface.get(), -1}) : std::string{};
             if (notice.path != current) {
-                if (!notice.path.empty()) event(*this, root, "ChildrenChanged", "remove", static_cast<int>(i), 0, notice.path.c_str(), true);
+                if (!notice.path.empty()) event(*this, root, "ChildrenChanged", "remove", child_index, 0, notice.path.c_str(), true);
                 notice = {}; notice.path = current;
-                if (!current.empty()) event(*this, root, "ChildrenChanged", "add", static_cast<int>(i), 0, current.c_str(), true);
+                if (!current.empty()) event(*this, root, "ChildrenChanged", "add", child_index, 0, current.c_str(), true);
             }
             if (current.empty()) continue;
+            ++child_index;
             if (notice.change != surface->accessible_change) {
+                if (!surface->range_elements.empty()) layout(*surface);
                 notice.change = surface->accessible_change;
                 event(*this, current, "VisibleDataChanged", "");
                 for (std::size_t n = 0; n < surface->elements.size(); ++n) {

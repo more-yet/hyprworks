@@ -102,7 +102,7 @@ struct WindowCatalog {
 void register_windows(lua_State* lua);
 void start_windows(Gui& gui);
 void start_capture(Capture& capture, const std::string& window, std::uint32_t output, bool cursor, int fps);
-std::shared_ptr<struct Image> advance_capture(Capture& capture);
+std::shared_ptr<struct Image> advance_capture(Capture& capture, std::shared_ptr<Image> image = {});
 void close_capture(Capture& capture);
 void close_windows(WindowCatalog& catalog) noexcept;
 void prepare_windows(WindowCatalog& catalog, WaitSet& wait);

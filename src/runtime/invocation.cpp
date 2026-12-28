@@ -37,7 +37,7 @@ int search_configuration_module(lua_State* lua) {
     lua_call(lua, 1, 2);
     if (lua_isfunction(lua, -2) && lua_type(lua, -1) == LUA_TSTRING) {
         auto& reload = *state.reload;
-        const auto path = std::filesystem::absolute(check_view(lua, -1)).lexically_normal();
+        const auto path = std::filesystem::absolute(check_view(lua, -1));
         const auto resolved = std::filesystem::weakly_canonical(path);
         const std::filesystem::path root(reload.directory);
         if (std::mismatch(root.begin(), root.end(), resolved.begin(), resolved.end()).first == root.end())
@@ -103,7 +103,8 @@ int open_module(lua_State* lua) {
 
 void interrupt_hook(lua_State* lua, lua_Debug*) {
     auto& state = invocation(lua);
-    if (read_signals(state)) luaL_error(lua, "cannot read runtime signal descriptor");
+    if (state.signals && state.signals->pending.load(std::memory_order_relaxed) && read_signals(state))
+        luaL_error(lua, "cannot read runtime signal descriptor");
     if (reload_blocked(state))
         state.requests.fetch_and(~SignalSource::reload, std::memory_order_acq_rel);
     if (state.closing || state.requests.load(std::memory_order_relaxed)) {
@@ -243,7 +244,7 @@ std::expected<void, std::string> Invocation::load(const std::string& entry_file,
     if (entry_file.empty() || entry_file.contains('\0') || arguments.size() > 4096)
         return std::unexpected("invalid entry path or too many script arguments");
     try {
-        const auto path = std::filesystem::absolute(entry_file).lexically_normal();
+        const auto path = std::filesystem::absolute(entry_file);
         if (watch) state.reload = std::make_unique<Reload>(path.native());
         state.lua = luaL_newstate();
         if (!state.lua) throw std::runtime_error("cannot allocate Lua state");
