@@ -179,34 +179,38 @@ const wl_pointer_listener pointer_listener{
     .warp = nullptr,
 };
 
+void cancel_touch(Seat& seat) {
+    if (!seat.contact) return;
+    enqueue(seat, {.type = Input::Type::leave, .surface = seat.contact->surface, .touch = true});
+    seat.contact.reset();
+}
+
 const wl_touch_listener touch_listener{
     .down = [](void* data, wl_touch*, std::uint32_t serial, std::uint32_t, wl_surface* native, int id, wl_fixed_t x, wl_fixed_t y) {
         auto& seat = *static_cast<Seat*>(data);
-        if (seat.touch_id >= 0) return;
-        seat.touch_id = id; seat.touch_surface = surface_id(native); seat.serial = serial;
-        seat.touch_x = wl_fixed_to_double(x); seat.touch_y = wl_fixed_to_double(y);
-        enqueue(seat, {.type = Input::Type::button, .surface = seat.touch_surface, .serial = serial,
-            .key = BTN_LEFT, .x = seat.touch_x, .y = seat.touch_y, .pressed = true, .touch = true});
+        if (seat.contact || !native) return;
+        const auto& point = seat.contact.emplace(surface_id(native), id, wl_fixed_to_double(x), wl_fixed_to_double(y));
+        seat.serial = serial;
+        enqueue(seat, {.type = Input::Type::button, .surface = point.surface, .serial = serial,
+            .key = BTN_LEFT, .x = point.x, .y = point.y, .pressed = true, .touch = true});
     },
     .up = [](void* data, wl_touch*, std::uint32_t serial, std::uint32_t, int id) {
         auto& seat = *static_cast<Seat*>(data);
-        if (seat.touch_id != id) return;
+        if (!seat.contact || seat.contact->id != id) return;
         seat.serial = serial;
-        enqueue(seat, {.type = Input::Type::button, .surface = seat.touch_surface, .serial = serial,
-            .key = BTN_LEFT, .x = seat.touch_x, .y = seat.touch_y, .touch = true});
-        seat.touch_id = -1;
+        enqueue(seat, {.type = Input::Type::button, .surface = seat.contact->surface, .serial = serial,
+            .key = BTN_LEFT, .x = seat.contact->x, .y = seat.contact->y, .touch = true});
+        seat.contact.reset();
     },
     .motion = [](void* data, wl_touch*, std::uint32_t, int id, wl_fixed_t x, wl_fixed_t y) {
         auto& seat = *static_cast<Seat*>(data);
-        if (seat.touch_id != id) return;
-        seat.touch_x = wl_fixed_to_double(x); seat.touch_y = wl_fixed_to_double(y);
-        enqueue(seat, {.type = Input::Type::motion, .surface = seat.touch_surface, .x = seat.touch_x, .y = seat.touch_y, .touch = true});
+        if (!seat.contact || seat.contact->id != id) return;
+        auto& point = *seat.contact;
+        point.x = wl_fixed_to_double(x); point.y = wl_fixed_to_double(y);
+        enqueue(seat, {.type = Input::Type::motion, .surface = point.surface, .x = point.x, .y = point.y, .touch = true});
     },
     .frame = [](void*, wl_touch*) {},
-    .cancel = [](void* data, wl_touch*) {
-        auto& seat = *static_cast<Seat*>(data); seat.touch_id = -1;
-        enqueue(seat, {.type = Input::Type::leave, .surface = seat.touch_surface, .touch = true});
-    },
+    .cancel = [](void* data, wl_touch*) { cancel_touch(*static_cast<Seat*>(data)); },
     .shape = [](void*, wl_touch*, int, wl_fixed_t, wl_fixed_t) {},
     .orientation = [](void*, wl_touch*, int, wl_fixed_t) {},
 };
@@ -242,8 +246,8 @@ const wl_seat_listener seat_listener{
             if (!seat.touch) { seat.gui->error = "cannot create touch input"; return; }
             wl_touch_add_listener(seat.touch, &touch_listener, &seat);
         } else if (!(capabilities & WL_SEAT_CAPABILITY_TOUCH) && seat.touch) {
-            enqueue(seat, {.type = Input::Type::leave, .surface = seat.touch_surface, .touch = true});
-            wl_touch_release(std::exchange(seat.touch, nullptr)); seat.touch_id = -1;
+            cancel_touch(seat);
+            wl_touch_release(std::exchange(seat.touch, nullptr));
         }
     },
     .name = [](void*, wl_seat*, const char*) {},
@@ -261,14 +265,14 @@ const zwp_text_input_v3_listener ime_listener{
             zwp_text_input_v3_disable(ime); zwp_text_input_v3_commit(ime); ++seat.ime_serial;
         }
         seat.ime_enabled = false; seat.ime_surface = 0; seat.ime_element = -1;
-        seat.preedit.clear(); seat.commit.clear(); seat.commit_set = seat.preedit_set = false;
+        seat.preedit.clear(); seat.commit.clear(); seat.commit_set = false;
         seat.delete_before = seat.delete_after = 0;
     },
     .preedit_string = [](void* data, zwp_text_input_v3*, const char* text, int begin, int end) {
         auto& seat = *static_cast<Seat*>(data);
         protocol(*seat.gui, [&] {
             if (text && std::strlen(text) > max_text) { seat.gui->error = "IME preedit exceeds 16 KiB"; return; }
-            seat.preedit = text ? text : ""; seat.preedit_cursor = begin; seat.preedit_end = end; seat.preedit_set = true;
+            seat.preedit = text ? text : ""; seat.preedit_cursor = begin; seat.preedit_end = end;
         });
     },
     .commit_string = [](void* data, zwp_text_input_v3*, const char* text) {
@@ -289,13 +293,13 @@ const zwp_text_input_v3_listener ime_listener{
                 event.serial = serial;
                 event.element = seat.ime_element;
                 event.text = std::move(seat.commit); event.preedit = std::move(seat.preedit);
-                event.commit_set = seat.commit_set; event.preedit_set = seat.preedit_set;
+                event.commit_set = seat.commit_set;
                 event.preedit_cursor = seat.preedit_cursor;
                 event.preedit_end = seat.preedit_end;
                 event.before = seat.delete_before; event.after = seat.delete_after;
                 enqueue(seat, std::move(event));
             }
-            seat.preedit.clear(); seat.commit.clear(); seat.preedit_set = seat.commit_set = false;
+            seat.preedit.clear(); seat.commit.clear(); seat.commit_set = false;
             seat.delete_before = seat.delete_after = 0;
         });
     },
@@ -309,16 +313,24 @@ Offer::~Offer() {
     if (control) ext_data_control_offer_v1_destroy(control);
 }
 
-static void offer_type(Offer& offer, const char* mime) {
-    protocol(*offer.gui, [&] {
-        if (offer.types.size() < 64 && strnlen(mime, 256) < 256 && !std::ranges::contains(offer.types, mime))
-            offer.types.emplace_back(mime);
+void Offer::add_type(const char* mime) {
+    const std::string_view type(mime, strnlen(mime, 256));
+    if (type.empty() || type.size() == 256) return;
+    if (type == "x-kde-passwordManagerHint" || type == "application/x-keepassxc") sensitive = true;
+    protocol(*gui, [&] {
+        if (types.size() < 64 && !std::ranges::contains(types, type)) types.emplace_back(type);
     });
+}
+
+static bool transfer_limit(const Clipboard& clipboard, bool sending) {
+    return std::ranges::count_if(clipboard.transfers, [sending](const Transfer& transfer) {
+        return bool(transfer.source) == sending;
+    }) >= 16;
 }
 
 static void send_payload(Gui& gui, const std::vector<ClipboardFormat>& formats, const char* mime, int fd) {
     const auto found = std::ranges::find(formats, mime, &ClipboardFormat::mime);
-    if (found == formats.end() || gui.clipboard.transfers.size() == 16) { close(fd); return; }
+    if (found == formats.end() || transfer_limit(gui.clipboard, true)) { close(fd); return; }
     const int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return; }
     protocol(gui, [&] {
@@ -336,10 +348,7 @@ static void clear_drag(Seat& seat) {
 }
 
 const wl_data_offer_listener offer_listener{
-    .offer = [](void* data, wl_data_offer*, const char* mime) {
-        auto& offer = *static_cast<Offer*>(data);
-        offer_type(offer, mime);
-    },
+    .offer = [](void* data, wl_data_offer*, const char* mime) { static_cast<Offer*>(data)->add_type(mime); },
     .source_actions = [](void* data, wl_data_offer*, std::uint32_t actions) { static_cast<Offer*>(data)->actions = actions; },
     .action = [](void* data, wl_data_offer*, std::uint32_t action) { static_cast<Offer*>(data)->action = action; },
 };
@@ -407,8 +416,6 @@ const wl_data_source_listener source_listener{
     .action = [](void*, wl_data_source*, std::uint32_t) {},
 };
 
-static void receive_offer(Offer& offer, const std::string& mime, Transfer transfer);
-
 static void clear_control(Seat& seat) {
     for (const bool primary : {false, true}) {
         auto& selection = seat.selections[primary];
@@ -423,7 +430,7 @@ static void clear_control(Seat& seat) {
 }
 
 const ext_data_control_offer_v1_listener control_offer_listener{
-    .offer = [](void* data, ext_data_control_offer_v1*, const char* mime) { offer_type(*static_cast<Offer*>(data), mime); },
+    .offer = [](void* data, ext_data_control_offer_v1*, const char* mime) { static_cast<Offer*>(data)->add_type(mime); },
 };
 
 static void control_selection(Seat& seat, ext_data_control_offer_v1* native, bool primary) {
@@ -554,10 +561,12 @@ void update_ime(Seat& seat) {
         if (seat.ime_enabled) zwp_text_input_v3_disable(seat.ime);
         zwp_text_input_v3_enable(seat.ime);
         seat.ime_enabled = true; seat.ime_blocked = false;
-    } else if (seat.ime_edit == element->edit_revision && seat.ime_cursor == rectangle) return;
-    zwp_text_input_v3_set_content_type(seat.ime, element->wrap ? ZWP_TEXT_INPUT_V3_CONTENT_HINT_MULTILINE :
+    }
+    const bool edited = reset || seat.ime_edit != element->edit_revision;
+    if (!edited && seat.ime_cursor == rectangle) return;
+    if (edited) zwp_text_input_v3_set_content_type(seat.ime, element->wrap ? ZWP_TEXT_INPUT_V3_CONTENT_HINT_MULTILINE :
         ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
-    if (surrounding) {
+    if (edited && surrounding) {
         int begin = std::max(0, selection_begin - (3999 - (selection_end - selection_begin)) / 2);
         while (begin < selection_begin && (static_cast<unsigned char>(element->text[static_cast<std::size_t>(begin)]) & 0xc0) == 0x80) ++begin;
         int end = std::min(static_cast<int>(element->text.size()), begin + 3999);
@@ -565,9 +574,8 @@ void update_ime(Seat& seat) {
         const auto text = element->text.substr(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin));
         zwp_text_input_v3_set_surrounding_text(seat.ime, text.c_str(), element->cursor - begin, element->anchor - begin);
     }
-    const auto cause = reset || (seat.ime_edit != element->edit_revision && seat.ime_applied_edit != element->edit_revision) ?
-        ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_OTHER : ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_INPUT_METHOD;
-    zwp_text_input_v3_set_text_change_cause(seat.ime, cause);
+    if (reset || (edited && seat.ime_applied_edit != element->edit_revision))
+        zwp_text_input_v3_set_text_change_cause(seat.ime, ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_OTHER);
     zwp_text_input_v3_set_cursor_rectangle(seat.ime, rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
     zwp_text_input_v3_commit(seat.ime); ++seat.ime_serial;
     seat.ime_revision = surface->revision; seat.ime_element = surface->focused; seat.ime_edit = element->edit_revision;
@@ -600,6 +608,7 @@ bool replace_text(Surface& surface, Element& element, int begin, int end, std::s
 }
 
 static int adjacent_cursor(Element& element, int position, int direction) {
+    if (element.text.empty()) return 0;
     int count = 0;
     std::vector<PangoLogAttr> password_attrs;
     const PangoLogAttr* attrs;
@@ -659,7 +668,7 @@ static const std::string& offered_mime(const Offer& offer, std::string_view mime
 
 static void receive_offer(Offer& offer, const std::string& mime, Transfer transfer) {
     auto& transfers = offer.gui->clipboard.transfers;
-    if (transfers.size() == 16) throw std::runtime_error("clipboard transfer limit reached");
+    if (transfer_limit(offer.gui->clipboard, false)) throw std::runtime_error("clipboard transfer limit reached");
     transfers.push_back(std::move(transfer));
     int pipe[2];
     if (pipe2(pipe, O_CLOEXEC) < 0) { transfers.pop_back(); throw std::runtime_error("cannot create clipboard pipe"); }
@@ -743,19 +752,23 @@ static int read_clipboard_formats(lua_State* lua, std::vector<ClipboardFormat>& 
             if (format.mime.empty() || std::ranges::count(formats, format.mime, &ClipboardFormat::mime) != 1)
                 return luaL_error(lua, "clipboard MIME types must be nonempty and unique");
             format.payload = std::make_shared<ClipboardPayload>(); auto& payload = *format.payload;
-            field(lua, -1, "fd");
-            const bool descriptor = !lua_isnil(lua, -1);
-            if (!descriptor) { lua_pop(lua, 1); field(lua, -1, "file"); }
-            if (!lua_isnil(lua, -1)) {
+            const int item = lua_gettop(lua);
+            field(lua, item, "fd");
+            field(lua, item, "file");
+            field(lua, item, "data");
+            const bool descriptor = !lua_isnil(lua, -3), file = !lua_isnil(lua, -2), bytes = !lua_isnil(lua, -1);
+            if (descriptor + file + bytes != 1)
+                return luaL_error(lua, "clipboard representation needs exactly one of fd, file or data");
+            if (!bytes) {
                 if (descriptor) {
-                    const int fd = read_descriptor(lua, -1).get();
+                    const int fd = read_descriptor(lua, -3).get();
                     constexpr int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
                     const int actual = fcntl(fd, F_GET_SEALS), flags = fcntl(fd, F_GETFL);
                     if (actual < 0 || (actual & seals) != seals || flags < 0 || (flags & O_ACCMODE) == O_WRONLY)
                         return luaL_error(lua, "clipboard descriptor must be readable and sealed");
                     payload.file = fcntl(fd, F_DUPFD_CLOEXEC, 0);
                 } else {
-                    std::size_t length; const char* path = check_string(lua, -1, &length);
+                    std::size_t length; const char* path = check_string(lua, -2, &length);
                     if (length > 16384 || std::string_view(path, length).contains('\0')) return luaL_error(lua, "invalid clipboard source path");
                     payload.file = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
                 }
@@ -764,13 +777,12 @@ static int read_clipboard_formats(lua_State* lua, std::vector<ClipboardFormat>& 
                     return luaL_error(lua, "clipboard file must be readable, regular and at most 256 MiB");
                 payload.size = static_cast<std::size_t>(st.st_size);
             } else {
-                field(lua, -2, "data");
                 std::size_t length; const char* data = check_string(lua, -1, &length);
                 if (length > 16 * 1024 * 1024 - memory) return luaL_error(lua, "clipboard representations exceed 16 MiB");
                 payload.data.assign(data, length);
-                memory += payload.data.size(); payload.size = payload.data.size(); lua_pop(lua, 1);
+                memory += length; payload.size = length;
             }
-            lua_pop(lua, 2);
+            lua_pop(lua, 4);
         }
         return 0;
     }, 0, 0, 1);
@@ -847,14 +859,18 @@ static int clipboard_snapshot(lua_State* lua) {
         std::uint32_t id;
         bool background, primary;
         std::array<std::uint64_t, 2> revisions;
+        std::array<bool, 2> sensitive;
         std::array<std::vector<std::string>, 2> types;
     };
     std::vector<Record> seats;
     for (auto& seat : gui.seats) {
-        Record record{seat->id, seat->control != nullptr, seat->primary_available, {}, {}};
+        Record record{seat->id, seat->control != nullptr, seat->primary_available, {}, {}, {}};
         for (bool primary : {false, true}) {
             record.revisions[primary] = seat->selections[primary].revision;
-            if (const auto* offer = selection_offer(*seat, primary)) record.types[primary] = offer->types;
+            if (const auto* offer = selection_offer(*seat, primary)) {
+                record.types[primary] = offer->types;
+                record.sensitive[primary] = offer->sensitive;
+            }
         }
         seats.push_back(std::move(record));
     }
@@ -868,12 +884,11 @@ static int clipboard_snapshot(lua_State* lua) {
             lua_pushboolean(lua, seat.background); lua_setfield(lua, -2, "background");
             lua_pushboolean(lua, seat.primary); lua_setfield(lua, -2, "primary_available");
             for (const bool primary : {false, true}) {
-                lua_createtable(lua, 0, 2);
+                lua_createtable(lua, 0, 3);
                 identifier(lua, seat.revisions[primary]); lua_setfield(lua, -2, "revision");
                 push_strings(lua, seat.types[primary]);
                 lua_setfield(lua, -2, "types");
-                lua_pushboolean(lua, std::ranges::contains(seat.types[primary], "x-kde-passwordManagerHint") ||
-                    std::ranges::contains(seat.types[primary], "application/x-keepassxc"));
+                lua_pushboolean(lua, seat.sensitive[primary]);
                 lua_setfield(lua, -2, "sensitive");
                 lua_setfield(lua, -2, primary ? "primary" : "clipboard");
             }
@@ -889,6 +904,7 @@ static int on_clipboard(lua_State* lua) {
     if (!lua_isnil(lua, 1) && !gui.data_control) throw std::runtime_error("background clipboard observation is unavailable");
     auto& clipboard = gui.clipboard;
     clipboard.pending = replace_callback(lua, 1, clipboard.callback, gui.owner.closing);
+    if (!clipboard.pending) return 0;
     clipboard.active = true;
     for (auto& seat : gui.seats) attach_seat_services(*seat);
     return 0;
@@ -960,11 +976,19 @@ void Clipboard::close(lua_State* lua) {
     unref(lua, callback);
 }
 
+static int text_cursor(const Element& element, int index, int trailing) {
+    index = std::clamp(index, 0, layout_index(element, static_cast<int>(element.text.size())));
+    const auto* point = element.password ?
+        g_utf8_offset_to_pointer(element.text.c_str(), index / static_cast<int>(element.mask.size())) : element.text.c_str() + index;
+    while (trailing-- > 0 && *point) point = g_utf8_next_char(point);
+    return static_cast<int>(point - element.text.c_str());
+}
+
 static void position_input_cursor(Surface& surface, Element& element, double x, double y, bool select) {
     const int target = static_cast<int>(&element - surface.elements.data());
     if (!element.preedit.empty()) {
-        element.preedit.clear();
-        invalidate_element(surface, target, shaping_changed); layout(surface);
+        set_selection(surface, target, element.anchor, element.cursor);
+        layout(surface);
     }
     int index = 0, trailing = 0;
     const auto units = [](double value) {
@@ -974,13 +998,8 @@ static void position_input_cursor(Surface& surface, Element& element, double x, 
     pango_layout_xy_to_index(element.layout,
         units(x - element.box.x - element.padding + (element.wrap ? 0 : element.scroll)),
         units(y - element.box.y - element.padding + (element.wrap ? element.scroll : 0)), &index, &trailing);
-    index = std::clamp(index, 0, layout_index(element, static_cast<int>(element.text.size())));
-    const auto* point = element.password ?
-        g_utf8_offset_to_pointer(element.text.c_str(), index / static_cast<int>(element.mask.size())) : element.text.c_str() + index;
-    while (trailing-- > 0 && *point) point = g_utf8_next_char(point);
-    element.cursor = static_cast<int>(point - element.text.c_str());
-    if (!select) element.anchor = element.cursor;
-    ++element.edit_revision; invalidate_element(surface, target);
+    const int cursor = text_cursor(element, index, trailing);
+    set_selection(surface, target, select ? element.anchor : cursor, cursor);
 }
 
 bool change_range(Surface& surface, int index, double value) {
@@ -1077,8 +1096,8 @@ int process_input(Surface& s, Input& event) {
                         (element.horizontal ? event.x - thumb.x : event.y - thumb.y) / length : 0.5;
                 }
             }
-            s.pressed = target; s.press_seat = event.seat; s.press_touch = event.touch;
-            focus(s, target); s.press_serial = event.serial;
+            focus(s, target);
+            s.pressed = target; s.press_seat = event.seat; s.press_touch = event.touch; s.press_serial = event.serial;
             if (target >= 0) {
                 auto& element = s.elements[static_cast<std::size_t>(target)];
                 if (element.kind == Kind::input) position_input_cursor(s, element, event.x, event.y, false);
@@ -1134,33 +1153,34 @@ int process_input(Surface& s, Input& event) {
         if (event.revision != s.revision || event.element != s.focused || element.kind != Kind::input || element.password) return -1;
         auto* seat = find_seat(gui, event.seat);
         if (seat) seat->ime_blocked = event.serial != seat->ime_serial;
-        bool changed = false;
         const int selection_begin = std::min(element.cursor, element.anchor), selection_end = std::max(element.cursor, element.anchor);
-        if (event.before > static_cast<std::uint32_t>(selection_begin) || event.after > element.text.size() - static_cast<std::size_t>(selection_end) ||
-            (event.preedit_set && !valid_text(event.preedit))) return -1;
-        if (event.preedit_set) {
+        if (event.before > static_cast<std::uint32_t>(selection_begin) ||
+            event.after > element.text.size() - static_cast<std::size_t>(selection_end)) return -1;
+        if (!event.preedit.empty()) {
             const auto boundary = [&](int index) { return index == -1 || text_boundary(event.preedit, index); };
-            if (!boundary(event.preedit_cursor) || !boundary(event.preedit_end)) return -1;
+            if (!valid_text(event.preedit) || !boundary(event.preedit_cursor) || !boundary(event.preedit_end)) return -1;
         }
-        const bool replace_selection = event.commit_set ||
-            (event.preedit_set && !event.preedit.empty() && selection_begin != selection_end);
-        if (replace_selection || event.before || event.after) {
+        const bool replace_selection = event.commit_set || (!event.preedit.empty() && selection_begin != selection_end);
+        const bool changed = replace_selection || event.before || event.after;
+        if (changed) {
             const bool backwards = element.cursor < element.anchor;
             const auto insertion = event.commit_set ? std::string_view(event.text) : replace_selection ? std::string_view{} :
                 std::string_view(element.text).substr(static_cast<std::size_t>(selection_begin), static_cast<std::size_t>(selection_end - selection_begin));
             const int start = selection_begin - static_cast<int>(event.before);
-            changed = replace_text(s, element, start, selection_end + static_cast<int>(event.after), insertion);
-            if (!changed) return -1;
+            if (!replace_text(s, element, start, selection_end + static_cast<int>(event.after), insertion)) return -1;
             if (!replace_selection) {
                 element.cursor = backwards ? start : start + static_cast<int>(insertion.size());
                 element.anchor = backwards ? start + static_cast<int>(insertion.size()) : start;
             }
+            if (seat) seat->ime_applied_edit = element.edit_revision;
+        } else if (element.preedit != event.preedit) {
+            invalidate_element(s, s.focused, shaping_changed);
+        } else if (!event.preedit.empty() && (element.preedit_cursor != event.preedit_cursor || element.preedit_end != event.preedit_end)) {
+            invalidate_element(s, s.focused);
         }
-        element.preedit = event.preedit_set ? event.preedit : "";
+        element.preedit = std::move(event.preedit);
         element.preedit_seat = event.seat;
         element.preedit_cursor = event.preedit_cursor; element.preedit_end = event.preedit_end;
-        invalidate_element(s, s.focused, shaping_changed);
-        if (changed && seat) seat->ime_applied_edit = element.edit_revision;
         return changed ? s.focused : -1;
     }
     if (event.type != Input::Type::key) return -1;
@@ -1223,17 +1243,16 @@ int process_input(Surface& s, Input& event) {
         if (event.key == XKB_KEY_Down) ++row;
         row = std::clamp(row, 0, pango_layout_get_line_count(element.layout) - 1);
         auto* line = pango_layout_get_line_readonly(element.layout, row);
-        if (event.key == XKB_KEY_Home) element.cursor = line->start_index;
-        else if (event.key == XKB_KEY_End) element.cursor = line->start_index + line->length;
+        int cursor;
+        if (event.key == XKB_KEY_Home) cursor = line->start_index;
+        else if (event.key == XKB_KEY_End) cursor = line->start_index + line->length;
         else {
-            int trailing;
-            pango_layout_line_x_to_index(line, x, &element.cursor, &trailing);
-            const auto* point = element.text.c_str() + element.cursor;
-            while (trailing-- > 0 && *point) point = g_utf8_next_char(point);
-            element.cursor = static_cast<int>(point - element.text.c_str());
+            int index, trailing;
+            pango_layout_line_x_to_index(line, x, &index, &trailing);
+            cursor = text_cursor(element, index, trailing);
         }
-        if (!event.shift) element.anchor = element.cursor;
-        ++element.edit_revision; invalidate_element(s, s.focused); return -1;
+        set_selection(s, s.focused, event.shift ? element.anchor : cursor, cursor);
+        return -1;
     }
     if (event.key == XKB_KEY_BackSpace || event.key == XKB_KEY_Delete) {
         const int start = begin != end ? begin : event.key == XKB_KEY_BackSpace ? adjacent_cursor(element, begin, -1) : begin;
@@ -1241,19 +1260,17 @@ int process_input(Surface& s, Input& event) {
         return start != finish && replace_text(s, element, start, finish, "") ? s.focused : -1;
     }
     if (event.key == XKB_KEY_Left || event.key == XKB_KEY_Right || event.key == XKB_KEY_Home || event.key == XKB_KEY_End) {
-        if (event.key == XKB_KEY_Home) element.cursor = 0;
-        else if (event.key == XKB_KEY_End) element.cursor = static_cast<int>(element.text.size());
-        else if (element.password) element.cursor = adjacent_cursor(element, element.cursor, event.key == XKB_KEY_Left ? -1 : 1);
+        int cursor;
+        if (event.key == XKB_KEY_Home) cursor = 0;
+        else if (event.key == XKB_KEY_End) cursor = static_cast<int>(element.text.size());
+        else if (element.password) cursor = adjacent_cursor(element, element.cursor, event.key == XKB_KEY_Left ? -1 : 1);
         else {
             int position = 0, trailing = 0;
             pango_layout_move_cursor_visually(element.layout, true, element.cursor, 0, event.key == XKB_KEY_Left ? -1 : 1, &position, &trailing);
-            position = std::clamp(position, 0, static_cast<int>(element.text.size()));
-            const char* point = element.text.c_str() + position;
-            while (trailing-- > 0 && *point) point = g_utf8_next_char(point);
-            element.cursor = static_cast<int>(point - element.text.c_str());
+            cursor = text_cursor(element, position, trailing);
         }
-        if (!event.shift) element.anchor = element.cursor;
-        ++element.edit_revision; invalidate_element(s, s.focused); return -1;
+        set_selection(s, s.focused, event.shift ? element.anchor : cursor, cursor);
+        return -1;
     }
     return !event.text.empty() && replace_text(s, element, begin, end, event.text) ? s.focused : -1;
 }

@@ -230,7 +230,7 @@ int bus_open(lua_State* lua) {
     lua_pushvalue(lua, 1);
     const int parsed = protected_call(lua, [&](lua_State* lua) {
         static const char* choices[] = {"session", "system", nullptr};
-        system = enum_field(lua, 2, "bus", nullptr, choices) == 1;
+        system = enum_field(lua, 2, "bus", choices) == 1;
         text_field(lua, 2, "address", address);
         return 0;
     }, 0, 0, 1);
@@ -269,12 +269,27 @@ int bus_subscribe(lua_State* lua) {
 
 int bus_cancel(lua_State* lua) {
     auto& bus = bus_handle(lua);
-    return operation_result(lua, bus.connection.cancel(check_uint64(lua, 2, 1)));
+    const auto id = check_uint64(lua, 2, 1);
+    if (std::erase_if(bus.events, [id](const auto& event) {
+        return event.kind == dbus::EventKind::reply && event.id == id;
+    })) {
+        ++bus.generation;
+        return operation_result(lua, {});
+    }
+    return operation_result(lua, bus.connection.cancel(id));
 }
 
 int bus_unsubscribe(lua_State* lua) {
     auto& bus = bus_handle(lua);
-    return operation_result(lua, bus.connection.unsubscribe(check_uint64(lua, 2, 1)));
+    const auto id = check_uint64(lua, 2, 1);
+    const auto result = bus.connection.unsubscribe(id);
+    if (result) {
+        ++bus.generation;
+        std::erase_if(bus.events, [id](const auto& event) {
+            return event.kind == dbus::EventKind::signal && event.id == id;
+        });
+    }
+    return operation_result(lua, result);
 }
 
 int bus_export(lua_State* lua) {
@@ -437,16 +452,22 @@ int bus_close(lua_State* lua) {
 
 void BusBinding::retain(dbus::Update update) {
     status_pending |= update.status_changed;
+    if (!update.events.empty()) try {
+        for (const auto& retired : update.events) if (retired.kind == dbus::EventKind::retired)
+            std::erase_if(events, [&](const auto& event) { return event.kind == dbus::EventKind::method && event.id == retired.id; });
+        std::size_t bytes = 0, descriptors = 0;
+        for (const auto& event : events) dbus::count_resources(event, bytes, descriptors);
+        for (auto& event : update.events) {
+            if (events.size() == 256) throw std::length_error("D-Bus event queue exceeds 256 entries");
+            dbus::count_resources(event, bytes, descriptors);
+            events.push_back(std::move(event));
+        }
+    } catch (const std::length_error& error) {
+        connection.fail(error.what());
+        status_pending = true;
+    }
     if (connection.status().phase == dbus::Phase::failed)
         std::erase_if(events, [](const auto& event) { return event.kind == dbus::EventKind::method; });
-    if (update.events.empty()) return;
-    for (const auto& retired : update.events) if (retired.kind == dbus::EventKind::retired)
-        std::erase_if(events, [&](const auto& event) { return event.kind == dbus::EventKind::method && event.id == retired.id; });
-    if (update.events.size() > 256 - events.size()) throw std::length_error("D-Bus event queue exceeds 256 entries");
-    std::size_t bytes = 0, descriptors = 0;
-    for (const auto& event : events) dbus::count_resources(event, bytes, descriptors);
-    for (const auto& event : update.events) dbus::count_resources(event, bytes, descriptors);
-    for (auto& event : update.events) events.push_back(std::move(event));
 }
 
 void push_bus_event(lua_State* lua, const dbus::Event& event) {
@@ -503,7 +524,7 @@ void register_dbus(lua_State* lua) {
     lua_pushcfunction(lua, guarded<bus_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks D-Bus connection"); lua_setfield(lua, -2, "__metatable");
     lua_pop(lua, 1);
-    lua_pushcfunction(lua, guarded<bus_open>); lua_setfield(lua, -2, "dbus");
+    lua_pushcfunction(lua, operation_call<bus_open>); lua_setfield(lua, -2, "dbus");
 }
 
 }

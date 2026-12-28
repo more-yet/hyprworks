@@ -5,7 +5,9 @@
 namespace hyprworks::power_profiles {
 namespace {
 
+using dbus::attempt;
 using dbus::Body;
+using dbus::require;
 using dbus::Value;
 using namespace std::chrono_literals;
 constexpr char name[] = "org.freedesktop.UPower.PowerProfiles";
@@ -13,16 +15,6 @@ constexpr char path[] = "/org/freedesktop/UPower/PowerProfiles";
 constexpr char properties[] = "org.freedesktop.DBus.Properties";
 constexpr std::size_t operation_limit = 16;
 
-template<class T> T require(std::expected<T, std::string> result) {
-    if (!result) throw std::runtime_error(result.error());
-    if constexpr (!std::is_void_v<T>) return std::move(*result);
-}
-template<class F> auto attempt(F operation) -> std::expected<std::invoke_result_t<F>, std::string> {
-    try {
-        if constexpr (std::is_void_v<std::invoke_result_t<F>>) { operation(); return {}; }
-        else return operation();
-    } catch (const std::exception& error) { return std::unexpected(error.what()); }
-}
 Value text(std::string value) { return {"s", std::move(value)}; }
 const Body& items(const Value& value) { return std::get<Body>(value.data); }
 const std::string& string(const Value& value) { return std::get<std::string>(value.data); }
@@ -49,14 +41,6 @@ std::string text_field(const Value& fields, std::string_view key) {
     if (string(*value).size() > 4096) throw std::runtime_error("power profiles text exceeds limit");
     return string(*value);
 }
-bool transient(std::string_view error) {
-    return error == "org.freedesktop.DBus.Error.NoReply" || error == "org.freedesktop.DBus.Error.Timeout" ||
-        error == "org.freedesktop.DBus.Error.Failed" || error == "org.freedesktop.DBus.Error.LimitsExceeded";
-}
-bool uncertain(std::string_view error) {
-    return error == "org.freedesktop.DBus.Error.NoReply" || error == "org.freedesktop.DBus.Error.Timeout" ||
-        error == "org.freedesktop.DBus.Error.Disconnected";
-}
 
 }
 
@@ -75,7 +59,7 @@ struct Connection::State {
     std::optional<Clock::time_point> refresh_at;
     bool changed = false;
 
-    State() { actions.reserve(operation_limit); results.reserve(operation_limit); }
+    State() { actions.reserve(operation_limit); }
     void lookup_owner() {
         lookup = require(bus.call({"org.freedesktop.DBus", "/org/freedesktop/DBus",
             "org.freedesktop.DBus", "GetNameOwner", {text(name)}}));
@@ -122,7 +106,7 @@ struct Connection::State {
             lookup = 0;
             if (event.error.empty()) { signature(event.arguments, "s"); reset(string(event.arguments[0])); }
             else if (event.error_name == "org.freedesktop.DBus.Error.NameHasNoOwner") reset({});
-            else fail_read(event.error, transient(event.error_name));
+            else fail_read(event.error, dbus::transient_error(event.error_name));
             return;
         }
         if (event.id == read) {
@@ -132,7 +116,7 @@ struct Connection::State {
                     if (!refresh_at) refresh_at = Clock::now() + 25ms;
                     return;
                 }
-                if (!event.error.empty()) { fail_read(event.error, transient(event.error_name)); return; }
+                if (!event.error.empty()) { fail_read(event.error, dbus::transient_error(event.error_name)); return; }
                 signature(event.arguments, "a{sv}");
                 const auto& props = event.arguments[0];
                 Snapshot next;
@@ -154,7 +138,7 @@ struct Connection::State {
         if (found == actions.end()) return;
         const auto i = static_cast<std::size_t>(found - actions.begin());
         if (!event.error.empty()) {
-            const bool unknown = uncertain(event.error_name);
+            const bool unknown = dbus::uncertain_outcome(event.error_name);
             finish(i, unknown ? ActionOutcome::failed : ActionOutcome::rejected, unknown, event.error);
             return;
         }
@@ -201,7 +185,7 @@ std::expected<void, std::string> Connection::start(const Options& options) {
         state.results.reserve(operation_limit);
         require(state.bus.start(true, options.address)); state.status = state.bus.status();
         require(state.bus.subscribe("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.UPower.PowerProfiles'"));
-        require(state.bus.subscribe("type='signal',sender='org.freedesktop.UPower.PowerProfiles'"));
+        require(state.bus.subscribe("type='signal',sender='org.freedesktop.UPower.PowerProfiles',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.UPower.PowerProfiles'"));
         state.lookup_owner(); state.changed = true;
     });
     if (!started) { stop(); state.status = {dbus::Phase::failed, started.error()}; }
@@ -245,7 +229,8 @@ Update Connection::dispatch(const WaitSet& ready) {
         for (std::size_t i = completed; i < results.size(); ++i) {
             results[i].outcome = ActionOutcome::failed; results[i].error = error.what();
         }
-        state.results = std::move(results); state.status = {dbus::Phase::failed, error.what()};
+        state.status = {dbus::Phase::failed, error.what()};
+        return {true, revision != 0, std::move(results)};
     }
     decltype(state.results) results;
     if (!state.results.empty()) {

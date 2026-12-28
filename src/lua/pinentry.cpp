@@ -54,7 +54,7 @@ int request(lua_State* lua) {
 int respond(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
     static const char* decisions[]{"accept", "reject", "cancel", nullptr};
-    const auto decision = static_cast<pinentry::Decision>(check_option(lua, 3, nullptr, decisions));
+    const auto decision = static_cast<pinentry::Decision>(check_option(lua, 3, decisions));
     const auto secret = lua_isnoneornil(lua, 4) ? std::string_view{} : check_view(lua, 4);
     std::optional<std::string_view> repeated;
     if (!lua_isnoneornil(lua, 5)) repeated = check_view(lua, 5);

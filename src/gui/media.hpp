@@ -51,7 +51,7 @@ struct MediaJob {
         std::array<std::string, 2> sources = {});
     ~MediaJob();
     bool submit(std::shared_ptr<Image> image);
-    void finish();
+    void finish(std::string warning = {});
     void cancel();
 };
 
@@ -59,7 +59,6 @@ struct MediaFileBinding {
     Gui& gui;
     MediaJob job;
     std::unique_ptr<Capture> capture;
-    std::array<int, 4> crop{};
     int handle = LUA_NOREF, callback = LUA_NOREF;
     std::uint64_t generation = 0, dropped = 0;
     std::string error;

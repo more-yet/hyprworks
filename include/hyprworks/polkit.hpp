@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -63,7 +64,7 @@ public:
     std::expected<void, std::string> start(const Options& options = {}, const std::string& address = {});
     void stop() noexcept;
     WaitSet prepare_wait();
-    Update dispatch(const WaitSet& ready);
+    Update dispatch(const WaitSet& ready, std::size_t retained = 0);
     std::expected<void, std::string> authenticate(std::uint64_t id, std::uint32_t uid);
     std::expected<void, std::string> respond(std::uint64_t id, std::uint64_t prompt, std::string_view response);
     std::expected<void, std::string> cancel(std::uint64_t id);

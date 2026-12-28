@@ -197,7 +197,7 @@ WaitSet ShortcutConnection::prepare_wait() {
     return wait;
 }
 
-Update ShortcutConnection::dispatch(const WaitSet& ready) {
+Update ShortcutConnection::dispatch(const WaitSet& ready, std::size_t retained) {
     auto& state = *state_;
     if (ready.generation != state.generation || ready.fd.fd != (state.display && state.owns_display ? wl_display_get_fd(state.display) : -1))
         return {};
@@ -211,6 +211,7 @@ Update ShortcutConnection::dispatch(const WaitSet& ready) {
         if (state.display && (ready.fd.revents & POLLNVAL)) state.fail("invalid shortcut display descriptor");
     }
     if (state.callback_error) state.fail(state.callback_error);
+    else if (retained > 256 - state.events.size()) state.fail("shortcut event limit exceeded");
     Update update{std::exchange(state.pending_status, false), {}};
     if (state.status.phase == Phase::ready) update.events = std::exchange(state.events, {});
     return update;

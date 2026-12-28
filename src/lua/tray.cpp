@@ -37,21 +37,23 @@ int tray_open(lua_State* lua) {
     return retain_handle(lua, *state.tray, tray_metatable);
 }
 
+dbusmenu::Target menu_target(lua_State* lua, int index) {
+    luaL_checktype(lua, index, LUA_TTABLE);
+    field(lua, index, "owner");
+    const auto owner = check_view(lua, -1);
+    field(lua, index, "path");
+    const auto path = check_view(lua, -1);
+    luaL_argcheck(lua, owner.size() <= 255 && path.size() <= 16384, index, "invalid menu target");
+    return {std::string(owner), std::string(path)};
+}
+
 int menu_open(lua_State* lua) {
     auto& state = invocation(lua);
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    luaL_checktype(lua, 1, LUA_TTABLE);
-    field(lua, 1, "owner");
-    std::size_t owner_length, path_length;
-    const char* owner = check_string(lua, -1, &owner_length);
-    field(lua, 1, "path");
-    const char* path = check_string(lua, -1, &path_length);
-    luaL_argcheck(lua, owner_length <= 255 && path_length <= 16384, 1, "invalid menu target");
+    const auto target = menu_target(lua, 1);
     auto& slot = vacant_slot(state.menus);
     auto created = std::make_shared<MenuBinding>();
-    const dbusmenu::Target target{std::string(owner, owner_length), std::string(path, path_length)};
-    auto& binding = *created;
-    const auto started = binding.connection.start(target); binding.status_pending = !started;
+    created->status_pending = !created->connection.start(target);
     return open_active(lua, slot, created, menu_metatable);
 }
 
@@ -163,26 +165,12 @@ int tray_restart(lua_State* lua) {
 
 int menu_restart(lua_State* lua) {
     auto& binding = menu_handle(lua, true);
-    dbusmenu::Target target = binding.connection.target();
+    if (!binding.activations.empty()) throw std::runtime_error("menu activations await delivery");
     const auto generation = binding.generation;
-    if (!lua_isnoneornil(lua, 2)) {
-        lua_pushvalue(lua, 2);
-        if (protected_call(lua, [&](lua_State* lua) {
-            luaL_checktype(lua, 2, LUA_TTABLE);
-            for (const auto& [name, value] : {std::pair{"owner", &target.owner}, {"path", &target.path}}) {
-                field(lua, 2, name);
-                std::size_t size; const char* text = check_string(lua, -1, &size);
-                luaL_argcheck(lua, size <= 16384, 2, "menu target exceeds 16 KiB");
-                value->assign(text, size); lua_pop(lua, 1);
-            }
-            return 0;
-        }, 0, 0, 1) < 0) return -1;
-    }
+    const auto target = lua_isnoneornil(lua, 2) ? binding.connection.target() : menu_target(lua, 2);
     if (generation != binding.generation) throw std::runtime_error("menu changed while parsing target");
     if (resume_handle(lua, invocation(lua).menus, binding) < 0) return -1;
-    const auto result = restart_observer(binding, target);
-    if (binding.generation != generation) binding.activations.clear();
-    return operation_result(lua, result);
+    return operation_result(lua, restart_observer(binding, target));
 }
 
 int tray_close(lua_State* lua) {
@@ -212,7 +200,7 @@ int item_action(lua_State* lua, Submit submit) {
 
 int tray_action(lua_State* lua) {
     static const char* actions[] = {"activate", "secondary_activate", "context_menu", nullptr};
-    const auto action = check_option(lua, 3, nullptr, actions);
+    const auto action = check_option(lua, 3, actions);
     const auto x = check_integer(lua, 4), y = check_integer(lua, 5);
     luaL_argcheck(lua, x >= INT32_MIN && x <= INT32_MAX, 4, "x exceeds int32");
     luaL_argcheck(lua, y >= INT32_MIN && y <= INT32_MAX, 5, "y exceeds int32");
@@ -224,7 +212,7 @@ int tray_action(lua_State* lua) {
 int tray_scroll(lua_State* lua) {
     const auto delta = check_integer(lua, 3);
     static const char* directions[] = {"vertical", "horizontal", nullptr};
-    const bool horizontal = check_option(lua, 4, nullptr, directions) == 1;
+    const bool horizontal = check_option(lua, 4, directions) == 1;
     luaL_argcheck(lua, delta >= INT32_MIN && delta <= INT32_MAX, 3, "delta exceeds int32");
     return item_action(lua, [&](auto& connection, const auto& key) {
         return connection.scroll(key, static_cast<std::int32_t>(delta), horizontal);
@@ -285,7 +273,7 @@ void register_tray(lua_State* lua) {
         {"on_status", guarded<observe_status<menu_handle>>}, {"on_change", guarded<observe_change<menu_handle>>},
         {"on_result", guarded<observe_result<menu_handle>>},
         {"on_activation", guarded<menu_on_activation>}, {"refresh", guarded<menu_refresh>},
-        {"restart", guarded<menu_restart>}, {"close", guarded<menu_close>},
+        {"restart", operation_call<menu_restart>}, {"close", guarded<menu_close>},
         {"about_to_show", guarded<menu_about_to_show>}, {"event", guarded<menu_event>}, {nullptr, nullptr}
     };
     luaL_newmetatable(lua, tray_metatable); userdata_methods(lua, tray_methods);
@@ -296,7 +284,7 @@ void register_tray(lua_State* lua) {
     lua_pushcfunction(lua, guarded<menu_close>); lua_setfield(lua, -2, "__close");
     lua_pushliteral(lua, "hyprworks protocol connection"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<tray_open>); lua_setfield(lua, -2, "tray");
-    lua_pushcfunction(lua, guarded<menu_open>); lua_setfield(lua, -2, "dbusmenu");
+    lua_pushcfunction(lua, operation_call<menu_open>); lua_setfield(lua, -2, "dbusmenu");
 }
 
 }

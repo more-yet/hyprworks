@@ -26,6 +26,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr char media_type[] = "hyprworks.media";
 constexpr char load_type[] = "hyprworks.image_load";
+constexpr char source_disconnected[] = "recording source disconnected";
 constexpr std::uint64_t png_limit = 128 * 1024 * 1024, video_limit = UINT64_C(8) * 1024 * 1024 * 1024;
 
 struct Output {
@@ -240,7 +241,7 @@ void record(MediaJob& job, int fps, const std::array<std::string, 2>& sources) {
         }
         if (video.audio && !disconnected && !video.mix->collect()) {
             disconnected = true;
-            job.finish();
+            job.finish(source_disconnected);
         }
         if (last) break;
         if (video.audio && !disconnected) {
@@ -254,7 +255,6 @@ void record(MediaJob& job, int fps, const std::array<std::string, 2>& sources) {
         latest.timestamp = finish_timestamp; video.append(latest);
     }
     video.finish();
-    if (disconnected) job.warning = "recording source disconnected";
 }
 
 const std::shared_ptr<Image>& checked_image(lua_State* lua, int index) {
@@ -305,15 +305,18 @@ int media_status(lua_State* lua) {
     const auto& binding = media_handle(lua);
     const auto& job = binding->job;
     const auto done = job.done.load(std::memory_order_acquire);
+    const auto& error = binding->error.empty() ? job.error : binding->error;
     lua_createtable(lua, 0, 6);
-    string_field(lua, "phase", binding->closed ? "closed" : done ? (job.error.empty() && binding->error.empty() ? "completed" : "failed") :
+    string_field(lua, "phase", binding->closed ? "closed" : done ? (error.empty() ? "completed" : "failed") :
         job.finishing || job.cancelled ? "finishing" : "running");
     string_field(lua, "path", job.path);
     identifier(lua, job.bytes.load()); lua_setfield(lua, -2, "bytes");
     identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");
     identifier(lua, binding->dropped); lua_setfield(lua, -2, "dropped");
-    if (done) string_field(lua, "error", binding->error.empty() ? job.error : binding->error);
-    if (done && binding->error.empty() && !job.warning.empty()) string_field(lua, "warning", job.warning);
+    if (done) {
+        string_field(lua, "error", error);
+        if (error.empty() && !job.warning.empty()) string_field(lua, "warning", job.warning);
+    }
     return 1;
 }
 
@@ -429,7 +432,7 @@ int recording_open(lua_State* lua) {
     const auto fps = static_cast<int>(integer_field(lua, 1, "max_fps", 30, 1, 60));
     std::string path, window, output;
     std::array<std::string, 2> sources;
-    std::array<int, 4> crop{};
+    std::optional<Capture::Crop> crop;
     lua_pushvalue(lua, 1);
     if (protected_call(lua, [&](lua_State* lua) {
         text_field(lua, 2, "path", path, 4096);
@@ -439,7 +442,7 @@ int recording_open(lua_State* lua) {
         field(lua, 2, "crop");
         if (!lua_isnil(lua, -1)) {
             luaL_checktype(lua, -1, LUA_TTABLE);
-            crop = {static_cast<int>(integer_field(lua, -1, "x", 0, 0, 8192)),
+            crop = Capture::Crop{static_cast<int>(integer_field(lua, -1, "x", 0, 0, 8192)),
                 static_cast<int>(integer_field(lua, -1, "y", 0, 0, 8192)),
                 static_cast<int>(integer_field(lua, -1, "width", std::nullopt, 1, 8192)),
                 static_cast<int>(integer_field(lua, -1, "height", std::nullopt, 1, 8192))};
@@ -447,7 +450,7 @@ int recording_open(lua_State* lua) {
         return 0;
     }, 0, 0, 1) < 0) return -1;
     const bool video = !window.empty() || !output.empty();
-    if (path.empty() || (!output.empty() && !window.empty()) || (!video && (crop[2] || (sources[0].empty() && sources[1].empty()))))
+    if (path.empty() || (!output.empty() && !window.empty()) || (!video && (crop || (sources[0].empty() && sources[1].empty()))))
         throw std::runtime_error("recording requires a path and valid sources");
     std::uint32_t output_id = 0;
     if (!output.empty()) {
@@ -459,11 +462,11 @@ int recording_open(lua_State* lua) {
     std::unique_ptr<Capture> capture;
     if (video) {
         capture = std::make_unique<Capture>(gui);
+        capture->crop = crop;
         start_capture(*capture, window, output_id, true, fps);
     }
     auto binding = std::make_shared<MediaFileBinding>(gui, MediaJob::Kind::recording, std::move(path), video ? fps : 0,
         nullptr, dbus::FileDescriptor{}, std::move(sources));
-    binding->crop = crop;
     binding->capture = std::move(capture);
     return open_active(lua, slot, binding, media_type, &binding->callback);
 }
@@ -531,9 +534,10 @@ bool MediaJob::submit(std::shared_ptr<Image> image) {
     queue.push_back({std::move(image), timestamp, pixels, stride}); changed.notify_one();
     return true;
 }
-void MediaJob::finish() {
+void MediaJob::finish(std::string reason) {
     std::lock_guard lock(mutex);
-    if (finishing) return;
+    if (finishing || done) return;
+    warning = std::move(reason);
     finish_timestamp = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
     finishing = true; changed.notify_one();
 }
@@ -575,12 +579,12 @@ int dispatch_media(Gui& gui) {
         if (job.finishing) binding->capture.reset();
         if (binding->capture) {
             try {
-                if (auto image = advance_capture(*binding->capture)) {
-                    const auto [x, y, width, height] = binding->crop;
-                    if (width) image = image->crop(x, y, width, height);
-                    if (!job.submit(std::move(image))) ++binding->dropped;
-                }
-                if (binding->capture->error) throw std::runtime_error(binding->capture->error);
+                auto image = advance_capture(*binding->capture);
+                if (image && !job.submit(std::move(image))) ++binding->dropped;
+                if (binding->capture->unavailable) {
+                    binding->capture.reset();
+                    job.finish(source_disconnected);
+                } else if (binding->capture->error) throw std::runtime_error(binding->capture->error);
             } catch (const std::exception& error) {
                 binding->error = error.what(); binding->capture.reset(); job.cancel();
             }
@@ -590,11 +594,12 @@ int dispatch_media(Gui& gui) {
         slot.reset();
         binding->capture.reset();
         if (dispatch_callback(gui.owner.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
+            const auto& error = binding->error.empty() ? job.error : binding->error;
             lua_createtable(lua, 0, 6);
             string_field(lua, "path", job.path);
-            string_field(lua, "error", binding->error.empty() ? job.error : binding->error);
-            if (binding->error.empty() && !job.warning.empty()) string_field(lua, "warning", job.warning);
-            lua_pushboolean(lua, job.error.empty() && binding->error.empty()); lua_setfield(lua, -2, "success");
+            string_field(lua, "error", error);
+            if (error.empty() && !job.warning.empty()) string_field(lua, "warning", job.warning);
+            lua_pushboolean(lua, error.empty()); lua_setfield(lua, -2, "success");
             identifier(lua, job.bytes.load()); lua_setfield(lua, -2, "bytes");
             identifier(lua, job.frames.load()); lua_setfield(lua, -2, "frames");
             if (job.encoded.get() >= 0) { push_descriptor(lua, job.encoded); lua_setfield(lua, -2, "fd"); }
@@ -654,7 +659,7 @@ void register_media(lua_State* lua) {
     lua_pushcfunction(lua, guarded<image_load_close>); lua_setfield(lua, -2, "__close");
     lua_pushcfunction(lua, release_userdata<ImageLoadBinding>); lua_setfield(lua, -2, "__gc");
     lua_pushliteral(lua, "hyprworks image load"); lua_setfield(lua, -2, "__metatable"); lua_pop(lua, 1);
-    lua_pushcfunction(lua, guarded<image_load>); lua_setfield(lua, -2, "load_image");
+    lua_pushcfunction(lua, operation_call<image_load>); lua_setfield(lua, -2, "load_image");
     luaL_newmetatable(lua, media_type);
     const luaL_Reg methods[] = {{"status", guarded<media_status>}, {"stop", guarded<media_stop>}, {"close", guarded<media_close>}, {nullptr, nullptr}};
     userdata_methods(lua, methods);

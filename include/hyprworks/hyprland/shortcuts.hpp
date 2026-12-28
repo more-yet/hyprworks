@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -61,7 +62,7 @@ public:
                                            std::function<void()> wake);
     void stop() noexcept;
     WaitSet prepare_wait();
-    Update dispatch(const WaitSet& ready);
+    Update dispatch(const WaitSet& ready, std::size_t retained = 0);
     const Status& status() const noexcept;
 
 private:

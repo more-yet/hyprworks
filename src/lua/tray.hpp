@@ -2,7 +2,6 @@
 
 #include "action_observer.hpp"
 #include <vector>
-#include <stdexcept>
 #include <hyprworks/dbusmenu.hpp>
 
 namespace hyprworks::lua {
@@ -16,7 +15,6 @@ struct MenuBinding : ActionObserver<dbusmenu::MenuConnection> {
         return ActionObserver::pending() || (on_activation >= 0 && !activations.empty());
     }
     void retain(dbusmenu::Update update) {
-        if (update.activations.size() > 128 - activations.size()) throw std::length_error("menu activation queue exceeds 128 entries");
         activations.append_range(update.activations);
         ActionObserver::retain(std::move(update));
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <map>
@@ -71,9 +72,9 @@ public:
     NotificationServer& operator=(const NotificationServer&) = delete;
     std::expected<void, std::string> start(const Options& options, const std::string& address = {});
     void stop() noexcept;
-    std::expected<void, std::string> close(std::uint32_t id, CloseReason reason);
-    std::expected<void, std::string> invoke(std::uint32_t id, const std::string& action, const std::string& activation_token = {});
-    WaitSet prepare_wait();
+    std::expected<void, std::string> close(std::uint32_t id, CloseReason reason, std::size_t retained = 0);
+    std::expected<void, std::string> invoke(std::uint32_t id, const std::string& action, const std::string& activation_token = {}, std::size_t retained = 0);
+    WaitSet prepare_wait(std::size_t retained = 0);
     Update dispatch(const WaitSet& ready);
     const Status& status() const noexcept;
     const std::vector<Notification>& notifications() const noexcept;

@@ -15,7 +15,7 @@ struct PortalClipboard {
         std::uint32_t serial = 0;
         std::string mime;
         int fd = -1;
-        bool announced = false, delivered = false;
+        bool announced = false;
     };
     Portal& portal;
     std::string session;

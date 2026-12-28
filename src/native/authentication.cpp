@@ -57,7 +57,7 @@ struct Session::State {
     }
     static int conversation(int count, const pam_message** messages, pam_response** output, void* data) noexcept {
         auto& state = *static_cast<State*>(data);
-        if (count < 1 || count > 16) return PAM_CONV_ERR;
+        if (!messages || count < 1 || count > 16) return PAM_CONV_ERR;
         try {
             std::unique_lock lock(state.mutex);
             if (state.cancelled || state.next_prompt == UINT64_MAX) return PAM_CONV_ERR;
@@ -67,8 +67,11 @@ struct Session::State {
                 if (!messages[i] || !messages[i]->msg || strnlen(messages[i]->msg, 4097) > 4096) return PAM_CONV_ERR;
                 MessageKind kind;
                 switch (messages[i]->msg_style) {
-                case PAM_PROMPT_ECHO_OFF: kind = MessageKind::secret; break;
-                case PAM_PROMPT_ECHO_ON: kind = MessageKind::text; break;
+                case PAM_PROMPT_ECHO_OFF:
+                case PAM_PROMPT_ECHO_ON:
+                    if (!output) return PAM_CONV_ERR;
+                    kind = messages[i]->msg_style == PAM_PROMPT_ECHO_OFF ? MessageKind::secret : MessageKind::text;
+                    break;
                 case PAM_TEXT_INFO: kind = MessageKind::information; break;
                 case PAM_ERROR_MSG: kind = MessageKind::error; break;
                 default: return PAM_CONV_ERR;
@@ -80,6 +83,10 @@ struct Session::State {
             state.notify();
             state.changed.wait(lock, [&] { return state.cancelled || !state.responses.empty(); });
             if (state.cancelled) return PAM_CONV_ERR;
+            if (!output) {
+                state.wipe();
+                return PAM_SUCCESS;
+            }
             auto* replies = static_cast<pam_response*>(std::calloc(static_cast<std::size_t>(count), sizeof(pam_response)));
             if (!replies) {
                 state.wipe();

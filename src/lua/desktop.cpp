@@ -29,7 +29,9 @@ int mime_lookup(lua_State* lua) {
         paths[i] = check_view(lua, -1);
     }
     const auto slot = std::ranges::find(state.mime_jobs, nullptr);
-    if (slot == state.mime_jobs.end()) throw std::runtime_error("MIME lookup limit reached (4)");
+    if (slot == state.mime_jobs.end()) {
+        lua_pushnil(lua); lua_pushliteral(lua, "MIME lookup limit reached (4)"); return 2;
+    }
     auto binding = std::make_shared<MimeBinding>(std::span(paths).first(count), state.wake_fd);
     return open_active(lua, *slot, binding, mime_type, &binding->callback);
 }
@@ -101,10 +103,8 @@ int desktop_refresh(lua_State* lua) {
 
 int desktop_restart(lua_State* lua) {
     auto& binding = desktop_handle(lua, true);
-    if (binding.result) return operation_result(lua, std::unexpected(std::string("a desktop launch result awaits delivery")));
-    const auto result = binding.connection.start();
-    binding.closed = false; ++binding.generation;
-    binding.status_pending = true; binding.change_pending = result.has_value();
+    const auto result = restart_observer(binding);
+    if (result) binding.change_pending = true;
     return operation_result(lua, result);
 }
 

@@ -388,7 +388,7 @@ int embedded(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
     auto& state = *static_cast<Accessibility*>(data);
     state.query = sd_bus_slot_unref(state.query);
     try {
-        if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message);
+        if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
         const char *name, *path;
         require(sd_bus_message_read(message, "(so)", &name, &path));
         state.registry = name; state.registry_path = path; state.embedded = true; state.delay = 1;
@@ -421,7 +421,7 @@ int address_reply(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
     auto& state = *static_cast<Accessibility*>(data);
     state.query = sd_bus_slot_unref(state.query);
     try {
-        if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message);
+        if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
         std::size_t bytes = 0;
         state.address = dbus::text(message, 's', bytes);
         dbus::open(state.bus, state.address);

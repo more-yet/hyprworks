@@ -1,6 +1,7 @@
 #include "operation.hpp"
 #include <cerrno>
 #include <stdexcept>
+#include <utility>
 #include <unistd.h>
 
 namespace hyprworks {
@@ -13,14 +14,15 @@ Operation::~Operation() {
 
 void Operation::start(Work work) {
     thread_ = std::thread([this, work = std::move(work)]() mutable {
+        Record result;
         try {
             check();
             work(*this);
-            send({{"kind", "complete"}});
+            result = {{"kind", "complete"}};
         } catch (const std::exception& error) {
             if (!g_cancellable_is_cancelled(cancel_)) {
                 try {
-                    send({{"kind", "error"}, {"error", error.what()}});
+                    result = {{"kind", "error"}, {"error", error.what()}};
                 } catch (...) {
                     cancel();
                 }
@@ -28,7 +30,7 @@ void Operation::start(Work work) {
         }
         {
             std::lock_guard lock(mutex_);
-            done_ = true;
+            result_ = std::move(result);
         }
         notify();
     });
@@ -61,16 +63,16 @@ void Operation::send(Record record) {
 
 bool Operation::pending() {
     std::lock_guard lock(mutex_);
-    return done_ || !events_.empty();
+    return result_ || !events_.empty();
 }
 
-bool Operation::join_if_finished() {
+std::optional<Record> Operation::join_if_finished() {
     {
         std::lock_guard lock(mutex_);
-        if (!done_ || !events_.empty()) return false;
+        if (!result_ || !events_.empty()) return {};
     }
-    if (thread_.joinable()) thread_.join();
-    return true;
+    thread_.join();
+    return std::exchange(result_, {});
 }
 
 bool Operation::take(Record& event) {

@@ -119,7 +119,9 @@ const zwlr_output_power_v1_listener power_listener{
     .mode = [](void* data, zwlr_output_power_v1*, std::uint32_t mode) {
         auto& output = *static_cast<Output*>(data);
         if (mode > 1) { output.gui->error = "invalid output power mode"; return; }
-        output.powered = mode == ZWLR_OUTPUT_POWER_V1_MODE_ON;
+        const bool powered = mode == ZWLR_OUTPUT_POWER_V1_MODE_ON;
+        if (output.powered == powered) return;
+        output.powered = powered;
         output.gui->outputs_pending = true;
     },
     .failed = [](void* data, zwlr_output_power_v1*) {

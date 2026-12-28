@@ -4,7 +4,6 @@
 #include <lua.hpp>
 #include <deque>
 #include <vector>
-#include <stdexcept>
 
 namespace hyprworks::lua {
 
@@ -16,7 +15,6 @@ struct ShortcutBinding {
     bool pending() const { return status_pending || (on_event >= 0 && !events.empty()); }
     void retain(shortcuts::Update update) {
         status_pending |= update.status_changed;
-        if (update.events.size() > 256 - events.size()) throw std::length_error("shortcut event queue exceeds 256 entries");
         for (auto& event : update.events) events.push_back(std::move(event));
     }
     std::string app_id, display;

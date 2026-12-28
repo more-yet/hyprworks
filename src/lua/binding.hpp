@@ -124,10 +124,12 @@ inline lua_Number check_number(lua_State* lua, int index) {
     return lua_tonumber(lua, index);
 }
 
-inline int check_option(lua_State* lua, int index, const char* absent, const char* const* choices) {
-    const auto value = absent && lua_isnoneornil(lua, index) ? std::string_view(absent) : check_view(lua, index);
+inline int check_option(lua_State* lua, int index, const char* const* choices, const char* name = nullptr) {
+    if (name && lua_type(lua, index) != LUA_TSTRING) return luaL_error(lua, "%s must be a string", name);
+    const auto value = check_view(lua, index);
     for (int i = 0; choices[i]; ++i)
         if (value == choices[i]) return i;
+    if (name) return luaL_error(lua, "invalid %s", name);
     return luaL_argerror(lua, index, "invalid option");
 }
 
@@ -168,9 +170,9 @@ inline bool text_field(lua_State* lua, int table, const char* name, std::string&
     return changed;
 }
 
-inline int enum_field(lua_State* lua, int table, const char* name, const char* current, const char* const* choices) {
+inline int enum_field(lua_State* lua, int table, const char* name, const char* const* choices) {
     field(lua, table, name);
-    const int value = check_option(lua, -1, current, choices);
+    const int value = check_option(lua, -1, choices, name);
     lua_pop(lua, 1);
     return value;
 }

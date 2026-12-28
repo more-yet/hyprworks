@@ -65,6 +65,7 @@ public:
     Connection& operator=(const Connection&) = delete;
     std::expected<void, std::string> start(bool system, const std::string& address = {});
     void stop() noexcept;
+    void fail(std::string error);
     std::expected<std::uint64_t, std::string> call(const Call& call);
     std::expected<void, std::string> cancel(std::uint64_t id);
     std::expected<std::uint64_t, std::string> subscribe(const std::string& match);

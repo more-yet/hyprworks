@@ -48,14 +48,12 @@ int notification_open(lua_State* lua) {
             if (!lua_isnil(lua, -1)) options.default_timeout = std::chrono::milliseconds(check_integer(lua, -1));
             lua_pop(lua, 1); return 0;
         }, 0, 0, 1) < 0) return -1;
-        if (!state.notifications) {
-            state.notifications = std::make_unique<NotificationBinding>();
-            auto& binding = *state.notifications;
-            binding.options = std::move(options);
-            const auto started = binding.server.start(binding.options);
-            binding.status_pending = !started;
-        }
-    }
+        if (state.notifications) throw std::runtime_error("notification server opened while parsing options");
+        state.notifications = std::make_unique<NotificationBinding>();
+        auto& binding = *state.notifications;
+        binding.options = std::move(options);
+        binding.status_pending = !binding.server.start(binding.options);
+    } else if (!lua_isnoneornil(lua, 1)) return luaL_error(lua, "notification server already exists; use hw.notifications() to share it");
     return retain_handle(lua, *state.notifications, notification_metatable);
 }
 
@@ -134,14 +132,12 @@ int notification_status(lua_State* lua) {
 int notification_invoke(lua_State* lua) {
     const auto id = check_integer(lua, 2);
     luaL_argcheck(lua, id > 0 && id <= UINT32_MAX, 2, "invalid notification identifier");
-    std::size_t action_length, token_length;
-    const char* action = check_string(lua, 3, &action_length);
-    token_length = 0;
-    const char* token = lua_isnoneornil(lua, 4) ? "" : check_string(lua, 4, &token_length);
-    luaL_argcheck(lua, action_length <= 16384 && token_length <= 16384, 3, "notification action or token exceeds 16 KiB");
+    const auto action = check_view(lua, 3);
+    const auto token = lua_isnoneornil(lua, 4) ? std::string_view{} : check_view(lua, 4);
+    luaL_argcheck(lua, action.size() <= 16384 && token.size() <= 16384, 3, "notification action or token exceeds 16 KiB");
     auto& binding = notification_handle(lua);
-    const auto result = binding.server.invoke(static_cast<std::uint32_t>(id), std::string(action, action_length), std::string(token, token_length));
-    return operation_result(lua, result);
+    return operation_result(lua, binding.server.invoke(static_cast<std::uint32_t>(id),
+        std::string(action), std::string(token), binding.events.size()));
 }
 
 int notification_dismiss(lua_State* lua) {
@@ -150,16 +146,17 @@ int notification_dismiss(lua_State* lua) {
     const auto reason = check_integer(lua, 3);
     luaL_argcheck(lua, reason >= 1 && reason <= 4, 3, "close reason must be 1..4");
     auto& binding = notification_handle(lua);
-    const auto result = binding.server.close(static_cast<std::uint32_t>(id), static_cast<notifications::CloseReason>(reason));
+    const auto result = binding.server.close(static_cast<std::uint32_t>(id), static_cast<notifications::CloseReason>(reason), binding.events.size());
     return operation_result(lua, result);
 }
 
 int notification_restart(lua_State* lua) {
     auto& binding = notification_handle(lua, true);
-    const auto before = binding.server.status();
+    if (!binding.events.empty()) return operation_result(lua, std::unexpected(std::string("notification events await delivery")));
     const auto result = binding.server.start(binding.options);
-    binding.closed = false; binding.status_pending = true;
-    if (result || before != binding.server.status()) { ++binding.generation; binding.events.clear(); }
+    if (result || binding.server.status().phase == notifications::Phase::failed) {
+        binding.closed = false; binding.status_pending = true; ++binding.generation;
+    }
     return operation_result(lua, result);
 }
 
@@ -174,12 +171,14 @@ int notification_close(lua_State* lua) {
 
 void push_notification_event(lua_State* lua, const notifications::Event& event) {
     static const char* kinds[] = {"received", "closed", "action"};
-    lua_createtable(lua, 0, 5);
+    lua_createtable(lua, 0, 3);
     lua_pushstring(lua, kinds[static_cast<unsigned>(event.kind)]); lua_setfield(lua, -2, "kind");
     lua_pushinteger(lua, event.id); lua_setfield(lua, -2, "id");
-    lua_pushinteger(lua, static_cast<unsigned>(event.reason)); lua_setfield(lua, -2, "reason");
-    lua_pushboolean(lua, event.replaced); lua_setfield(lua, -2, "replaced");
-    if (!event.action.empty()) string_field(lua, "action", event.action);
+    if (event.kind == notifications::EventKind::received) {
+        lua_pushboolean(lua, event.replaced); lua_setfield(lua, -2, "replaced");
+    } else if (event.kind == notifications::EventKind::closed) {
+        lua_pushinteger(lua, static_cast<unsigned>(event.reason)); lua_setfield(lua, -2, "reason");
+    } else string_field(lua, "action", event.action);
 }
 
 void register_notifications(lua_State* lua) {

@@ -76,8 +76,9 @@ int shortcut_status(lua_State* lua) {
 
 int shortcut_restart(lua_State* lua) {
     auto& binding = shortcut_handle(lua, true);
+    if (!binding.events.empty()) return operation_result(lua, std::unexpected(std::string("shortcut events await delivery")));
     const auto result = start_shortcuts(invocation(lua));
-    binding.closed = false; ++binding.generation; binding.events.clear(); binding.status_pending = true;
+    binding.closed = false; ++binding.generation; binding.status_pending = true;
     return operation_result(lua, result);
 }
 

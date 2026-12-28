@@ -15,9 +15,7 @@ const ext_session_lock_v1_listener lock_listener{
     },
     .finished = [](void* data, ext_session_lock_v1* native) {
         auto& lock = *static_cast<SessionLock*>(data);
-        lock.authentication.cancel();
-        lock.authorized = false;
-        lock.prompt.reset();
+        lock.cancel_authentication();
         if (lock.phase == SessionLock::Phase::locked) {
             ext_session_lock_v1_unlock_and_destroy(native);
             lock.desired_hint = false;
@@ -55,8 +53,8 @@ int open(lua_State* lua) {
         lock->pam_service = std::move(service);
         const auto login = lock->login.start({.address = {}, .session = std::move(session)});
         if (!login) lock->report_error = login.error();
+        lock->start();
         gui.session_lock = std::move(lock);
-        gui.session_lock->start();
     }
     return retain_handle(lua, *gui.session_lock, metatable);
 }
@@ -119,12 +117,7 @@ int respond(lua_State* lua) {
 }
 
 int cancel(lua_State* lua) {
-    auto& lock = handle(lua);
-    lock.authentication.cancel();
-    if (std::exchange(lock.authorized, false)) lock.pending = true;
-    lock.prompt.reset();
-    if (lock.result)
-        lock.result = std::make_shared<authentication::Result>(authentication::Outcome::cancelled, std::string{});
+    handle(lua).cancel_authentication();
     lua_pushboolean(lua, true);
     return 1;
 }
@@ -145,7 +138,8 @@ int close(lua_State* lua) {
     lock.closed = true;
     ++lock.generation;
     for (auto* callback : {&lock.on_status, &lock.on_surface, &lock.on_prompt, &lock.on_result}) unref(lua, *callback);
-    return 0;
+    lua_pushboolean(lua, true);
+    return 1;
 }
 }
 
@@ -185,6 +179,14 @@ void SessionLock::add_output(Output& output) {
 void SessionLock::retire_surfaces() {
     for (auto& surface : gui.surfaces) if (surface && surface->lock) close_surface(*surface);
     surfaces_pending.clear();
+}
+
+void SessionLock::cancel_authentication() {
+    authentication.cancel();
+    if (std::exchange(authorized, false)) pending = true;
+    prompt.reset();
+    if (result && result->outcome != authentication::Outcome::cancelled)
+        result = std::make_shared<authentication::Result>(authentication::Outcome::cancelled, std::string{});
 }
 
 void SessionLock::unlock() {
@@ -243,35 +245,39 @@ void read_session_lock(SessionLock& lock, const WaitSet& wait) {
                 lock.report_error.clear();
             } else {
                 lock.report_error = result.error.empty() ? "logind locked-state reporting failed" : result.error;
-                lock.desired_hint.reset();
             }
             lock.pending = true;
         }
     }
     const auto snapshot = lock.login.snapshot();
-    if (snapshot && snapshot->owner != lock.report_owner) {
-        lock.report_owner = snapshot->owner;
+    const auto session = snapshot ? snapshot->current : std::nullopt;
+    if (session != lock.report_session) {
+        if (lock.hint_action) (void)lock.login.cancel(std::exchange(lock.hint_action, 0));
+        lock.report_session = session;
+        lock.pending |= lock.reported_hint.has_value() || !lock.report_error.empty();
         lock.reported_hint.reset();
-        lock.pending = true;
+        lock.report_error.clear();
+        if (lock.phase == SessionLock::Phase::locked) lock.desired_hint = true;
+        else lock.desired_hint.reset();
     }
-    if ((snapshot && snapshot->phase == logind::Phase::unavailable) ||
-        lock.login.status().phase == dbus::Phase::failed) {
+    if (!lock.desired_hint) return;
+    if (!snapshot || snapshot->phase == logind::Phase::failed || !session) {
+        if (snapshot && snapshot->phase == logind::Phase::synchronizing) return;
         if (lock.report_error.empty()) {
             lock.report_error = "logind session reporting is unavailable";
             lock.pending = true;
         }
+        return;
     }
-    if (lock.desired_hint && lock.desired_hint != lock.reported_hint && !lock.hint_action &&
-        snapshot && snapshot->phase == logind::Phase::ready) {
-        const auto result = lock.login.set_locked(*lock.desired_hint);
-        if (result) {
-            lock.hint_action = *result;
-            lock.submitted_hint = *lock.desired_hint;
-        } else {
-            lock.report_error = result.error();
-            lock.desired_hint.reset();
-            lock.pending = true;
-        }
+    if (lock.hint_action) (void)lock.login.cancel(std::exchange(lock.hint_action, 0));
+    lock.submitted_hint = *lock.desired_hint;
+    lock.desired_hint.reset();
+    const auto result = lock.login.set_locked(lock.submitted_hint);
+    if (result) {
+        lock.hint_action = *result;
+    } else {
+        lock.report_error = result.error();
+        lock.pending = true;
     }
 }
 
@@ -282,13 +288,16 @@ int dispatch_session_lock(SessionLock& lock) {
         dispatch_callback(lua, lock, lock.on_status, generation, [](lua_State*) { return 0; }) < 0) return -1;
     while (!lock.surfaces_pending.empty() && lock.on_surface >= 0) {
         const auto [surface, output] = lock.surfaces_pending.front();
-        lock.surfaces_pending.erase(lock.surfaces_pending.begin());
-        if (!find_surface(lock.gui, surface)) continue;
-        if (dispatch_callback(lua, lock, lock.on_surface, generation, [&](lua_State* lua) {
+        const auto status = dispatch_callback(lua, lock, lock.on_surface, generation, [&](lua_State* lua) {
             push_handle(lua, {surface, 0, -1}, surface_type);
             lua_pushinteger(lua, output);
             return 2;
-        }) < 0) return -1;
+        }, [&] {
+            if (lock.surfaces_pending.empty()) return false;
+            lock.surfaces_pending.erase(lock.surfaces_pending.begin());
+            return true;
+        });
+        if (status <= 0) return status;
     }
     if (lock.prompt && lock.on_prompt >= 0) {
         const auto prompt = lock.prompt;

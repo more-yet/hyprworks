@@ -187,6 +187,8 @@ const wl_registry_listener registry_listener{
         remove_display_global(gui, name);
         std::erase_if(gui.outputs, [&](auto& output) {
             if (output->id != name) return false;
+            if (gui.session_lock)
+                std::erase_if(gui.session_lock->surfaces_pending, [&](const auto& entry) { return entry.second == name; });
             for (auto& surface : gui.surfaces) if (surface) {
                 if ((surface->layer || surface->lock) && surface->output == name) request_surface_close(*surface, "output_removed");
                 if (std::erase(surface->outputs, name)) surface->configure_pending = true;
@@ -202,7 +204,7 @@ const wl_registry_listener registry_listener{
                 if (surface && surface->popup_grab_seat == name) request_surface_close(*surface, "seat_removed");
             enqueue(*seat, {.type = Input::Type::blur, .surface = seat->keyboard_surface});
             enqueue(*seat, {.type = Input::Type::leave, .surface = seat->pointer_surface});
-            enqueue(*seat, {.type = Input::Type::leave, .surface = seat->touch_surface, .touch = true});
+            cancel_touch(*seat);
             enqueue(*seat, {.type = Input::Type::ime_leave, .surface = seat->ime_surface,
                 .revision = seat->ime_revision, .element = seat->ime_element});
             destroy_seat(*seat); return true;
@@ -440,7 +442,7 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
             wait.include_deadline(Clock::time_point::min());
         if (surface->closed || surface->close_pending || (surface->configured && surface->configure_pending) || surface->grab_pending ||
             (surface->mapped && surface->popup_reposition_pending) ||
-            (surface->dirty && surface->configured && !surface->frame && !surface->waiting_buffer))
+            ((surface->dirty || surface->on_frame >= 0) && surface->frame_ready()))
             wait.include_deadline(Clock::time_point::min());
         for (const int index : surface->image_elements) {
             const auto& element = surface->elements[static_cast<std::size_t>(index)];
@@ -524,15 +526,15 @@ int dispatch_gui(Gui& gui) {
         if (surface->closed) continue;
         if (surface->configured && std::exchange(surface->configure_pending, false) &&
             notify_surface(*surface, surface->on_configure) < 0) return -1;
+        if (surface->on_frame >= 0 && surface->frame_ready() && notify_surface(*surface, surface->on_frame) < 0) return -1;
         if (surface->closed) continue;
         const auto revision = surface->revision;
-        layout(*surface);
         for (std::size_t i = 0; !surface->closed && surface->revision == revision && i < surface->image_elements.size(); ++i) {
             const int index = surface->image_elements[i];
             auto& element = surface->elements[static_cast<std::size_t>(index)];
             if (!element.image) continue;
             if (!element.image->icon.empty()) {
-                const auto pixels = static_cast<int>(std::clamp(std::ceil(element.image->icon_size * surface->scale), 1.0, 4096.0));
+                const auto pixels = static_cast<int>(std::clamp(std::ceil(element.image->icon_size * surface->scale()), 1.0, 4096.0));
                 if (element.image->pixels != pixels) {
                     auto image = std::make_shared<Image>(gui.images);
                     image->icon = element.image->icon; image->theme = element.image->theme; image->pixels = pixels;

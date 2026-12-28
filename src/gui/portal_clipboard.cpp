@@ -13,16 +13,6 @@ namespace {
 void validate_mime(std::string_view mime) {
     if (mime.empty() || mime.size() > 255 || mime.contains('\0')) throw std::runtime_error("invalid clipboard MIME type");
 }
-const ext_data_control_offer_v1_listener offer_listener{
-    .offer = [](void* data, ext_data_control_offer_v1*, const char* mime) {
-        auto& offer = *static_cast<Offer*>(data);
-        protocol(*offer.gui, [&] {
-            validate_mime(mime);
-            if (offer.types.size() >= 64) throw std::runtime_error("clipboard MIME type limit reached");
-            if (!std::ranges::contains(offer.types, mime)) offer.types.emplace_back(mime);
-        });
-    }
-};
 const ext_data_control_device_v1_listener device_listener{
     .data_offer = [](void* data, ext_data_control_device_v1*, ext_data_control_offer_v1* native) {
         auto& clipboard = *static_cast<PortalClipboard*>(data);
@@ -30,7 +20,7 @@ const ext_data_control_device_v1_listener device_listener{
             auto offer = std::make_unique<Offer>();
             offer->control = native; offer->gui = &clipboard.portal.gui;
             if (clipboard.offers.size() >= 8) throw std::runtime_error("clipboard offer limit reached");
-            ext_data_control_offer_v1_add_listener(native, &offer_listener, offer.get());
+            ext_data_control_offer_v1_add_listener(native, &control_offer_listener, offer.get());
             clipboard.offers.push_back(std::move(offer));
         });
     },
@@ -167,13 +157,12 @@ void Portal::clipboard_method(const dbus::Event& event) {
         if (write == clipboard.writes.end() || !write->announced)
             throw std::runtime_error("clipboard transfer is stale");
         if (event.member == "SelectionWrite") {
-            if (write->delivered) throw std::runtime_error("clipboard transfer was already delivered");
+            if (write->fd < 0) throw std::runtime_error("clipboard transfer was already delivered");
             auto descriptor = require(dbus::FileDescriptor::duplicate(write->fd));
             require(bus.reply(event.id, {{"h", std::move(descriptor)}}));
             close(std::exchange(write->fd, -1));
-            write->delivered = true;
         } else {
-            if (std::get<bool>(args[2].data) && !write->delivered) throw std::runtime_error("clipboard transfer has not been delivered");
+            if (std::get<bool>(args[2].data) && write->fd >= 0) throw std::runtime_error("clipboard transfer has not been delivered");
             if (write->fd >= 0) close(write->fd);
             clipboard.writes.erase(write);
             require(bus.reply(event.id, {}));

@@ -2,6 +2,7 @@
 #include <hyprworks/action.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -67,7 +68,7 @@ public:
     std::expected<std::uint64_t, std::string> about_to_show(std::int32_t id);
     std::expected<std::uint64_t, std::string> event(std::int32_t id, const std::string& event, std::uint32_t timestamp);
     WaitSet prepare_wait();
-    Update dispatch(const WaitSet& ready);
+    Update dispatch(const WaitSet& ready, std::size_t retained = 0);
     const Target& target() const noexcept;
     const Status& status() const noexcept;
     std::shared_ptr<const Snapshot> snapshot() const noexcept;

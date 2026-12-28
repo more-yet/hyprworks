@@ -7,12 +7,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <poll.h>
@@ -31,6 +33,31 @@ inline int check(int result) {
 
 inline void require(int result) {
     if (!check(result)) throw std::runtime_error("incomplete D-Bus message");
+}
+
+template<class T> T require(std::expected<T, std::string> result) {
+    if (!result) throw std::runtime_error(result.error());
+    if constexpr (!std::is_void_v<T>) return std::move(*result);
+}
+
+template<class F> auto attempt(F operation) -> std::expected<std::invoke_result_t<F>, std::string> {
+    try {
+        if constexpr (std::is_void_v<std::invoke_result_t<F>>) { operation(); return {}; }
+        else return operation();
+    } catch (const std::exception& error) { return std::unexpected(error.what()); }
+}
+
+inline bool transient_error(std::string_view name) {
+    return name == SD_BUS_ERROR_NO_REPLY || name == SD_BUS_ERROR_TIMEOUT ||
+        name == SD_BUS_ERROR_FAILED || name == SD_BUS_ERROR_LIMITS_EXCEEDED;
+}
+
+inline bool uncertain_outcome(std::string_view name) {
+    return name == SD_BUS_ERROR_NO_REPLY || name == SD_BUS_ERROR_TIMEOUT || name == SD_BUS_ERROR_DISCONNECTED;
+}
+
+inline const char* error_message(const sd_bus_error* error) {
+    return error->message && *error->message ? error->message : error->name;
 }
 
 inline void read_properties(sd_bus_message* message, auto read_value) {
@@ -116,9 +143,8 @@ inline Message method(sd_bus* bus, const char* destination, const char* path, co
 inline ActionResult action_reply(std::uint64_t id, sd_bus_message* reply) {
     const auto* error = sd_bus_message_get_error(reply);
     if (!error) return {id, ActionOutcome::acknowledged, true, {}};
-    const bool uncertain = sd_bus_error_has_name(error, SD_BUS_ERROR_NO_REPLY) ||
-        sd_bus_error_has_name(error, SD_BUS_ERROR_DISCONNECTED) || sd_bus_error_has_name(error, SD_BUS_ERROR_TIMEOUT);
-    return {id, uncertain ? ActionOutcome::failed : ActionOutcome::rejected, uncertain, error->message ? error->message : error->name};
+    const bool uncertain = uncertain_outcome(error->name);
+    return {id, uncertain ? ActionOutcome::failed : ActionOutcome::rejected, uncertain, error_message(error)};
 }
 
 inline void prepare(sd_bus* bus, pollfd& fd, std::optional<Clock::time_point>& deadline) {

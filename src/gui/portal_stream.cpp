@@ -25,13 +25,13 @@ const pw_stream_events stream_events = [] {
     events.version = PW_VERSION_STREAM_EVENTS;
     events.state_changed = [](void* data, pw_stream_state, pw_stream_state state, const char*) {
         auto& stream = *static_cast<PortalStream*>(data);
-        stream.state = state;
         if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) stream.failed = true;
         if (state == PW_STREAM_STATE_PAUSED &&
             (pw_properties_fetch_uint64(pw_stream_get_properties(stream.stream), PW_KEY_OBJECT_SERIAL, &stream.serial) < 0 || !stream.serial))
             stream.failed = true;
-        if (state == PW_STREAM_STATE_STREAMING) stream.next_process = Clock::now();
-        else stream.next_process.reset();
+        stream.capture.paused = state != PW_STREAM_STATE_STREAMING;
+        if (stream.capture.paused) stream.next_process.reset();
+        else stream.next_process = Clock::now();
     };
     events.param_changed = [](void* data, std::uint32_t id, const spa_pod* parameter) {
         if (id != SPA_PARAM_Format || !parameter) return;
@@ -148,7 +148,10 @@ void PortalStream::publish(std::shared_ptr<Image> frame) {
         if (!image)
             result = pw_stream_connect(stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
                 static_cast<pw_stream_flags>(PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_MAP_BUFFERS), params, 1);
-        else result = pw_stream_update_params(stream, params, 1);
+        else {
+            next_process.reset();
+            result = pw_stream_update_params(stream, params, 1);
+        }
         if (result < 0) throw std::runtime_error("PipeWire format negotiation failed");
     }
     image = std::move(frame);
@@ -157,13 +160,12 @@ void PortalStream::publish(std::shared_ptr<Image> frame) {
 bool PortalStream::advance() {
     if (auto frame = advance_capture(capture)) publish(std::move(frame));
     if (capture.error) throw std::runtime_error(capture.error);
-    if (capture.closed) throw std::runtime_error("capture closed");
     if (failed) throw std::runtime_error("PipeWire stream failed");
     if (next_process && Clock::now() >= *next_process) {
         if (pw_stream_trigger_process(stream) < 0) throw std::runtime_error("PipeWire frame submission failed");
-        next_process = Clock::now() + std::chrono::nanoseconds(1000000000 / owner.fps);
+        next_process = Clock::now() + capture.interval;
     }
-    return state >= PW_STREAM_STATE_PAUSED && serial != 0;
+    return serial != 0;
 }
 
 dbus::Value PortalStream::description(bool remote) const {

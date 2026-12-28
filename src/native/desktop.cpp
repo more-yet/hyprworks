@@ -12,7 +12,6 @@
 namespace hyprworks::desktop {
 namespace {
 
-using App = std::unique_ptr<GAppInfo, decltype(&g_object_unref)>;
 using Text = std::unique_ptr<char, decltype(&g_free)>;
 
 struct ContextScope {
@@ -58,7 +57,7 @@ struct DesktopEntries::State {
     std::optional<Clock::time_point> refresh_at;
     std::unique_ptr<Launch> launch;
     std::optional<ActionResult> result;
-    std::uint64_t generation = 0, revision = 0, next_action = 0;
+    std::uint64_t generation = 0, next_action = 0;
 
     ~State() {
         release_monitor();
@@ -76,7 +75,7 @@ struct DesktopEntries::State {
     void scan() {
         const auto free_apps = [](GList* list) { g_list_free_full(list, g_object_unref); };
         const std::unique_ptr<GList, decltype(free_apps)> all(g_app_info_get_all(), free_apps);
-        std::vector<App> next_apps;
+        std::vector<GAppInfo*> apps;
         std::size_t count = 0, bytes = 0;
         for (auto* item = all.get(); item; item = item->next) {
             if (++count > 8192) throw std::runtime_error("desktop entry limit exceeded (8192)");
@@ -84,15 +83,13 @@ struct DesktopEntries::State {
             const auto* id = g_app_info_get_id(app);
             if (!id || !*id) continue;
             if (strnlen(id, 65537) > 65536) throw std::runtime_error("desktop metadata budget exceeded");
-            App retained(G_APP_INFO(g_object_ref(app)), g_object_unref);
-            next_apps.push_back(std::move(retained));
+            apps.push_back(app);
         }
-        std::ranges::sort(next_apps, {}, [](const App& app) { return std::string_view(g_app_info_get_id(app.get())); });
+        std::ranges::sort(apps, {}, [](GAppInfo* app) { return std::string_view(g_app_info_get_id(app)); });
         Snapshot next;
-        next.entries.reserve(next_apps.size());
-        for (const auto& info : next_apps) {
-            auto* app = info.get();
-            Entry entry;
+        next.entries.reserve(apps.size());
+        for (auto* app : apps) {
+            auto& entry = next.entries.emplace_back();
             entry.id = copy_text(g_app_info_get_id(app), bytes);
             entry.name = copy_text(g_app_info_get_display_name(app), bytes);
             entry.comment = copy_text(g_app_info_get_description(app), bytes);
@@ -134,12 +131,10 @@ struct DesktopEntries::State {
                     entry.actions.push_back({action, copy_text(name.get(), bytes)});
                 }
             }
-            next.entries.push_back(std::move(entry));
         }
         if (!snapshot || snapshot->entries != next.entries) {
-            next.revision = revision + 1;
+            next.revision = snapshot ? snapshot->revision + 1 : 1;
             snapshot = std::make_shared<const Snapshot>(std::move(next));
-            ++revision;
             change_pending = true;
         }
         refresh_at.reset();
@@ -254,11 +249,6 @@ Update DesktopEntries::dispatch(const WaitSet& ready) {
         state.fail(error.what());
     }
     return {std::exchange(state.status_pending, false), std::exchange(state.change_pending, false), std::exchange(state.result, {})};
-}
-
-std::expected<std::uint64_t, std::string> DesktopEntries::launch(std::string_view id, std::span<const std::string_view> uris,
-    std::string_view action, std::string_view activation_token) {
-    return launch(id, uris, action, activation_token, {});
 }
 
 std::expected<std::uint64_t, std::string> DesktopEntries::launch(std::string_view id, std::span<const std::string_view> uris,

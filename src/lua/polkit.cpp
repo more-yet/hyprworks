@@ -52,8 +52,11 @@ int status(lua_State* lua) {
 
 int restart(lua_State* lua) {
     auto& binding = handle(lua, true);
+    if (!binding.events.empty()) return operation_result(lua, std::unexpected(std::string("Polkit events await delivery")));
     const auto result = binding.agent.start(binding.options);
-    ++binding.generation; binding.closed = false; binding.events.clear(); binding.status_pending = true;
+    if (result || binding.agent.status().phase == polkit::Phase::failed) {
+        ++binding.generation; binding.closed = false; binding.status_pending = true;
+    }
     return operation_result(lua, result);
 }
 int close(lua_State* lua) {
@@ -86,17 +89,12 @@ int dispatch_polkit(lua_State* lua, PolkitBinding& binding) {
     const auto generation = binding.generation;
     if (std::exchange(binding.status_pending, false) &&
         dispatch_callback(lua, binding, binding.on_status, generation, [](lua_State*) { return 0; }) < 0) return -1;
-    while (!binding.events.empty()) {
-        if (binding.closed || binding.generation != generation || invocation(lua).requests.load(std::memory_order_relaxed)) break;
-        const auto event = binding.events.front();
-        const auto current = [&] {
-            return event.kind == polkit::EventKind::completed || binding.agent.pending(event.id, event.prompt);
-        };
-        if (!current()) {
+    while (binding.on_event >= 0 && !binding.events.empty()) {
+        if (!binding.current(binding.events.front())) {
             binding.events.erase(binding.events.begin());
             continue;
         }
-        if (binding.on_event < 0) break;
+        const auto event = binding.events.front();
         const int status = dispatch_callback(lua, binding, binding.on_event, generation, [&](lua_State* lua) {
             lua_createtable(lua, 0, event.request ? 7 : 5);
             static const char* kinds[] = {"request", "prompt", "info", "error", "completed"};
@@ -132,7 +130,7 @@ int dispatch_polkit(lua_State* lua, PolkitBinding& binding) {
             }
             return 1;
         }, [&] {
-            if (!current()) return false;
+            if (!binding.current(event)) return false;
             binding.events.erase(binding.events.begin());
             return true;
         });

@@ -36,6 +36,7 @@ enum class Phase { stopped, ready, failed };
 struct Status {
     Phase phase = Phase::stopped;
     std::string error;
+    bool operator==(const Status&) const = default;
 };
 struct WaitSet {
     std::vector<pollfd> fds;
@@ -83,9 +84,7 @@ public:
     const Status& status() const noexcept;
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
     std::expected<std::uint64_t, std::string> launch(std::string_view id, std::span<const std::string_view> uris = {},
-        std::string_view action = {}, std::string_view activation_token = {});
-    std::expected<std::uint64_t, std::string> launch(std::string_view id, std::span<const std::string_view> uris,
-        std::string_view action, std::string_view activation_token, std::string_view scope);
+        std::string_view action = {}, std::string_view activation_token = {}, std::string_view scope = {});
     std::expected<void, std::string> cancel(std::uint64_t action);
 private:
     struct State;

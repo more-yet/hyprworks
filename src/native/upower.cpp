@@ -82,8 +82,11 @@ struct PowerConnection::State {
             refresh_at = Clock::now() + std::chrono::milliseconds(16);
     }
 
-    static int signal(sd_bus_message*, void* userdata, sd_bus_error*) noexcept {
-        static_cast<State*>(userdata)->invalidate();
+    static int signal(sd_bus_message* message, void* userdata, sd_bus_error*) noexcept {
+        if (sd_bus_message_is_signal(message, service, "DeviceAdded") ||
+            sd_bus_message_is_signal(message, service, "DeviceRemoved") ||
+            sd_bus_message_is_signal(message, "org.freedesktop.DBus.Properties", "PropertiesChanged"))
+            static_cast<State*>(userdata)->invalidate();
         return 0;
     }
 
@@ -99,7 +102,7 @@ struct PowerConnection::State {
         auto& state = *static_cast<State*>(userdata);
         try {
             if (const auto* error = sd_bus_message_get_error(message))
-                throw std::runtime_error(error->message ? error->message : error->name);
+                throw std::runtime_error(dbus::error_message(error));
             ++state.installed;
             if (state.installed == 2)
                 state.invalidate();
@@ -121,7 +124,7 @@ struct PowerConnection::State {
         state.request = sd_bus_slot_unref(state.request);
         try {
             if (const auto* error = sd_bus_message_get_error(message)) {
-                state.status = {Phase::unavailable, error->message ? error->message : error->name};
+                state.status = {Phase::unavailable, dbus::error_message(error)};
                 state.pending = {};
                 return 0;
             }

@@ -7,7 +7,7 @@ namespace {
 int limit(lua_State* lua) {
     const auto scope = argument(lua, 1);
     static const char* keys[] = {"MemoryMax", "CPUWeight", "TasksMax", nullptr};
-    const auto key = keys[check_option(lua, 2, nullptr, keys)];
+    const auto key = keys[check_option(lua, 2, keys)];
     const auto value = check_integer(lua, 3);
     luaL_argcheck(lua, value > 0 && (std::string_view(key) != "CPUWeight" || value <= 10000), 3, "invalid resource limit");
     luaL_checktype(lua, 4, LUA_TFUNCTION);

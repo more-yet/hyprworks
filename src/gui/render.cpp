@@ -103,6 +103,21 @@ void measure(Surface& surface, int index, double width) {
     element.measured_height = element.height >= 0 ? element.height : height + 2 * element.padding;
 }
 
+void damage(Surface& surface, Box box) {
+    if (box.w <= 0 || box.h <= 0) return;
+    surface.dirty = true;
+    for (auto& buffer : surface.gui->buffers) {
+        if (buffer->surface != surface.id) continue;
+        auto& pending = buffer->damage;
+        if (pending.w <= 0 || pending.h <= 0) pending = box;
+        else {
+            const double x = std::min(pending.x, box.x), y = std::min(pending.y, box.y);
+            pending = {x, y, std::max(pending.x + pending.w, box.x + box.w) - x,
+                std::max(pending.y + pending.h, box.y + box.h) - y};
+        }
+    }
+}
+
 void arrange(Surface& surface, int index, Box box, Box clip) {
     auto& elements = surface.elements;
     auto& element = elements[static_cast<std::size_t>(index)];
@@ -295,21 +310,13 @@ const wl_callback_listener frame_listener{
     }
 };
 
+void commit_frame(Surface& surface) {
+    surface.frame = wl_surface_frame(surface.native);
+    if (!surface.frame) throw std::runtime_error("cannot create frame callback");
+    wl_callback_add_listener(surface.frame, &frame_listener, &surface);
+    wl_surface_commit(surface.native);
 }
 
-void damage(Surface& surface, Box box) {
-    if (box.w <= 0 || box.h <= 0) return;
-    surface.dirty = true;
-    for (auto& buffer : surface.gui->buffers) {
-        if (buffer->surface != surface.id) continue;
-        auto& pending = buffer->damage;
-        if (pending.w <= 0 || pending.h <= 0) pending = box;
-        else {
-            const double x = std::min(pending.x, box.x), y = std::min(pending.y, box.y);
-            pending = {x, y, std::max(pending.x + pending.w, box.x + box.w) - x,
-                std::max(pending.y + pending.h, box.y + box.h) - y};
-        }
-    }
 }
 
 void invalidate_element(Surface& surface, int index, Damage change) {
@@ -330,6 +337,7 @@ void invalidate_element(Surface& surface, int index, Damage change) {
 
 void dirty(Surface& surface) {
     ++surface.accessible_change;
+    surface.waiting_buffer = false;
     surface.dirty = surface.layout_dirty = true;
     for (auto& element : surface.elements)
         element.measure_dirty = true;
@@ -352,7 +360,7 @@ static void measure_intrinsic(Surface& surface, int index) {
         if (element.image->icon_size) {
             width = height = element.image->icon_size;
         } else if (element.image->ready() && element.image->surface) {
-            width = element.image->width / surface.scale; height = element.image->height / surface.scale;
+            width = element.image->width / surface.scale(); height = element.image->height / surface.scale();
         }
     }
     for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
@@ -455,7 +463,7 @@ PangoRectangle input_cursor(const Element& element) {
     return cursor;
 }
 
-Box paint_buffer(Surface& surface, Buffer& buffer) {
+static Box paint_buffer(Surface& surface, Buffer& buffer) {
     assert(!buffer.busy);
     layout(surface);
     const double sx = static_cast<double>(buffer.width) / surface.width, sy = static_cast<double>(buffer.height) / surface.height;
@@ -501,11 +509,15 @@ wl_buffer* create_shm_buffer(wl_shm* shm, int width, int height, std::uint32_t f
 }
 
 void render(Surface& surface) {
-    if (!surface.configured || surface.closed || surface.close_pending || !surface.dirty || surface.frame) return;
+    if (!surface.frame_ready()) return;
+    if (!surface.dirty) {
+        if (surface.on_frame >= 0) commit_frame(surface);
+        return;
+    }
     auto& gui = *surface.gui;
-    const auto width = static_cast<int>(std::ceil(surface.width * surface.scale));
-    const auto height = static_cast<int>(std::ceil(surface.height * surface.scale));
-    if (width < 1 || height < 1 || width > 16384 || height > 16384) throw std::runtime_error("scaled surface dimensions exceed 16384");
+    const auto pixels = [&](int size) { return std::max(1, (size * surface.scale_120 + 60) / 120); };
+    const int width = pixels(surface.width), height = pixels(surface.height);
+    if (width > 16384 || height > 16384) throw std::runtime_error("scaled surface dimensions exceed 16384");
     const auto bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4;
     if (bytes > max_buffer_bytes / 2) throw std::runtime_error("surface exceeds 128 MiB buffer limit");
     Buffer* buffer = nullptr;
@@ -540,21 +552,17 @@ void render(Surface& surface) {
     wl_surface_set_buffer_scale(surface.native, 1);
     wp_viewport_set_destination(surface.viewport, surface.width, surface.height);
     if (surface.xdg) xdg_surface_set_window_geometry(surface.xdg, 0, 0, surface.width, surface.height);
-    surface.frame = wl_surface_frame(surface.native);
-    if (!surface.frame) throw std::runtime_error("cannot create frame callback");
-    wl_callback_add_listener(surface.frame, &frame_listener, &surface);
     wl_surface_attach(surface.native, buffer->native, 0, 0);
     if (repaired.w > 0 && repaired.h > 0)
         wl_surface_damage_buffer(surface.native, static_cast<int>(repaired.x), static_cast<int>(repaired.y),
             static_cast<int>(repaired.w), static_cast<int>(repaired.h));
     buffer->busy = true; surface.dirty = false;
-    wl_surface_commit(surface.native);
+    commit_frame(surface);
     surface.mapped = true;
     if (!surface.activation_token.empty()) {
         xdg_activation_v1_activate(gui.activation, surface.activation_token.c_str(), surface.native);
         surface.activation_token.clear();
     }
-    surface.waiting_buffer = false;
 }
 
 Buffer::~Buffer() {

@@ -311,7 +311,7 @@ struct Connection::State {
             event.sender = sender ? sender : "";
             if (const auto* error = sd_bus_message_get_error(message)) {
                 event.error_name = error->name;
-                const char* detail = error->message ? error->message : error->name;
+                const char* detail = error_message(error);
                 event.error.assign(detail, ::strnlen(detail, 16384));
             } else {
                 BodyBudget budget;
@@ -336,7 +336,7 @@ struct Connection::State {
             Event event{.kind = EventKind::name_failed, .member = name.name};
             if (const auto* error = sd_bus_message_get_error(message)) {
                 event.error_name = error->name;
-                event.error = error->message ? error->message : error->name;
+                event.error = error_message(error);
                 if (sd_bus_error_has_name(error, SD_BUS_ERROR_NO_REPLY) || sd_bus_error_has_name(error, SD_BUS_ERROR_TIMEOUT) ||
                     sd_bus_error_has_name(error, SD_BUS_ERROR_DISCONNECTED))
                     throw std::runtime_error(event.error_name + ": " + event.error);
@@ -394,8 +394,7 @@ struct Connection::State {
     static int owner_match_reply(sd_bus_message* message, void* userdata, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(userdata);
         try {
-            if (const auto* error = sd_bus_message_get_error(message))
-                throw std::runtime_error(std::string(error->name) + ": " + (error->message ? error->message : ""));
+            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error_message(error));
         } catch (...) { state.callback_error = std::current_exception(); }
         return 0;
     }
@@ -534,7 +533,7 @@ struct Connection::State {
         auto& subscription = *static_cast<Subscription*>(userdata);
         try {
             if (const auto* error = sd_bus_message_get_error(message))
-                throw std::runtime_error(error->message ? error->message : error->name);
+                throw std::runtime_error(error_message(error));
         } catch (...) { subscription.state->callback_error = std::current_exception(); }
         return 0;
     }
@@ -578,13 +577,18 @@ std::expected<void, std::string> Connection::start(bool system, const std::strin
         state.status = {Phase::connecting, {}};
         return {};
     } catch (const std::exception& error) {
-        state.disconnect(); state.status = {Phase::failed, error.what()}; return std::unexpected(state.status.error);
+        fail(error.what()); return std::unexpected(state.status.error);
     }
 }
 
 void Connection::stop() noexcept {
     state_->disconnect(); state_->events.clear();
     state_->callback_error = {}; state_->status = {}; ++state_->generation;
+}
+
+void Connection::fail(std::string error) {
+    stop();
+    state_->status = {Phase::failed, std::move(error)};
 }
 
 std::expected<std::uint64_t, std::string> Connection::call(const Call& call) {
@@ -858,7 +862,7 @@ Update Connection::dispatch(const WaitSet& ready) {
         std::erase_if(state.names, [](const auto& name) { return name->finished && !name->owned; });
         if (sd_bus_is_ready(state.bus) > 0) state.status = {Phase::ready, {}};
     } catch (const std::exception& error) {
-        state.disconnect(); state.status = {Phase::failed, error.what()}; state.events.clear();
+        fail(error.what());
     }
     return {before != state.status, std::exchange(state.events, {})};
 }

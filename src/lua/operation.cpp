@@ -60,20 +60,29 @@ int dispatch_operations(InvocationState& state) {
     for (auto& slot : state.operations) {
         const auto binding = slot;
         if (!binding) continue;
-        Record event;
-        for (unsigned n = 0; n < 32 && !state.requests.load() && binding->job.take(event); ++n) {
-            if (dispatch_callback(state.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
+        const auto deliver = [&](const Record& event) {
+            return dispatch_callback(state.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
                 lua_createtable(lua, 0, static_cast<int>(event.size()));
                 for (const auto& [name, value] : event) {
                     push_field(lua, value);
                     lua_setfield(lua, -2, name.c_str());
                 }
                 return 1;
-            }) < 0) return -1;
-        }
-        if (binding->job.join_if_finished()) {
-            binding->close(state.lua);
-            slot.reset();
+            });
+        };
+        Record event;
+        for (unsigned n = 0; n < 32 && !state.requests.load(); ++n) {
+            if (binding->job.take(event)) {
+                if (deliver(event) < 0) return -1;
+                continue;
+            }
+            if (auto result = binding->job.join_if_finished()) {
+                slot.reset();
+                const int status = deliver(*result);
+                binding->close(state.lua);
+                if (status < 0) return -1;
+            }
+            break;
         }
     }
     return 0;

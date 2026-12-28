@@ -140,7 +140,7 @@ struct Surface {
     std::uint32_t configure_serial = 0;
     std::uint32_t output = 0;
     SurfaceFocus reported_focus;
-    double scale = 1;
+    int scale_120 = 120;
     int focused = -1, pressed = -1;
     double drag_offset = 0;
     int key_pressed = -1;
@@ -153,8 +153,11 @@ struct Surface {
     bool mapped = false, popup_reposition_pending = false;
     bool dismiss_focus_loss = false, dismiss_escape = false, dismiss_grab_cleared = false, focus_seen = false;
     const char* close_reason = nullptr;
-    int on_configure = -2, on_close = -2, on_grab_cleared = -2, on_input = -2, on_focus_change = -2;
+    int on_configure = -2, on_frame = -2, on_close = -2, on_grab_cleared = -2, on_input = -2, on_focus_change = -2;
     std::size_t content_bytes = 0;
+
+    double scale() const { return scale_120 / 120.0; }
+    bool frame_ready() const { return configured && !frame && !waiting_buffer && !closed && !close_pending; }
 };
 
 struct Buffer {
@@ -197,8 +200,11 @@ struct Offer {
     std::vector<std::string> types;
     Gui* gui = nullptr;
     std::uint32_t actions = 0, action = 0;
+    bool sensitive = false;
+    void add_type(const char* mime);
     ~Offer();
 };
+extern const ext_data_control_offer_v1_listener control_offer_listener;
 
 struct ClipboardPayload {
     std::string data;
@@ -219,6 +225,12 @@ struct ControlledSelection {
 };
 
 struct Seat {
+    struct Contact {
+        std::uint64_t surface;
+        int id;
+        double x, y;
+    };
+
     Gui* gui = nullptr;
     std::uint32_t id = 0;
     wl_seat* native = nullptr;
@@ -245,18 +257,18 @@ struct Seat {
     xkb_keymap* keymap = nullptr;
     xkb_state* keys = nullptr;
     xkb_compose_state* compose = nullptr;
-    std::uint64_t pointer_surface = 0, keyboard_surface = 0, ime_surface = 0, touch_surface = 0;
+    std::uint64_t pointer_surface = 0, keyboard_surface = 0, ime_surface = 0;
     std::uint64_t ime_revision = 0, ime_edit = 0, ime_applied_edit = 0;
     std::uint64_t keyboard_generation = 0;
     std::array<std::uint64_t, 32> keyboard_tree{};
     std::array<int, 4> ime_cursor{};
     int ime_element = -1;
     std::uint32_t ime_serial = 0, repeat_key = 0, serial = 0;
-    double x = 0, y = 0, touch_x = 0, touch_y = 0;
+    double x = 0, y = 0;
     int repeat_rate = 0, repeat_delay = 0;
-    int touch_id = -1;
+    std::optional<Contact> contact;
     std::optional<std::chrono::steady_clock::time_point> repeat_at;
-    bool ime_enabled = false, ime_blocked = false, ime_surrounding = false, preedit_set = false, commit_set = false;
+    bool ime_enabled = false, ime_blocked = false, ime_surrounding = false, commit_set = false;
     std::string preedit, commit;
     int preedit_cursor = 0, preedit_end = 0;
     std::uint32_t delete_before = 0, delete_after = 0;
@@ -271,7 +283,7 @@ struct Input {
     bool pressed = false, shift = false, ctrl = false, alt = false, touch = false, horizontal = false, repeated = false;
     std::string text{}, preedit{};
     int element = -1, preedit_cursor = 0, preedit_end = 0;
-    bool commit_set = false, preedit_set = false;
+    bool commit_set = false;
     std::uint32_t before = 0, after = 0;
     std::uint64_t offer = 0;
 };
@@ -388,7 +400,6 @@ void protocol(Gui& gui, Function&& function) noexcept {
 }
 
 void dirty(Surface& surface);
-void damage(Surface& surface, Box box);
 enum Damage { unchanged, accessibility_changed, paint_changed, placement_changed, geometry_changed, shaping_changed };
 void invalidate_element(Surface& surface, int index, Damage change = paint_changed);
 
@@ -412,7 +423,7 @@ Gui& gui_state(lua_State* lua);
 void push_handle(lua_State* lua, Handle value, const char* type);
 void focus(Surface& surface, int index);
 void close_surface(Surface& surface);
-void request_surface_close(Surface& surface, const char* reason = "compositor");
+void request_surface_close(Surface& surface, const char* reason = nullptr);
 void cancel_surface_input(Surface& surface, bool descendants = false);
 SurfaceFocus surface_focus(const Surface& surface);
 int dispatch_close(Surface& surface);
@@ -429,12 +440,12 @@ void reveal_focus(Surface& surface, bool native);
 int layout_index(const Element& element, int index);
 PangoRectangle input_cursor(const Element& element);
 void render(Surface& surface);
-Box paint_buffer(Surface& surface, Buffer& buffer);
 wl_buffer* create_shm_buffer(wl_shm* shm, int width, int height, std::uint32_t format, void*& mapping);
 
 extern const wl_seat_listener seat_listener;
 extern const wl_keyboard_listener keyboard_listener;
 void enqueue(Seat& seat, Input event);
+void cancel_touch(Seat& seat);
 void attach_seat_services(Seat& seat);
 void destroy_seat(Seat& seat);
 void update_ime(Seat& seat);

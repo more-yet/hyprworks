@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <variant>
@@ -30,7 +31,7 @@ public:
     void check() const;
     void cancel();
     bool pending();
-    bool join_if_finished();
+    std::optional<Record> join_if_finished();
     bool take(Record& event);
     GCancellable* cancellation() const { return cancel_; }
 
@@ -41,7 +42,7 @@ private:
     std::condition_variable writable_;
     std::deque<Record> events_;
     GCancellable* cancel_ = g_cancellable_new();
-    bool done_ = false;
+    std::optional<Record> result_;
     std::thread thread_;
 };
 

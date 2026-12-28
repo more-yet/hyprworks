@@ -78,12 +78,9 @@ struct Connection::State {
     std::uint64_t generation = 0, next_id = 0;
     bool changed = false, ending = false;
 
-    void clear_output() noexcept {
-        explicit_bzero(outgoing.data(), outgoing.size());
-        written = used = 0;
-    }
     void retire_request() {
-        if (request && request->kind == Kind::secret) fields.erase("repeat");
+        if (!request) return;
+        if (request->kind == Kind::secret) fields.erase("repeat");
         request.reset();
         request_deadline.reset();
         fields.erase("error");
@@ -92,9 +89,11 @@ struct Connection::State {
     }
     void finish(Phase phase, std::string error = {}) {
         output.close(); input.close();
-        clear_output();
+        explicit_bzero(outgoing.data() + written, used - written);
+        written = used = 0;
         retire_request();
-        incoming.clear();
+        incoming.clear(); fields.clear(); options.clear();
+        ending = false;
         status = {phase, std::move(error)};
     }
     void append(std::string_view value) {
@@ -215,7 +214,7 @@ struct Connection::State {
             if (count > 0) {
                 explicit_bzero(outgoing.data() + written, static_cast<std::size_t>(count));
                 written += static_cast<std::size_t>(count);
-                if (written == used) clear_output();
+                if (written == used) written = used = 0;
             } else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 throw std::system_error(errno, std::generic_category(), "write pinentry response");
             }
@@ -234,10 +233,8 @@ std::shared_ptr<const Request> Connection::request() const noexcept { return sta
 
 void Connection::stop() noexcept {
     auto& state = *state_;
-    state.output.close(); state.input.close(); state.clear_output();
-    state.request.reset(); state.request_deadline.reset();
-    state.incoming.clear(); state.fields.clear(); state.options.clear();
-    state.status = {}; state.ending = false; state.changed = false;
+    state.finish(Phase::stopped);
+    state.changed = false;
     ++state.generation;
 }
 
@@ -264,7 +261,6 @@ std::expected<void, std::string> Connection::respond(std::uint64_t id, Decision 
     if (!state.request || state.request->id != id) return std::unexpected("pinentry request is stale");
     if (state.request_deadline && Clock::now() >= *state.request_deadline)
         return std::unexpected("pinentry request has timed out");
-    if (state.used) return std::unexpected("pinentry response is still draining");
     if (decision == Decision::accept && state.request->kind == Kind::secret) {
         if (secret.size() > secret_limit || secret.contains('\0'))
             return std::unexpected("PIN must be at most 4096 bytes and contain no NUL");
@@ -297,7 +293,6 @@ Update Connection::dispatch(const WaitSet& ready) {
     auto& state = *state_;
     if (ready.generation != state.generation || state.status.phase != Phase::ready) return {};
     ++state.generation;
-    const auto before = state.status;
     try {
         if (ready.fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             state.finish(Phase::finished);
@@ -323,10 +318,10 @@ Update Connection::dispatch(const WaitSet& ready) {
                     throw std::system_error(errno, std::generic_category(), "read pinentry command");
                 }
             }
-            if (state.status.phase == Phase::ready) state.advance();
+            state.advance();
         }
     } catch (const std::exception& error) { state.finish(Phase::failed, error.what()); }
-    return {before != state.status, std::exchange(state.changed, false)};
+    return {state.status.phase != Phase::ready, std::exchange(state.changed, false)};
 }
 
 }

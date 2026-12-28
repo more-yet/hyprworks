@@ -82,32 +82,33 @@ WatchBinding& watch_handle(lua_State* lua) {
     return binding;
 }
 
+host::Timer read_timer(lua_State* lua, int delay) {
+    const auto milliseconds = check_integer(lua, delay);
+    if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TBOOLEAN);
+    host::Timer timer;
+    if (!timer.start(std::chrono::milliseconds(milliseconds), lua_toboolean(lua, 3)))
+        luaL_argerror(lua, delay, "invalid timer interval");
+    return timer;
+}
+
 int timer_open(lua_State* lua) {
     auto& state = invocation(lua);
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    const auto milliseconds = check_integer(lua, 1);
     luaL_checktype(lua, 2, LUA_TFUNCTION);
-    if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TBOOLEAN);
-    const bool repeat = lua_toboolean(lua, 3);
+    const auto timer = read_timer(lua, 1);
     auto& slot = vacant_slot(state.timers);
-    auto timer = std::make_shared<TimerBinding>();
-    if (auto result = timer->timer.start(std::chrono::milliseconds(milliseconds), repeat); !result) throw std::runtime_error(result.error());
-    return open_active(lua, slot, timer, timer_metatable, &timer->callback);
+    auto binding = std::make_shared<TimerBinding>();
+    binding->timer = timer;
+    return open_active(lua, slot, binding, timer_metatable, &binding->callback);
 }
 
 int timer_start(lua_State* lua) {
     auto& binding = timer_handle(lua);
-    const auto milliseconds = check_integer(lua, 2);
-    if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TBOOLEAN);
-    const bool closed = binding.closed;
+    const auto timer = read_timer(lua, 2);
     if (resume_handle(lua, invocation(lua).timers, binding) < 0) return -1;
-    auto result = binding.timer.start(std::chrono::milliseconds(milliseconds), lua_toboolean(lua, 3));
-    if (!result) {
-        if (closed) untrack(lua, invocation(lua).timers, binding);
-        throw std::runtime_error(result.error());
-    }
+    binding.timer = timer;
     binding.pending = 0; ++binding.generation;
-    return 0;
+    lua_pushboolean(lua, true); return 1;
 }
 
 int timer_stop(lua_State* lua) {
@@ -296,7 +297,7 @@ int process_signal(lua_State* lua) {
 }
 int read_output(lua_State* lua) {
     static const char* streams[] = {"stdout", "stderr", nullptr};
-    const bool error = check_option(lua, 2, nullptr, streams) == 1;
+    const bool error = check_option(lua, 2, streams) == 1;
     const auto offset = check_integer(lua, 3), limit = check_integer(lua, 4);
     luaL_argcheck(lua, offset >= 0 && limit >= 0 && limit <= 65536, 3, "invalid output range");
     const auto bytes = process_handle(lua).process.output(error);
@@ -414,16 +415,13 @@ int update_file(lua_State* lua) {
 }
 int watch_open(lua_State* lua) {
     auto& state = invocation(lua);
-    if (state.closing) return luaL_error(lua, "invocation is shutting down");
-    std::size_t length;
-    const char* path = check_string(lua, 1, &length);
-    luaL_argcheck(lua, length <= 16384, 1, "path exceeds 16 KiB");
+    const auto path = file_path(lua, 1);
     luaL_checktype(lua, 2, LUA_TFUNCTION);
     if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TBOOLEAN);
     const bool directory = lua_toboolean(lua, 3);
     auto& slot = vacant_slot(state.watches);
     auto watch = std::make_shared<WatchBinding>();
-    const auto result = watch->watch.start(std::string(path, length), directory);
+    const auto result = watch->watch.start(std::string(path), directory);
     if (!result) return operation_result(lua, result);
     return open_active(lua, slot, watch, watch_metatable, &watch->callback);
 }
@@ -436,15 +434,15 @@ int watch_close(lua_State* lua) {
 
 int watch_start(lua_State* lua) {
     auto& binding = watch_handle(lua);
-    std::size_t length;
-    const char* path = check_string(lua, 2, &length);
-    luaL_argcheck(lua, length <= 16384, 2, "path exceeds 16 KiB");
+    const auto path = file_path(lua, 2);
     if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TBOOLEAN);
     const bool closed = binding.closed;
     if (resume_handle(lua, invocation(lua).watches, binding) < 0) return -1;
-    const auto result = binding.watch.start(std::string(path, length), lua_toboolean(lua, 3));
-    if (!result && closed) untrack(lua, invocation(lua).watches, binding);
-    binding.pending = {}; ++binding.generation;
+    const auto result = binding.watch.start(std::string(path), lua_toboolean(lua, 3));
+    if (result) {
+        binding.pending = {};
+        ++binding.generation;
+    } else if (closed) untrack(lua, invocation(lua).watches, binding);
     return operation_result(lua, result);
 }
 
@@ -550,26 +548,26 @@ void register_host(lua_State* lua) {
     lua_newtable(lua);
     const luaL_Reg files[] = {{"temp_file", guarded<temporary<false>>}, {"temp_dir", guarded<temporary<true>>},
         {"mkdir", guarded<make_directory>}, {"create", guarded<write_file<false>>}, {"write", guarded<write_file<true>>},
-        {"read", guarded<read_file>}, {"watch", guarded<watch_open>},
+        {"read", guarded<read_file>}, {"watch", operation_call<watch_open>},
         {"lock", guarded<lock_file>}, {"update", operation_call<update_file>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, files, 0);
     lua_setfield(lua, -2, "fs");
     lua_pushcfunction(lua, guarded<ready>); lua_setfield(lua, -2, "ready");
     lua_pushcfunction(lua, monotonic); lua_setfield(lua, -2, "monotonic");
     lua_pushcfunction(lua, operation_call<on_clock_change>); lua_setfield(lua, -2, "on_clock_change");
-    lua_pushcfunction(lua, guarded<timer_open>); lua_setfield(lua, -2, "timer");
+    lua_pushcfunction(lua, operation_call<timer_open>); lua_setfield(lua, -2, "timer");
     lua_newtable(lua);
-    lua_pushcfunction(lua, guarded<process_open>); lua_setfield(lua, -2, "start");
+    lua_pushcfunction(lua, operation_call<process_open>); lua_setfield(lua, -2, "start");
     lua_pushcfunction(lua, operation_call<launch_application>); lua_setfield(lua, -2, "scope");
     lua_setfield(lua, -2, "process");
-    const luaL_Reg timer_methods[] = {{"start", guarded<timer_start>}, {"stop", guarded<timer_stop>},
+    const luaL_Reg timer_methods[] = {{"start", operation_call<timer_start>}, {"stop", guarded<timer_stop>},
         {"close", guarded<timer_close>}, {"on_tick", guarded<timer_callback>}, {nullptr, nullptr}};
-    const luaL_Reg process_methods[] = {{"start", guarded<process_start>}, {"close", guarded<process_close>},
+    const luaL_Reg process_methods[] = {{"start", operation_call<process_start>}, {"close", guarded<process_close>},
         {"running", guarded<process_running>}, {"result", guarded<process_result>}, {"on_exit", guarded<process_callback>},
         {"write", guarded<process_write>}, {"close_input", guarded<close_input>}, {"resize", guarded<process_resize>},
         {"signal", guarded<process_signal>}, {"hangup", guarded<process_hangup>}, {"on_output", guarded<on_output>}, {"on_drain", guarded<on_drain>},
         {"read_output", guarded<read_output>}, {nullptr, nullptr}};
-    const luaL_Reg watch_methods[] = {{"close", guarded<watch_close>}, {"start", guarded<watch_start>}, {"on_change", guarded<watch_callback>}, {nullptr, nullptr}};
+    const luaL_Reg watch_methods[] = {{"close", guarded<watch_close>}, {"start", operation_call<watch_start>}, {"on_change", guarded<watch_callback>}, {nullptr, nullptr}};
     const struct { const char* name; const luaL_Reg* methods; lua_CFunction close, gc; } metatables[] = {
         {timer_metatable, timer_methods, guarded<timer_close>, release_userdata<TimerBinding>},
         {process_metatable, process_methods, guarded<process_close>, release_userdata<ProcessBinding>},

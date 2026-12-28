@@ -142,7 +142,7 @@ struct MediaConnection::State {
         state.query = sd_bus_slot_unref(state.query);
         try {
             if (state.step == Step::names) {
-                if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message ? error->message : error->name);
+                if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
                 require(sd_bus_message_enter_container(message, 'a', "s"));
                 unsigned count = 0;
                 while (!check(sd_bus_message_at_end(message, false))) {
@@ -162,7 +162,7 @@ struct MediaConnection::State {
             }
             auto& player = state.pending.players[state.player];
             if (const auto* error = sd_bus_message_get_error(message)) {
-                player.error = error->message ? error->message : error->name;
+                player.error = dbus::error_message(error);
                 state.next_player();
                 return 0;
             }
@@ -198,7 +198,7 @@ struct MediaConnection::State {
     static int installed_reply(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(data);
         try {
-            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message ? error->message : error->name);
+            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
             if (++state.installed == 3) state.refresh_at = Clock::now();
         } catch (...) { state.callback_error = std::current_exception(); }
         return 0;

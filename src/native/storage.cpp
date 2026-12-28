@@ -6,6 +6,7 @@
 
 namespace hyprworks::storage {
 namespace {
+using dbus::attempt;
 using dbus::check;
 using dbus::require;
 using namespace std::chrono_literals;
@@ -17,12 +18,6 @@ constexpr char drive_interface[] = "org.freedesktop.UDisks2.Drive";
 constexpr char job_interface[] = "org.freedesktop.UDisks2.Job";
 constexpr std::size_t operation_limit = 16;
 
-template<class F> auto attempt(F operation) -> std::expected<std::invoke_result_t<F>, std::string> {
-    try {
-        if constexpr (std::is_void_v<std::invoke_result_t<F>>) { operation(); return {}; }
-        else return operation();
-    } catch (const std::exception& error) { return std::unexpected(error.what()); }
-}
 void valid_text(std::string_view value) {
     if (value.size() > 4096 || value.contains('\0')) throw std::runtime_error("storage argument exceeds limit or contains NUL");
 }
@@ -56,7 +51,6 @@ struct Connection::State {
         sd_bus_slot* slot = nullptr;
         Result result;
         char output = 0;
-        bool complete = false;
         explicit Action(State& owner) : state(owner) {}
         ~Action() { sd_bus_slot_unref(slot); }
     };
@@ -67,7 +61,7 @@ struct Connection::State {
     std::shared_ptr<const Snapshot> published;
     std::map<std::string, std::uint64_t> identities;
     std::vector<std::unique_ptr<Action>> actions;
-    std::vector<Result> cancelled;
+    std::vector<Result> stop_results;
     std::exception_ptr failure;
     std::optional<Clock::time_point> refresh_at;
     std::uint64_t generation = 0, next_id = 0, epoch = 0, read_epoch = 0;
@@ -85,15 +79,17 @@ struct Connection::State {
         data.phase = Phase::synchronizing;
         changed = true;
     }
-    void reset(std::string owner) {
-        query = sd_bus_slot_unref(query);
-        for (auto& action : actions) if (!action->complete) {
+    void fail_actions(const char* reason) {
+        for (auto& action : actions) if (action->slot) {
             action->slot = sd_bus_slot_unref(action->slot);
             action->result.outcome = ActionOutcome::failed;
             action->result.may_have_executed = true;
-            action->result.error = "UDisks2 owner changed";
-            action->complete = true;
+            action->result.error = reason;
         }
+    }
+    void reset(std::string owner) {
+        query = sd_bus_slot_unref(query);
+        fail_actions("UDisks2 owner changed");
         const auto revision = data.revision;
         data = {};
         data.revision = revision;
@@ -132,7 +128,8 @@ struct Connection::State {
                 const char* path;
                 require(sd_bus_message_read(message, "o", &path));
                 state.identities.erase(path);
-            }
+            } else if (!sd_bus_message_is_signal(message, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded") &&
+                       !sd_bus_message_is_signal(message, "org.freedesktop.DBus.Properties", "PropertiesChanged")) return 0;
             state.invalidate();
         } catch (...) { state.failure = std::current_exception(); }
         return 0;
@@ -140,7 +137,7 @@ struct Connection::State {
     static int match_installed(sd_bus_message* message, void* userdata, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(userdata);
         try {
-            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message ? error->message : error->name);
+            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
             if (++state.installed == 2) state.refresh_at = Clock::now();
         } catch (...) { state.failure = std::current_exception(); }
         return 0;
@@ -151,7 +148,7 @@ struct Connection::State {
         try {
             if (const auto* error = sd_bus_message_get_error(message)) {
                 if (sd_bus_error_has_name(error, SD_BUS_ERROR_NAME_HAS_NO_OWNER)) state.reset({});
-                else state.fail_read(error->message ? error->message : error->name, true);
+                else state.fail_read(dbus::error_message(error), true);
             } else {
                 const char* owner;
                 require(sd_bus_message_read(message, "s", &owner));
@@ -281,7 +278,7 @@ struct Connection::State {
                 return 0;
             }
             if (const auto* error = sd_bus_message_get_error(message))
-                state.fail_read(error->message ? error->message : error->name, true);
+                state.fail_read(dbus::error_message(error), true);
             else {
                 state.data = state.parse(message);
                 state.retries = 0;
@@ -293,21 +290,25 @@ struct Connection::State {
     }
     static int action_reply(sd_bus_message* message, void* userdata, sd_bus_error*) noexcept {
         auto& action = *static_cast<Action*>(userdata);
-        action.slot = sd_bus_slot_unref(action.slot);
         try {
-            static_cast<ActionResult&>(action.result) = dbus::action_reply(action.result.id, message);
-            if (action.result.outcome == ActionOutcome::acknowledged) {
+            Result result{dbus::action_reply(action.result.id, message), {}};
+            if (result.outcome == ActionOutcome::acknowledged) {
                 std::size_t bytes = 0;
-                if (action.output) action.result.value = dbus::text(message, action.output, bytes);
+                if (action.output) result.value = dbus::text(message, action.output, bytes);
                 require(sd_bus_message_at_end(message, true));
                 action.state.invalidate();
             }
-            action.complete = true;
+            action.result = std::move(result);
+            action.slot = sd_bus_slot_unref(action.slot);
         } catch (...) { action.state.failure = std::current_exception(); }
         return 0;
     }
+    std::optional<Clock::time_point> refresh_deadline() const {
+        return installed == 2 && !query ? refresh_at : std::nullopt;
+    }
     void advance() {
-        if (installed != 2 || query || !refresh_at || Clock::now() < *refresh_at) return;
+        const auto deadline = refresh_deadline();
+        if (!deadline || Clock::now() < *deadline) return;
         refresh_at.reset();
         if (data.owner.empty()) {
             auto message = dbus::method(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner");
@@ -331,7 +332,7 @@ struct Connection::State {
         bool interactive, char output = 0, std::optional<std::string_view> argument = {}, const MountOptions* mount = nullptr) {
         if (actions.size() == operation_limit) throw std::runtime_error("storage operation limit reached (16)");
         actions.reserve(operation_limit);
-        cancelled.reserve(operation_limit);
+        stop_results.reserve(operation_limit);
         auto action = std::make_unique<Action>(*this);
         action->result.id = allocate();
         action->output = output;
@@ -372,10 +373,9 @@ std::shared_ptr<const Snapshot> Connection::snapshot() const noexcept { return s
 
 std::vector<Result> Connection::stop() noexcept {
     auto& state = *state_;
-    auto results = std::move(state.cancelled);
-    state.cancelled.clear();
+    auto results = std::exchange(state.stop_results, {});
     for (auto& action : state.actions) {
-        if (!action->complete) {
+        if (action->slot) {
             action->result.outcome = ActionOutcome::cancelled;
             action->result.may_have_executed = true;
         }
@@ -422,9 +422,8 @@ WaitSet Connection::prepare_wait() {
     wait.generation = ++state.generation;
     if (!state.bus) return wait;
     dbus::prepare(state.bus, wait.fd, wait.deadline);
-    const auto due = [&](auto at) { if (at && (!wait.deadline || *at < *wait.deadline)) wait.deadline = at; };
-    if (!state.query) due(state.refresh_at);
-    if (state.more || state.changed || std::ranges::any_of(state.actions, [](const auto& action) { return action->complete; }))
+    if (const auto at = state.refresh_deadline(); at && (!wait.deadline || *at < *wait.deadline)) wait.deadline = at;
+    if (state.more || state.changed || std::ranges::any_of(state.actions, [](const auto& action) { return !action->slot; }))
         wait.deadline = Clock::time_point::min();
     return wait;
 }
@@ -448,18 +447,15 @@ Update Connection::dispatch(const WaitSet& ready) {
             }
             state.changed = false;
         }
-        update.results.reserve(state.actions.size());
         std::erase_if(state.actions, [&](auto& action) {
-            if (!action->complete) return false;
+            if (action->slot) return false;
+            if (update.results.empty()) update.results.reserve(state.actions.size());
             update.results.push_back(std::move(action->result));
             return true;
         });
     } catch (const std::exception& error) {
+        state.fail_actions(error.what());
         update.results = stop();
-        for (auto& result : update.results) if (result.outcome == ActionOutcome::cancelled) {
-            result.outcome = ActionOutcome::failed;
-            result.error = error.what();
-        }
         state.status = {dbus::Phase::failed, error.what()};
     }
     update.status_changed = before != state.status;
@@ -525,12 +521,11 @@ std::expected<std::uint64_t, std::string> Connection::cancel_job(std::uint64_t i
 std::expected<void, std::string> Connection::cancel(std::uint64_t id) {
     return attempt([&] {
         const auto found = std::ranges::find_if(state_->actions, [&](const auto& action) { return action->result.id == id; });
-        if (found == state_->actions.end() || (*found)->complete) throw std::runtime_error("storage operation is stale");
+        if (found == state_->actions.end() || !(*found)->slot) throw std::runtime_error("storage operation is stale");
         auto& action = **found;
         action.slot = sd_bus_slot_unref(action.slot);
         action.result.outcome = ActionOutcome::cancelled;
         action.result.may_have_executed = true;
-        action.complete = true;
     });
 }
 }

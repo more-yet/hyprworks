@@ -161,8 +161,11 @@ bool FileWatch::running() const noexcept { return fd_ >= 0; }
 pollfd FileWatch::prepare_wait() const noexcept { return {fd_, POLLIN, 0}; }
 
 std::expected<void, std::string> FileWatch::start(const std::string& path, bool directory) {
-    stop();
-    return add(path, directory);
+    FileWatch next;
+    if (auto result = next.add(path, directory); !result) return result;
+    std::swap(fd_, next.fd_);
+    targets_.swap(next.targets_);
+    return {};
 }
 
 std::expected<void, std::string> FileWatch::add(const std::string& path, bool directory) {

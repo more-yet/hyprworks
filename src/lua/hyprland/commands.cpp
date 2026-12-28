@@ -43,7 +43,7 @@ int window(lua_State* lua) {
     luaL_argcheck(lua, address.starts_with("0x") && address.size() > 2 && address.size() <= 18 &&
         address.find_first_not_of("0123456789abcdefABCDEF", 2) == address.npos, 1, "invalid window address");
     static const char* actions[]{"focus", "close", "move", "resize", "fullscreen", "workspace", nullptr};
-    const auto action = check_option(lua, 2, nullptr, actions);
+    const auto action = check_option(lua, 2, actions);
     const char* dispatcher = nullptr;
     int callback = 3;
     std::string parameters;

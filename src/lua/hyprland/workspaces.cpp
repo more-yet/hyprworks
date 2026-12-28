@@ -131,24 +131,27 @@ void push_switch_result(lua_State* lua, const hyprland::SwitchResult& result) {
     }
 }
 
-int push_operation(lua_State* lua, const std::expected<void, hyprland::Error>& result) {
-    if (result) {
-        lua_pushboolean(lua, true);
-        return 1;
-    }
+int workspace_failure(lua_State* lua, const hyprland::Error& error) {
+    return protected_call(lua, [&](lua_State* lua) { lua_pushnil(lua); push_error(lua, error); return 2; }, 2);
+}
+
+int workspace_operation(lua_State* lua, const std::expected<void, hyprland::Error>& result) {
+    if (!result) return workspace_failure(lua, result.error());
+    lua_pushboolean(lua, true);
     lua_pushnil(lua);
-    push_error(lua, result.error());
     return 2;
 }
 
-int push_request(lua_State* lua, const std::expected<std::uint64_t, hyprland::Error>& result) {
-    if (result) {
-        identifier(lua, *result);
-        return 1;
+std::expected<WorkspaceBinding*, hyprland::Error> find_workspace(InvocationState& state, const hyprland::SessionTarget& target) {
+    std::size_t active = 0;
+    for (const auto& binding : state.workspaces) {
+        if (!binding) continue;
+        if (binding->target.directory == target.directory) return binding.get();
+        ++active;
     }
-    lua_pushnil(lua);
-    push_error(lua, result.error());
-    return 2;
+    if (active == WorkspaceBinding::limit)
+        return std::unexpected(hyprland::Error{hyprland::ErrorCode::limit_exceeded, "workspaces", "workspace connection limit reached"});
+    return nullptr;
 }
 
 int workspace_open(lua_State* lua) {
@@ -156,29 +159,26 @@ int workspace_open(lua_State* lua) {
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
     std::size_t length = 0;
     const char* path = lua_isnoneornil(lua, 1) ? nullptr : check_string(lua, 1, &length);
-    const auto failure = [&](const hyprland::Error& error) {
-        return protected_call(lua, [&](lua_State* lua) { lua_pushnil(lua); push_error(lua, error); return 2; }, 2);
-    };
     auto target = path ? std::expected<hyprland::SessionTarget, hyprland::Error>(hyprland::SessionTarget{std::string(path, length)}) :
                          hyprland::session_from_environment();
     if (!target)
-        return failure(target.error());
+        return workspace_failure(lua, target.error());
     target->directory = std::filesystem::path(target->directory).lexically_normal().string();
     if (target->directory.size() > 1 && target->directory.back() == '/')
         target->directory.pop_back();
-    for (const auto& existing : state.workspaces) {
-        if (existing && existing->target.directory == target->directory) {
-            if (existing->handle < 0)
-                return failure({hyprland::ErrorCode::busy, "workspaces", "connection is being opened"});
-            lua_rawgeti(lua, LUA_REGISTRYINDEX, existing->handle);
-            return 1;
-        }
+    const auto existing = find_workspace(state, *target);
+    if (!existing) return workspace_failure(lua, existing.error());
+    if (*existing) {
+        if ((*existing)->handle < 0)
+            return workspace_failure(lua, {hyprland::ErrorCode::busy, "workspaces", "connection is being opened"});
+        lua_rawgeti(lua, LUA_REGISTRYINDEX, (*existing)->handle);
+        return 1;
     }
     auto& slot = vacant_slot(state.workspaces);
     auto binding = std::make_shared<WorkspaceBinding>();
     binding->target = std::move(*target);
     if (auto started = binding->connection.start(binding->target); !started)
-        return failure(started.error());
+        return workspace_failure(lua, started.error());
     return open_active(lua, slot, binding, workspace_metatable);
 }
 
@@ -198,16 +198,14 @@ int workspace_status(lua_State* lua) {
 
 int workspace_switch(lua_State* lua) {
     static const char* types[] = {"normal", "special", nullptr};
-    const int type = check_option(lua, 2, nullptr, types);
-    std::size_t length;
-    const char* address = check_string(lua, 3, &length);
+    const int type = check_option(lua, 2, types);
+    const auto address = check_view(lua, 3);
     auto& binding = workspace(lua);
-    auto result = binding.result ?
-        std::expected<std::uint64_t, hyprland::Error>(std::unexpected(hyprland::Error{
-            hyprland::ErrorCode::busy, "switch", "a workspace result awaits delivery"})) :
-        binding.connection.switch_workspace({type == 0 ? hyprland::WorkspaceType::normal : hyprland::WorkspaceType::special,
-                                                        std::string(address, length)});
-    return protected_call(lua, [&](lua_State* lua) { return push_request(lua, result); }, 2);
+    if (binding.result) return workspace_failure(lua, {hyprland::ErrorCode::busy, "switch", "a workspace result awaits delivery"});
+    const auto kind = type == 0 ? hyprland::WorkspaceType::normal : hyprland::WorkspaceType::special;
+    const auto result = binding.connection.switch_workspace({kind, std::string(address)});
+    if (!result) return workspace_failure(lua, result.error());
+    return protected_call(lua, [&](lua_State* lua) { identifier(lua, *result); return 1; }, 2);
 }
 
 int workspace_refresh(lua_State* lua) {
@@ -215,22 +213,27 @@ int workspace_refresh(lua_State* lua) {
     const auto before = binding.connection.status();
     auto result = binding.connection.refresh();
     binding.status_pending |= before != binding.connection.status();
-    return protected_call(lua, [&](lua_State* lua) { return push_operation(lua, result); }, 2);
+    return workspace_operation(lua, result);
 }
 
 int workspace_restart(lua_State* lua) {
     auto& binding = workspace(lua, true);
-    if (resume_handle(lua, invocation(lua).workspaces, binding) < 0) return -1;
+    if (binding.result) return workspace_failure(lua, {hyprland::ErrorCode::busy, "restart", "a workspace result awaits delivery"});
+    if (binding.closed) {
+        auto& state = invocation(lua);
+        const auto existing = find_workspace(state, binding.target);
+        if (!existing) return workspace_failure(lua, existing.error());
+        if (*existing) return workspace_failure(lua, {hyprland::ErrorCode::busy, "restart", "another handle owns this workspace connection"});
+        if (resume_handle(lua, state.workspaces, binding) < 0) return -1;
+    }
     const auto before = binding.connection.status();
     const bool had_snapshot = bool(binding.connection.snapshot());
-    auto result = binding.result ?
-        std::expected<void, hyprland::Error>(std::unexpected(hyprland::Error{
-            hyprland::ErrorCode::busy, "restart", "a workspace result awaits delivery"})) :
-        binding.connection.start(binding.target);
-    if (result || before != binding.connection.status()) ++binding.generation;
-    binding.status_pending |= before != binding.connection.status();
+    const auto result = binding.connection.start(binding.target);
+    const bool changed = before != binding.connection.status();
+    if (result || changed) ++binding.generation;
+    binding.status_pending |= changed;
     binding.change_pending |= had_snapshot && !binding.connection.snapshot();
-    return protected_call(lua, [&](lua_State* lua) { return push_operation(lua, result); }, 2);
+    return workspace_operation(lua, result);
 }
 
 int workspace_close(lua_State* lua) {

@@ -139,9 +139,9 @@ struct TrayConnection::State {
                     state.watcher_owner.clear(); state.pending = {}; state.publish(); state.status = {Phase::unavailable, {}}; return 0;
                 }
                 if (state.step == Step::item_owner || state.step == Step::item_properties) {
-                    state.pending.items[state.item].error = error->message ? error->message : error->name; state.next_item(); return 0;
+                    state.pending.items[state.item].error = dbus::error_message(error); state.next_item(); return 0;
                 }
-                throw std::runtime_error(error->message ? error->message : error->name);
+                throw std::runtime_error(dbus::error_message(error));
             }
             if (state.step == Step::watcher_owner) {
                 auto owner = dbus::text(message, 's', state.bytes);
@@ -194,7 +194,7 @@ struct TrayConnection::State {
     static int installed_reply(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(data);
         try {
-            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message ? error->message : error->name);
+            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
             ++state.installed;
             state.invalidate();
         } catch (...) { state.callback_error = std::current_exception(); }
@@ -203,7 +203,7 @@ struct TrayConnection::State {
     static int acquired_reply(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(data);
         try {
-            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message ? error->message : error->name);
+            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
             std::uint32_t code; require(sd_bus_message_read(message, "u", &code));
             if (code != 1 && code != 4) throw std::runtime_error("another tray watcher owns the name");
             state.acquired = true; state.invalidate();
@@ -215,8 +215,12 @@ struct TrayConnection::State {
         const char* sender = sd_bus_message_get_sender(message);
         const char* path = sd_bus_message_get_path(message);
         const auto matches = [&](const Item& item) { return sender && path && item.key.owner == sender && item.key.path == path; };
-        if ((sender && state.watcher_owner == sender && path && std::string_view(path) == watcher_path) ||
-            (state.snapshot && std::ranges::any_of(state.snapshot->items, matches)) || std::ranges::any_of(state.pending.items, matches)) state.invalidate();
+        if (sender && state.watcher_owner == sender && path && std::string_view(path) == watcher_path) {
+            if (sd_bus_message_is_signal(message, watcher, "StatusNotifierItemRegistered") ||
+                sd_bus_message_is_signal(message, watcher, "StatusNotifierItemUnregistered") ||
+                sd_bus_message_is_signal(message, properties, "PropertiesChanged")) state.invalidate();
+        } else if ((state.snapshot && std::ranges::any_of(state.snapshot->items, matches)) ||
+                   std::ranges::any_of(state.pending.items, matches)) state.invalidate();
         return 0;
     }
     static int owner_changed(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
@@ -282,7 +286,7 @@ struct TrayConnection::State {
         auto& pending = *static_cast<Registration*>(data);
         pending.done = true;
         try {
-            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message ? error->message : error->name);
+            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
             std::size_t bytes = 0;
             pending.key.owner = dbus::text(message, 's', bytes);
             if (pending.key.owner != sd_bus_message_get_sender(pending.request)) throw std::runtime_error("tray registration is not owned by its sender");

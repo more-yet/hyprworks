@@ -7,7 +7,9 @@
 namespace hyprworks::brightness {
 namespace {
 
+using dbus::attempt;
 using dbus::Body;
+using dbus::require;
 using dbus::Value;
 using namespace std::chrono_literals;
 constexpr char name[] = "org.freedesktop.login1";
@@ -16,16 +18,6 @@ constexpr char manager[] = "org.freedesktop.login1.Manager";
 constexpr char session_interface[] = "org.freedesktop.login1.Session";
 constexpr std::size_t operation_limit = 16, device_limit = 32;
 
-template<class T> T require(std::expected<T, std::string> result) {
-    if (!result) throw std::runtime_error(result.error());
-    if constexpr (!std::is_void_v<T>) return std::move(*result);
-}
-template<class F> auto attempt(F operation) -> std::expected<std::invoke_result_t<F>, std::string> {
-    try {
-        if constexpr (std::is_void_v<std::invoke_result_t<F>>) { operation(); return {}; }
-        else return operation();
-    } catch (const std::exception& error) { return std::unexpected(error.what()); }
-}
 Value text(std::string value) { return {"s", std::move(value)}; }
 const std::string& string(const Value& value) { return std::get<std::string>(value.data); }
 void signature(const Body& values, std::string_view expected) {
@@ -34,14 +26,6 @@ void signature(const Body& values, std::string_view expected) {
         expected.remove_prefix(value.signature.size());
     }
     if (!expected.empty()) throw std::runtime_error("incomplete brightness reply");
-}
-bool transient(std::string_view error) {
-    return error == "org.freedesktop.DBus.Error.NoReply" || error == "org.freedesktop.DBus.Error.Timeout" ||
-        error == "org.freedesktop.DBus.Error.Failed" || error == "org.freedesktop.DBus.Error.LimitsExceeded";
-}
-bool uncertain(std::string_view error) {
-    return error == "org.freedesktop.DBus.Error.NoReply" || error == "org.freedesktop.DBus.Error.Timeout" ||
-        error == "org.freedesktop.DBus.Error.Disconnected";
 }
 std::uint32_t attribute(sd_device* device, const char* key) {
     const char* value;
@@ -73,7 +57,7 @@ struct Connection::State {
     std::optional<Clock::time_point> refresh_at;
     bool changed = false, devices_dirty = false;
 
-    State() { actions.reserve(operation_limit); results.reserve(operation_limit); }
+    State() { actions.reserve(operation_limit); }
     ~State() { sd_device_monitor_unref(monitor); }
     std::uint64_t allocate_id() {
         if (last_id == UINT64_MAX) throw std::runtime_error("brightness identities exhausted");
@@ -174,7 +158,7 @@ struct Connection::State {
             lookup = 0;
             if (event.error.empty()) { signature(event.arguments, "s"); reset(string(event.arguments[0])); }
             else if (event.error_name == "org.freedesktop.DBus.Error.NameHasNoOwner") reset({});
-            else fail_read(event.error, transient(event.error_name));
+            else fail_read(event.error, dbus::transient_error(event.error_name));
             return;
         }
         if (event.id == read) {
@@ -188,7 +172,7 @@ struct Connection::State {
                     event.error_name == "org.freedesktop.login1.NoSessionForPID") {
                     for (std::size_t i = actions.size(); i-- > 0;) finish(i, ActionOutcome::failed, true, "Brightness session disappeared");
                     data.session_path.clear(); data.phase = Phase::unavailable; data.error.clear(); changed = true;
-                } else fail_read(event.error, transient(event.error_name));
+                } else fail_read(event.error, dbus::transient_error(event.error_name));
                 return;
             }
             signature(event.arguments, "o");
@@ -204,7 +188,7 @@ struct Connection::State {
         if (found == actions.end()) return;
         const auto i = static_cast<std::size_t>(found - actions.begin());
         if (!event.error.empty()) {
-            const bool unknown = uncertain(event.error_name);
+            const bool unknown = dbus::uncertain_outcome(event.error_name);
             finish(i, unknown ? ActionOutcome::failed : ActionOutcome::rejected, unknown, event.error);
             return;
         }
@@ -326,7 +310,8 @@ Update Connection::dispatch(const WaitSet& ready) {
         for (std::size_t i = completed; i < results.size(); ++i) {
             results[i].outcome = ActionOutcome::failed; results[i].error = error.what();
         }
-        state.results = std::move(results); state.status = {dbus::Phase::failed, error.what()};
+        state.status = {dbus::Phase::failed, error.what()};
+        return {true, revision != 0, std::move(results)};
     }
     decltype(state.results) results;
     if (!state.results.empty()) {

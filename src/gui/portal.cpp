@@ -1189,7 +1189,11 @@ void read_portal(Portal& portal, const WaitSet& wait) {
 
 int dispatch_portal(Portal& portal) {
     if (portal.handle->closed) return 0;
-    if (portal.pipewire && portal.pipewire->failed) throw std::runtime_error("PipeWire connection failed");
+    if (portal.pipewire && portal.pipewire->failed) {
+        for (std::size_t i = portal.sessions.size(); i-- > 0;)
+            if (!portal.sessions[i].streams.empty()) portal.close_session(i, 2, "PipeWire connection failed");
+        portal.pipewire.reset();
+    }
     portal.complete_dialog_jobs();
     if (std::exchange(portal.monitor_dirty, false)) for (const auto& session : portal.sessions)
         if (session.kind == PortalSession::Kind::monitor)

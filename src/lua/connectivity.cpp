@@ -161,7 +161,7 @@ int restart(lua_State* lua) {
 int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 int agent(lua_State* lua) {
     static const char* services[] = {"network", "bluetooth", nullptr};
-    const auto service = static_cast<Service>(check_option(lua, 2, nullptr, services));
+    const auto service = static_cast<Service>(check_option(lua, 2, services));
     luaL_checktype(lua, 3, LUA_TBOOLEAN);
     return operation_result(lua, handle(lua).connection.agent(service, lua_toboolean(lua, 3)));
 }
@@ -251,10 +251,6 @@ int update_profile(lua_State* lua) {
     if (binding.closed) throw std::runtime_error("connectivity connection is closed");
     return request_result(lua, binding.connection.update_profile(profile, settings, static_cast<std::uint32_t>(flags)));
 }
-int discover(lua_State* lua) {
-    const auto id = check_uint64(lua, 2, 1);
-    return action(lua, [&](auto& connection) { return connection.discover(id); });
-}
 int stop_discovery(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
     return operation_result(lua, handle(lua).connection.stop_discovery(id));
@@ -314,7 +310,7 @@ void register_connectivity(lua_State* lua) {
         {"forget_network", guarded<object_action<&Connection::forget_network>>},
         {"set_bluetooth_powered", guarded<set_property<&Connection::set_bluetooth_powered>>},
         {"set_trusted", guarded<set_property<&Connection::set_trusted>>},
-        {"discover", guarded<discover>}, {"stop_discovery", guarded<stop_discovery>},
+        {"discover", guarded<object_action<&Connection::discover>>}, {"stop_discovery", guarded<stop_discovery>},
         {"pair", guarded<object_action<&Connection::pair>>},
         {"connect_bluetooth", guarded<object_action<&Connection::connect_bluetooth>>},
         {"disconnect_bluetooth", guarded<object_action<&Connection::disconnect_bluetooth>>},

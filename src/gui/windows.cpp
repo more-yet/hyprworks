@@ -94,7 +94,6 @@ void stop_capture(Capture& capture) {
     if (capture.frame) ext_image_copy_capture_frame_v1_destroy(std::exchange(capture.frame, nullptr));
     if (capture.session) ext_image_copy_capture_session_v1_destroy(std::exchange(capture.session, nullptr));
     release_buffer(capture);
-    capture.next_frame.reset();
     capture.ready = false; capture.error = nullptr;
 }
 
@@ -181,7 +180,6 @@ const ext_image_copy_capture_session_v1_listener capture_session_listener{
             return;
         }
         capture.constraints = true;
-        if (!capture.frame && !capture.ready && !capture.next_frame) capture.next_frame = Clock::now();
     },
     .stopped = [](void* data, auto*) { capture_error(*static_cast<Capture*>(data), "capture unavailable", true); },
 };
@@ -476,7 +474,7 @@ int capture_gc(lua_State* lua) {
     return 0;
 }
 
-void admit_capture(Capture& capture, ext_image_capture_source_v1* source, bool cursor) {
+void admit_capture(Capture& capture, ext_image_capture_source_v1* source, bool cursor, int fps) {
     const std::unique_ptr<ext_image_capture_source_v1, decltype(&ext_image_capture_source_v1_destroy)>
         owned_source(source, ext_image_capture_source_v1_destroy);
     if (!source) throw std::runtime_error("cannot create capture source");
@@ -487,6 +485,7 @@ void admit_capture(Capture& capture, ext_image_capture_source_v1* source, bool c
     capture.session = ext_image_copy_capture_manager_v1_create_session(gui.capture_manager, source,
         cursor ? EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS : 0);
     if (!capture.session) throw std::runtime_error("cannot create capture session");
+    capture.interval = std::chrono::nanoseconds(1'000'000'000 / fps);
     ext_image_copy_capture_session_v1_add_listener(capture.session, &capture_session_listener, &capture);
     *slot = &capture;
 }
@@ -507,14 +506,13 @@ int open_capture(lua_State* lua, Gui& gui, int options, int callback, ResolveSou
     luaL_checktype(lua, options, LUA_TTABLE); luaL_checktype(lua, callback, LUA_TFUNCTION);
     const auto max_width = static_cast<int>(integer_field(lua, options, "max_width", 4096, 1, 8192));
     const auto max_height = static_cast<int>(integer_field(lua, options, "max_height", 4096, 1, 8192));
-    const auto max_fps = integer_field(lua, options, "max_fps", 30, 1, 60);
+    const auto max_fps = static_cast<int>(integer_field(lua, options, "max_fps", 30, 1, 60));
     const bool cursor = boolean_field(lua, options, "cursor", false);
     const bool once = boolean_field(lua, options, "once", false);
     auto binding = std::make_shared<CaptureBinding>(gui);
     binding->once = once;
     auto& capture = binding->capture;
     capture.max_width = max_width; capture.max_height = max_height;
-    capture.interval = std::chrono::milliseconds((1000 + max_fps - 1) / max_fps);
     lua_pushvalue(lua, callback);
     const int result = protected_call(lua, [&](lua_State* lua) {
         auto* handle = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<CaptureBinding>), 0)) std::shared_ptr<CaptureBinding>();
@@ -526,7 +524,7 @@ int open_capture(lua_State* lua, Gui& gui, int options, int callback, ResolveSou
     }, 1, 0, 1);
     if (result < 0) { close_capture_binding(*binding); return result; }
     try {
-        admit_capture(capture, resolve_source(capture), cursor);
+        admit_capture(capture, resolve_source(capture), cursor, max_fps);
         const auto slot = std::ranges::find(gui.capture_bindings, nullptr);
         assert(slot != gui.capture_bindings.end());
         *slot = std::move(binding);
@@ -574,7 +572,7 @@ int capture_workspace(lua_State* lua) {
     };
     const auto name = target_field("name", 4096), output = target_field("output", 256);
     static const char* modes[] = {"windows_only", "everything", nullptr};
-    const auto mode = static_cast<std::uint32_t>(enum_field(lua, 1, "mode", nullptr, modes));
+    const auto mode = static_cast<std::uint32_t>(enum_field(lua, 1, "mode", modes));
     return open_capture(lua, gui, 1, 2, [&](Capture& capture) {
         if (!gui.workspace_capture_manager || !gui.capture_workspaces_ready)
             throw std::runtime_error("workspace capture targets are unavailable");
@@ -614,7 +612,6 @@ void start_capture(Capture& capture, const std::string& window, std::uint32_t ou
     auto& gui = *capture.gui;
     capture.output = output;
     capture.max_width = capture.max_height = 4096;
-    capture.interval = std::chrono::milliseconds((1000 + fps - 1) / fps);
     ext_image_capture_source_v1* source = nullptr;
     if (output) {
         const auto target = std::ranges::find_if(gui.outputs, [&](const auto& item) { return item->id == output; });
@@ -623,7 +620,7 @@ void start_capture(Capture& capture, const std::string& window, std::uint32_t ou
     } else {
         source = window_source(capture, *gui.windows, window);
     }
-    admit_capture(capture, source, cursor);
+    admit_capture(capture, source, cursor, fps);
 }
 
 std::shared_ptr<Image> advance_capture(Capture& capture) {
@@ -632,17 +629,21 @@ std::shared_ptr<Image> advance_capture(Capture& capture) {
     try {
         if (std::exchange(capture.ready, false)) {
             if (!capture.constraints || capture.width != capture.buffer_width || capture.height != capture.buffer_height ||
-                capture.format != capture.buffer_format) {
-                capture.next_frame = now;
-                return {};
-            }
-            auto image = std::make_shared<Image>(capture.gui->images);
+                capture.format != capture.buffer_format) return {};
             const double width = capture.buffer_width, height = capture.buffer_height;
             const bool rotated = capture.transform & 1;
             const double logical_width = rotated ? height : width, logical_height = rotated ? width : height;
             const double scale = std::min({1.0, capture.max_width / logical_width, capture.max_height / logical_height});
-            image->width = std::max(1, static_cast<int>(std::floor(logical_width * scale)));
-            image->height = std::max(1, static_cast<int>(std::floor(logical_height * scale)));
+            const int scaled_width = std::max(1, static_cast<int>(std::floor(logical_width * scale)));
+            const int scaled_height = std::max(1, static_cast<int>(std::floor(logical_height * scale)));
+            const auto crop = capture.crop.value_or(Capture::Crop{0, 0, scaled_width, scaled_height});
+            if (crop.x + crop.width > scaled_width || crop.y + crop.height > scaled_height) {
+                capture_error(capture, "crop is outside the image");
+                return {};
+            }
+            auto image = std::make_shared<Image>(capture.gui->images);
+            image->width = crop.width;
+            image->height = crop.height;
             image->allocate();
             std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> source(cairo_image_surface_create_for_data(
                 static_cast<unsigned char*>(capture.pixels),
@@ -650,7 +651,8 @@ std::shared_ptr<Image> advance_capture(Capture& capture) {
                 static_cast<int>(capture.buffer_width), static_cast<int>(capture.buffer_height),
                 static_cast<int>(capture.buffer_width * 4)), cairo_surface_destroy);
             std::unique_ptr<cairo_t, decltype(&cairo_destroy)> paint(cairo_create(image->surface), cairo_destroy);
-            cairo_scale(paint.get(), image->width / logical_width, image->height / logical_height);
+            cairo_translate(paint.get(), -crop.x, -crop.y);
+            cairo_scale(paint.get(), scaled_width / logical_width, scaled_height / logical_height);
             cairo_set_source_surface(paint.get(), source.get(), 0, 0);
             const cairo_matrix_t transforms[] = {
                 {1, 0, 0, 1, 0, 0}, {0, -1, 1, 0, 0, height},
@@ -664,10 +666,9 @@ std::shared_ptr<Image> advance_capture(Capture& capture) {
             cairo_paint(paint.get());
             if (cairo_status(paint.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error("cannot scale captured frame");
             image->publish();
-            capture.next_frame = now + capture.interval;
             return image;
         }
-        if (!capture.constraints || capture.frame || !capture.next_frame || now < *capture.next_frame) return {};
+        if (!capture.can_request() || now < capture.next_frame) return {};
         const bool replace = !capture.buffer || capture.buffer_width != capture.width || capture.buffer_height != capture.height ||
             capture.buffer_format != capture.format;
         if (replace) {
@@ -690,7 +691,7 @@ std::shared_ptr<Image> advance_capture(Capture& capture) {
             ext_image_copy_capture_frame_v1_damage_buffer(capture.frame, 0, 0,
                 static_cast<int>(capture.buffer_width), static_cast<int>(capture.buffer_height));
         ext_image_copy_capture_frame_v1_capture(capture.frame);
-        capture.next_frame.reset();
+        capture.next_frame = now + capture.interval;
     } catch (const std::exception&) { capture_error(capture, "cannot allocate or scale captured frame"); }
     return {};
 }
@@ -770,7 +771,7 @@ void close_windows(WindowCatalog& catalog) noexcept {
     for (auto binding : catalog.gui->capture_bindings)
         if (binding && binding->capture.catalog == &catalog) close_capture_binding(*binding);
     for (auto& capture : catalog.gui->captures)
-        if (capture && capture->catalog == &catalog) close_capture(*capture);
+        if (capture && capture->catalog == &catalog) capture_error(*capture, "window catalog closed", true);
     for (auto& target : catalog.targets) ext_foreign_toplevel_handle_v1_destroy(target->native);
     catalog.targets.clear();
     if (catalog.capture_list) ext_foreign_toplevel_list_v1_destroy(std::exchange(catalog.capture_list, nullptr));
@@ -801,7 +802,7 @@ void prepare_windows(WindowCatalog& catalog, WaitSet& wait) {
 void prepare_captures(Gui& gui, WaitSet& wait) {
     for (auto* capture : gui.captures) if (capture) {
         if (capture->ready || capture->error) wait.include_deadline(Clock::time_point::min());
-        if (capture->constraints) wait.include_deadline(capture->next_frame);
+        else if (capture->can_request()) wait.include_deadline(capture->next_frame);
     }
 }
 

@@ -82,7 +82,7 @@ template<class Submit> int action(lua_State* lua, Submit submit) {
 }
 int perform(lua_State* lua) {
     static const char* names[] = {"suspend", "hibernate", "hybrid_sleep", "suspend_then_hibernate", "reboot", "power_off", nullptr};
-    const auto operation = static_cast<logind::Operation>(check_option(lua, 2, nullptr, names));
+    const auto operation = static_cast<logind::Operation>(check_option(lua, 2, names));
     return action(lua, [&](auto& connection) { return connection.perform(operation); });
 }
 template<auto method> int object_action(lua_State* lua) {

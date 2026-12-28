@@ -1,4 +1,5 @@
 #include <hyprworks/connectivity.hpp>
+#include "dbus.hpp"
 #include <algorithm>
 #include <cassert>
 #include <map>
@@ -8,7 +9,9 @@
 namespace hyprworks::connectivity {
 namespace {
 
+using dbus::attempt;
 using dbus::Body;
+using dbus::require;
 using dbus::Value;
 using namespace std::chrono_literals;
 constexpr char nm[] = "org.freedesktop.NetworkManager";
@@ -29,10 +32,6 @@ std::string uuid() {
     std::array<char, SD_ID128_UUID_STRING_MAX> buffer{};
     return sd_id128_to_uuid_string(id, buffer.data());
 }
-bool transient_error(std::string_view name) {
-    return name == "org.freedesktop.DBus.Error.NoReply" || name == "org.freedesktop.DBus.Error.Timeout" ||
-        name == "org.freedesktop.DBus.Error.Failed" || name == "org.freedesktop.DBus.Error.LimitsExceeded";
-}
 
 const Body& items(const Value& value) { return std::get<Body>(value.data); }
 const std::string& string(const Value& value) { return std::get<std::string>(value.data); }
@@ -42,16 +41,6 @@ Value dictionary(std::initializer_list<std::pair<std::string, Value>> fields) {
     Body entries;
     for (const auto& [name, value] : fields) entries.push_back({"{sv}", Body{text(name), {"v", Body{value}}}});
     return {"a{sv}", std::move(entries)};
-}
-template<class T> T require(std::expected<T, std::string> result) {
-    if (!result) throw std::runtime_error(result.error());
-    if constexpr (!std::is_void_v<T>) return std::move(*result);
-}
-template<class F> auto attempt(F operation) -> std::expected<std::invoke_result_t<F>, std::string> {
-    try {
-        if constexpr (std::is_void_v<std::invoke_result_t<F>>) { operation(); return {}; }
-        else return operation();
-    } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
 void signature(const Body& body, std::string_view expected) {
     for (const auto& value : body) {
@@ -222,7 +211,7 @@ struct Connection::State {
     std::uint64_t last_id = 0, generation = 0;
     bool changed = false;
 
-    State() { actions.reserve(operation_limit); results.reserve(operation_limit); requests.reserve(request_limit); discoveries.reserve(32); }
+    State() { actions.reserve(operation_limit); requests.reserve(request_limit); discoveries.reserve(32); }
     Daemon& daemon(Service service) { return daemons[static_cast<std::size_t>(service)]; }
     ServiceStatus& service_status(Service service) { return service == Service::network ? data.network.status : data.bluetooth.status; }
     std::uint64_t allocate_id() {
@@ -316,6 +305,11 @@ struct Connection::State {
         const auto id = resolve(peer.ids, path);
         peer.ids.erase(path);
         if (service == Service::network) profiles.erase(path);
+        for (std::size_t i = requests.size(); i-- > 0;) {
+            const auto& pending = requests[i];
+            if (pending.request.service == service && pending.path == path &&
+                (service == Service::bluetooth || pending.request.kind == RequestKind::secrets)) retire(i);
+        }
         for (std::size_t i = actions.size(); i-- > 0;) {
             auto& action = actions[i];
             if (action.service == service && ((id && action.object.id == id) || action.profile == path || action.active == path))
@@ -568,8 +562,7 @@ void Connection::State::reconcile_network() {
 void Connection::State::complete(const dbus::Event& event, std::size_t index) {
     auto& action = actions[index];
     action.call = 0;
-    const bool uncertain = event.error_name == "org.freedesktop.DBus.Error.NoReply" ||
-        event.error_name == "org.freedesktop.DBus.Error.Timeout" || event.error_name == "org.freedesktop.DBus.Error.Disconnected";
+    const bool uncertain = dbus::uncertain_outcome(event.error_name);
     auto outcome = event.error.empty() ? ActionOutcome::acknowledged : uncertain ? ActionOutcome::failed : ActionOutcome::rejected;
     auto error = event.error;
     if (event.error.empty()) {
@@ -615,7 +608,7 @@ void Connection::State::event(dbus::Event& event) {
         if (event.interface == secret_interface) for (auto& argument : event.arguments) wipe(argument);
         return;
     }
-    if (event.kind == dbus::EventKind::retired || event.kind == dbus::EventKind::peer_gone) {
+    if (event.kind == dbus::EventKind::retired) {
         for (std::size_t i = requests.size(); i-- > 0;) if (requests[i].call == event.id) retire(i, false);
         return;
     }
@@ -656,7 +649,7 @@ void Connection::State::event(dbus::Event& event) {
             peer.owner_call = 0;
             if (event.error.empty()) { signature(event.arguments, "s"); reset(service, string(event.arguments[0])); }
             else if (event.error_name == "org.freedesktop.DBus.Error.NameHasNoOwner") reset(service, {});
-            else read_failed(service, event.error, transient_error(event.error_name));
+            else read_failed(service, event.error, dbus::transient_error(event.error_name));
             return;
         }
         if (event.id == peer.agent_call) {
@@ -673,7 +666,7 @@ void Connection::State::event(dbus::Event& event) {
         if (event.id == peer.read) {
             peer.read = 0;
             try {
-                if (!event.error.empty() && transient_error(event.error_name)) {
+                if (!event.error.empty() && dbus::transient_error(event.error_name)) {
                     read_failed(service, event.error, true);
                     return;
                 }
@@ -758,8 +751,7 @@ std::vector<Result> Connection::stop() noexcept {
     state.bus.stop(); state.status = {}; state.daemons = {};
     state.profiles.clear(); state.pending_network.reset(); state.profile_queue.clear(); state.reading_profile.clear();
     state.data = {}; state.published.reset(); state.changed = false; ++state.generation;
-    auto result = std::move(state.results);
-    return result;
+    return std::exchange(state.results, {});
 }
 
 std::expected<void, std::string> Connection::start(const std::string& address) {
@@ -825,8 +817,8 @@ Update Connection::dispatch(const WaitSet& ready) {
         for (std::size_t i = completed_count; i < completed.size(); ++i) {
             completed[i].outcome = ActionOutcome::failed; completed[i].error = error.what();
         }
-        state.results = std::move(completed);
         state.status = {dbus::Phase::failed, error.what()};
+        return {true, revision != 0, std::move(completed)};
     }
     decltype(state.results) results;
     if (!state.results.empty()) {
@@ -1046,7 +1038,8 @@ std::expected<void, std::string> Connection::cancel(std::uint64_t id) {
     return attempt([&] {
         auto& state = *state_;
         const auto found = std::ranges::find(state.actions, id, &State::Action::id);
-        if (found == state.actions.end()) throw std::runtime_error("connectivity action is stale");
+        if (found == state.actions.end() || found->stage == State::Stage::retiring)
+            throw std::runtime_error("connectivity action is stale");
         state.retire_action(static_cast<std::size_t>(found - state.actions.begin()), ActionOutcome::cancelled, {}, true);
     });
 }
@@ -1140,14 +1133,14 @@ std::expected<std::uint64_t, std::string> Connection::deactivate(std::uint64_t i
     return attempt([&] {
         auto& state = *state_;
         const auto& active = object(state.data.network.active, state.daemon(Service::network).ids, id);
-        return state.submit({.object = active}, nm_path, nm, "DeactivateConnection", {text(active.path, "o")});
+        return state.submit({}, nm_path, nm, "DeactivateConnection", {text(active.path, "o")});
     });
 }
 std::expected<std::uint64_t, std::string> Connection::forget_network(std::uint64_t id) {
     return attempt([&] {
         auto& state = *state_;
         const auto& profile = object(state.data.network.profiles, state.daemon(Service::network).ids, id);
-        return state.submit({.object = profile}, profile.path, std::string(nm) + ".Settings.Connection", "Delete");
+        return state.submit({}, profile.path, std::string(nm) + ".Settings.Connection", "Delete");
     });
 }
 std::expected<std::uint64_t, std::string> Connection::set_bluetooth_powered(std::uint64_t id, bool enabled) {
@@ -1213,7 +1206,7 @@ std::expected<std::uint64_t, std::string> Connection::forget_bluetooth(std::uint
         auto& state = *state_; const auto& ids = state.daemon(Service::bluetooth).ids;
         const auto& device = object(state.data.bluetooth.devices, ids, id);
         const auto& adapter = object(state.data.bluetooth.adapters, ids, device.adapter);
-        return state.submit({.service = Service::bluetooth, .object = device}, adapter.path, "org.bluez.Adapter1", "RemoveDevice", {text(device.path, "o")});
+        return state.submit({.service = Service::bluetooth, .object = adapter}, adapter.path, "org.bluez.Adapter1", "RemoveDevice", {text(device.path, "o")});
     });
 }
 

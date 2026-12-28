@@ -2,8 +2,6 @@
 
 #include <hyprworks/pinentry.hpp>
 #include <lua.hpp>
-#include <vector>
-#include <stdexcept>
 
 namespace hyprworks::lua {
 

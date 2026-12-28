@@ -74,6 +74,7 @@ struct MenuConnection::State {
     Snapshot pending;
     std::optional<ActionResult> result;
     std::vector<Activation> activations;
+    std::size_t retained = 0;
     std::uint64_t generation = 0, last_request = 0;
     std::size_t bytes = 0, binary = 0;
     unsigned installed = 0;
@@ -102,7 +103,7 @@ struct MenuConnection::State {
         state.query = sd_bus_slot_unref(state.query);
         try {
             if (const auto* error = sd_bus_message_get_error(message))
-                throw std::runtime_error(error->message ? error->message : error->name);
+                throw std::runtime_error(dbus::error_message(error));
             if (state.layout) {
                 require(sd_bus_message_read(message, "u", &state.pending.remote_revision));
                 read_item(message, state.pending, -1, 0, state.bytes, state.binary);
@@ -123,7 +124,7 @@ struct MenuConnection::State {
     static int installed_reply(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(data);
         try {
-            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message ? error->message : error->name);
+            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
             if (++state.installed == 3) state.refresh_at = Clock::now();
         } catch (...) { state.callback_error = std::current_exception(); }
         return 0;
@@ -145,7 +146,7 @@ struct MenuConnection::State {
             if (sd_bus_message_is_signal(message, interface, "ItemActivationRequested")) {
                 Activation event;
                 require(sd_bus_message_read(message, "iu", &event.id, &event.timestamp));
-                if (state.activations.size() == 128) throw std::runtime_error("menu activation queue exceeds 128 entries");
+                if (state.retained >= 128 - state.activations.size()) throw std::length_error("menu activation queue exceeds 128 entries");
                 state.activations.push_back(event);
             } else state.invalidate();
         } catch (...) { state.callback_error = std::current_exception(); }
@@ -161,13 +162,14 @@ struct MenuConnection::State {
     }
     static int command_reply(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(data);
-        state.command = sd_bus_slot_unref(state.command);
         try {
-            state.result = dbus::action_reply(state.last_request, message);
-            if (state.showing && state.result->outcome == ActionOutcome::acknowledged) {
-                int changed; require(sd_bus_message_read(message, "b", &changed));
-                if (changed) state.invalidate();
+            auto result = dbus::action_reply(state.last_request, message);
+            if (result.outcome == ActionOutcome::acknowledged) {
+                if (state.showing && dbus::boolean(message)) state.invalidate();
+                require(sd_bus_message_at_end(message, true));
             }
+            state.result = std::move(result);
+            state.command = sd_bus_slot_unref(state.command);
         } catch (...) { state.callback_error = std::current_exception(); }
         return 0;
     }
@@ -235,7 +237,7 @@ WaitSet MenuConnection::prepare_wait() {
     if (state.more || state.result || !state.activations.empty()) wait.deadline = Clock::time_point::min();
     return wait;
 }
-Update MenuConnection::dispatch(const WaitSet& ready) {
+Update MenuConnection::dispatch(const WaitSet& ready, std::size_t retained) {
     auto& state = *state_;
     if (ready.generation != state.generation || ready.fd.fd != (state.bus ? sd_bus_get_fd(state.bus) : -1)) return {};
     ++state.generation;
@@ -243,6 +245,7 @@ Update MenuConnection::dispatch(const WaitSet& ready) {
     const auto revision = state.snapshot ? state.snapshot->revision : 0;
     if (!state.bus) return {};
     try {
+        state.retained = retained;
         state.more = false;
         for (unsigned i = 0; i < 64; ++i) {
             const int processed = check(sd_bus_process(state.bus, nullptr));
@@ -252,11 +255,9 @@ Update MenuConnection::dispatch(const WaitSet& ready) {
         }
         const auto now = Clock::now();
         if (state.status.phase == Phase::unavailable) state.disconnect();
-        else {
-            if (state.refresh_at && !state.query && state.installed == 3 && now >= *state.refresh_at) {
-                state.refresh_at.reset(); state.pending = {}; state.bytes = state.binary = 0; state.layout = false;
-                state.status = {Phase::synchronizing, {}}; state.send_query();
-            }
+        else if (state.refresh_at && !state.query && state.installed == 3 && now >= *state.refresh_at) {
+            state.refresh_at.reset(); state.pending = {}; state.bytes = state.binary = 0; state.layout = false;
+            state.status = {Phase::synchronizing, {}}; state.send_query();
         }
     } catch (const std::exception& error) {
         if (state.command && !state.result) state.result = ActionResult{state.last_request, ActionOutcome::failed, true, error.what()};

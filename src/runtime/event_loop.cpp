@@ -121,7 +121,10 @@ void Invocation::close() noexcept {
     if (state.gui) begin_gui_shutdown(*state.gui);
     for (;;) {
         bool drained = !state.gui || advance_gui_shutdown(*state.gui);
-        for (auto& binding : state.operations) if (binding) drained &= binding->job.join_if_finished();
+        for (auto& binding : state.operations) if (binding) {
+            if (binding->job.join_if_finished()) binding.reset();
+            else drained = false;
+        }
         for (auto& binding : state.mime_jobs) if (binding) drained &= binding->job.done();
         std::array<pollfd, 1 + 4 * ProcessBinding::limit> fds{};
         std::size_t count = 1;
@@ -211,7 +214,10 @@ void Invocation::prepare_wait() {
     if (state.signals) wait.fds.push_back({state.signals->fd, POLLIN, 0});
     if (state.settings) state.settings->prepare(wait);
     const auto append_wait = [&](auto& binding, auto& connection) {
-        binding.wait = connection.prepare_wait();
+        if constexpr (std::is_same_v<std::decay_t<decltype(binding)>, NotificationBinding>)
+            binding.wait = connection.prepare_wait(binding.events.size());
+        else
+            binding.wait = connection.prepare_wait();
         binding.offset = wait.fds.size();
         for (const auto& fd : descriptors(binding.wait)) if (fd.fd >= 0) wait.append(fd);
         wait.include_deadline(binding.wait.deadline);
@@ -272,7 +278,13 @@ void Invocation::dispatch() {
     };
     active_connections(state, [&](auto& binding, auto& connection) {
         const bool due = consume_wait(binding);
-        if (due || std::is_same_v<std::decay_t<decltype(binding)>, ShortcutBinding>)
+        using Binding = std::decay_t<decltype(binding)>;
+        if (!due && !std::is_same_v<Binding, ShortcutBinding>) return;
+        if constexpr (std::is_same_v<Binding, PolkitBinding> || std::is_same_v<Binding, ShortcutBinding>)
+            binding.retain(connection.dispatch(binding.wait, binding.events.size()));
+        else if constexpr (std::is_same_v<Binding, MenuBinding>)
+            binding.retain(connection.dispatch(binding.wait, binding.activations.size()));
+        else
             binding.retain(connection.dispatch(binding.wait));
     });
     for (auto& timer : state.timers) if (timer) timer->pending += timer->timer.dispatch(now);

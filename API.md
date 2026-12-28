@@ -34,8 +34,9 @@ The operation also supports Lua's `<close>`. Keep that variable in scope until
 the work should stop. The invocation retains active handles automatically.
 
 An invocation accepts eight concurrent operations, each with a 128-record
-queue. It delivers up to 32 records per operation per turn. A cancelled worker
-occupies a slot until it finishes.
+queue. It delivers up to 32 events per operation per turn. The slot is free
+before the `complete` or `error` callback runs. A cancelled worker occupies
+its slot until it finishes.
 
 ### Files, trash and archives
 
@@ -165,29 +166,62 @@ These operations work without a GUI. Supply the final callback as above.
 
 ## Surfaces and elements
 
-Create a surface with `hw.window(options)`, `hw.layer(options)` or
-`hw.popup(options)`. Use `surface:set_content(root)` to set its tree and
-`surface:find(id)` to get an element. `element:set(properties)` changes
-individual properties. `element:replace_children(children)` replaces a subtree.
-Reacquire element handles after structural changes.
+Create up to 32 surfaces per invocation. Each requires integer `width` and
+`height` in logical units:
 
-Pass `{preserve_state = true}` as the second argument to `set_content` or
-`replace_children` to retain focus, selection and scrolling for matching
-IDs and kinds. Explicit property values take precedence.
+- `hw.window(options)` accepts `title` and `app_id`.
+- `hw.layer(options)` requires `edge` (`top`, `bottom`, `left`, `right`, `all`),
+  `layer` (`background`, `bottom`, `top`, `overlay`) and `keyboard` (`none`,
+  `exclusive`, `on_demand`). Set `output` by name. A zero dimension fills
+  the axis between opposite anchored edges.
+- `hw.popup(options)` requires a configured `parent`. Use `x` and `y` relative
+  to the parent. `popup:reposition{ x = ..., y = ..., width = ..., height = ... }`
+  updates placement. Each parent can have one popup at a time.
 
+Set these callbacks at creation or use the method of the same name, such as
+`surface:on_frame(callback)`. Pass `nil` to unsubscribe.
+
+| Callback | Delivery |
+|---|---|
+| `on_configure(surface)` | After configuration or a size, scale or output change. Read `surface:state()` for current values. |
+| `on_frame(surface)` | After pending configuration, before drawing. The compositor sets the pace and may pause hidden surfaces. Use `hw.monotonic()` for elapsed time. |
+| `on_focus_change(surface)` | When keyboard focus changes. `focused` refers to the surface; `focus_within` includes its popups. |
+| `on_input(surface, event)` | Return `true` to consume a key, button, motion or axis event. `false` or `nil` allows default handling. |
+| `on_close(surface)` | Before compositor closure or dismissal, children first. Read `surface:state().close_reason` here. Explicit `surface:close()` skips this callback. |
+
+On a configured root surface, `surface:grab_focus()` includes its popups.
+Set `on_grab_cleared(surface)` at creation to handle loss of the grab.
+`surface:release_focus()` releases it without calling back.
+
+`hw.on_outputs(callback)` calls `callback()` initially and on changes.
+`hw.outputs()` returns records with a name, numeric `id` and integer `scale`.
+`surface:state()` reports a potentially fractional `scale` and an `outputs`
+list of IDs reported by Wayland. The list can be empty.
+
+`surface:set_content(root)` sets the tree. Use `surface:find(id)` to get an
+element and `element:set(properties)` to update it. `element:replace_children(children)`
+replaces a container's children. Both `set_content` and `replace_children`
+invalidate all element handles on the surface. Reacquire them by ID.
+Missing IDs and stale element handles return `nil, error`.
+
+Pass `{preserve_state = true}` as the second argument to either structural
+operation to retain focus, text, selection, values and scrolling for matching
+IDs and kinds. Explicit values take precedence. Each tree allows 2,048 elements,
+32 levels and 1 MiB of strings. Nonempty IDs must be unique within the tree.
+
+Buttons call `on_activate(element, event)` on activation. Inputs, toggles,
+sliders and scroll containers use `on_change`; images use `on_loaded`.
 Buttons activate on Space or Enter release; toggles change on Space release.
-Focus and tree changes cancel pending presses. `on_input` exposes key repetition.
-Nested scroll containers pass remaining movement to their ancestors and report
-clamped offsets through `on_change`.
+Focus and tree changes cancel pending activations. `on_input` reports key
+repetition in `event.repeated`. The first touch per seat produces button and
+motion events with `touch = true`. Cancellation sends `leave` instead of release.
 
 ### Appearance and range controls
 
-Descriptions supply `kind`; text and inputs supply a Pango `font` with family
-and size. Appearance is authored through colors, spacing, borders, focus, selection
-and caret properties. Element dimensions default to content and parent layout.
-Windows and popups require integer `width` and `height`; layers additionally
-require `edge`, `layer` and `keyboard`. A layer dimension of zero asks the
-compositor to allocate that axis. Titles and application IDs are optional strings.
+Set `kind` to `row`, `column`, `scroll`, `box`, `text`, `image`, `button`,
+`toggle`, `slider` or `input`. Containers take a `children` array. Dimensions
+default to content and parent layout. Colors use `#RRGGBB` or `#RRGGBBAA`.
+Inputs and elements with text require a Pango `font` with family and size.
 
 Inputs expose `selection_color`, `caret_color`, `caret_width` and
 `placeholder_color`; focus outlines use `focus_color` and `focus_width`.
@@ -198,8 +232,7 @@ Password inputs use `password = true` and a one-character UTF-8 `mask`. Text cli
 `wrap = true` enables wrapping, and `ellipsize = true` enables end ellipsis for
 unwrapped text. Image sources select `path`, `icon` or `data` in that order.
 Icons require `theme` and logical `pixels`; themes are resolved through
-`$XDG_DATA_HOME/icons` and `$XDG_DATA_DIRS/icons`. The runtime uses compositor
-surface-scale events for output scaling.
+`$XDG_DATA_HOME/icons` and `$XDG_DATA_DIRS/icons`.
 SVGs use intrinsic dimensions or explicit `pixels`, with `viewBox` aspect ratio.
 Percentage-sized SVGs require `pixels`.
 
@@ -228,8 +261,9 @@ Other children draw the track or labels. `step` supplies the keyboard
 increment; `jump = true` enables track-click positioning.
 A scrollbar is a slider whose `scroll_target` names a scroll container in a
 separate tree branch. Scrollbar thumb length defaults to
-the viewport/content ratio; explicit dimensions override it. Scroll containers own
-offsets and coalesce `on_change`. `element:state()` exposes range, press, focus,
+the viewport/content ratio; explicit dimensions override it. Nested scroll
+containers pass remaining movement to ancestors and coalesce `on_change`
+with clamped offsets. `element:state()` exposes range, press, focus,
 text and geometry. Preserved sliders retain drag state while their relationships
 remain compatible.
 
@@ -271,8 +305,12 @@ lifecycle and `on_result` for action completion. Each setter replaces one
 callback, and `nil` removes it. Status/change subscriptions also schedule an
 initial delivery.
 
-Action results stay with their binding until callback admission or `close()`,
-which consumes an outstanding result once.
+Observers deliver pending status, change and action callbacks in that order.
+Each action result is consumed once, by its callback or by `close()`.
+
+`hw.upower()` is read-only. Its snapshot contains `revision`, `on_battery`,
+`lid_present`, `lid_closed`, the aggregate `display` device and `devices`.
+Check `status().phase` for `ready`: the last snapshot can outlive the connection.
 
 One-shot Hyprland requests time out after five seconds. Administrative GDBus
 calls allow two minutes for authorization and completion. Other service calls
@@ -282,21 +320,26 @@ Queued D-Bus, shortcut, notification, Polkit and menu events remain owned until
 callback admission or retirement. An absent callback pauses delivery; installing
 one resumes it. Retained queues allow 256 D-Bus, shortcut or notification events,
 32 Polkit events and 128 menu activations per handle. Retained D-Bus events also
-share a 16 MiB payload budget and a 256-descriptor limit. Exceeding a queue limit
-fails the invocation.
+share a 16 MiB payload budget and a 256-descriptor limit. Overflow fails only
+the affected D-Bus, shortcut or menu connection. Notifications and Polkit
+reject new requests while full. Drain pending events before restarting a handle.
 
 Lua callbacks run serially on the invocation thread. Operational
 failures return `nil, error`; malformed arguments raise Lua errors.
 
-Property updates preserve omitted values and ignore extra fields. Input
-callbacks return a boolean or `nil`.
+Property updates preserve omitted values and ignore extra fields.
 
 `hw.notifications {name = ..., vendor = ..., version = ...}` supplies the
-server identity. Optional `capabilities` are strings; optional `default_timeout`
-is an integer number of milliseconds used when a sender delegates expiry.
+server identity. Call `hw.notifications()` to share it. `capabilities` is an
+optional list of strings. `default_timeout` sets the expiry in milliseconds
+when the sender delegates it.
 Omit it or set it to zero to keep delegated notifications until dismissal.
 Positive sender timeouts take precedence.
-`notifications:dismiss(id, reason)` closes one notification. The protocol
+`on_event` receives `(server, event)` with `id` and `kind`: `received` carries
+`replaced`, `action` carries `action`, and `closed` carries `reason`. Use
+`get(id)` or `snapshot()` for current notifications. `invoke(id, action, token?)`
+also dismisses nonresident notifications. Expiry waits for space in the queue.
+`dismiss(id, reason)` closes one notification. The protocol
 reasons are `1` (expired), `2` (dismissed by the user), `3` (requested by the
 sender) and `4` (undefined). `notifications:close()` stops the server and
 clears all notifications and pending events.
@@ -319,10 +362,23 @@ current snapshot to actions. Each observer accepts one action at a time.
   `action(item, name, x, y)` with `activate`, `secondary_activate` or
   `context_menu`, and `scroll(item, delta, direction)` with `"vertical"` or
   `"horizontal"`.
-- `hw.dbusmenu {owner = item.owner, path = item.menu_path}` opens a menu.
+- `hw.dbusmenu {owner = item.owner, path = item.menu_path}` opens one of 32 menus.
   Its `items` carry `id` and `parent`. Use `about_to_show(id)` and
   `event(id, name, timestamp)` with `clicked`, `hovered`, `opened` or `closed`.
   `on_activation` receives `(menu, {id, timestamp})`.
+
+### Hyprland workspaces
+
+`hw.hyprland.workspaces([directory])` shares one observer per normalized
+session directory, up to 32 per invocation. It defaults to the current Hyprland
+session. `snapshot()` returns `nil` until available, then `revision`,
+`workspaces`, `outputs` and optional `focused_output` in a table.
+
+Pass a workspace's `type` and `address` to `switch(type, address)`. It returns
+a decimal request ID or `nil, error`. `on_result` receives `(observer, result)`
+with `id`, `outcome`, `may_have_executed` and optional `error`. `restart()`
+cannot reclaim a closed handle's directory while another observer owns it.
+Workspace errors have `code`, `operation`, `message` and optional `system_error`.
 
 ### Hyprland global shortcuts
 
@@ -336,7 +392,8 @@ existing handle. `on_event` receives `(handle, event)` with `id`, `pressed`,
 ### Window catalog
 
 `hw.hyprland.windows()` publishes `snapshot()`, `status()`, `on_change(callback)`,
-`on_status(callback)`, `restart()` and `close()`. Snapshots contain `revision` and
+`on_status(callback)`, `restart()` and `close()`. `snapshot()` returns `nil`
+until the catalog is ready. Snapshots contain `revision` and
 `windows`. Each window has `id`, `address`, `capture_id`, `class`, `title`, `width`,
 `height`, `mapped` and `focused`.
 
@@ -344,8 +401,10 @@ The optional `workspace = {address, type, name, number}` identifies its workspac
 `address` and `type` join the workspace observer's records. `output` is the
 compositor's numeric monitor ID when assigned; `number` is present for numbered
 workspaces. Native events refresh membership, renames, focus and window lifetime.
-Retain `id` for capture operations and resolve
-relationships from the current snapshot.
+Use `catalog:capture(id, options, callback)` with the window's `id` and the
+same options and events as [workspace captures](#workspace-captures).
+Closing or restarting the catalog cancels its window previews and ends
+window recordings. Refresh IDs from the new snapshot after a restart.
 
 ### Desktop entries
 
@@ -387,6 +446,7 @@ types asynchronously. The callback receives `(operation, results)` in input orde
 each result contains `path`, `mime`, `uncertain` and `error`.
 
 An invocation admits four operations, each with 1–256 paths of up to 4096 bytes.
+At capacity, `mime_types` returns `nil, error`.
 Detection combines the filename with up to 16 KiB of file content. Directories
 report `inode/directory`. Per-path failures populate `error`. `close()` cancels
 delivery; completion closes the operation after its callback.
@@ -441,7 +501,7 @@ These methods return an action ID or `nil, error`:
 | `set_trusted(device, trusted)`, `forget_bluetooth(device)` | Set trust or remove the device |
 
 `on_result(connection, result)` receives `id`, `outcome`, `may_have_executed`,
-`error` and `path`. Outcomes are `acknowledged`, `rejected`, `failed` and `cancelled`.
+`path` and optional `error`. Outcomes are `acknowledged`, `rejected`, `failed` and `cancelled`.
 Activation results include the active connection's path. Acknowledgment means
 the daemon accepted the operation; observe the snapshot for connection state.
 
@@ -450,9 +510,10 @@ in `interactions` contains the action `id`, `service`, device `object`, profile
 `uuid` and active-connection path `active`. Wi-Fi interactions remain live through
 connection establishment, including credentials requested after acknowledgment.
 Each action delivers one result; snapshots describe the remaining interaction.
-Results remain queued until callback admission or close.
+Undelivered results block new actions and restart until callback admission or close.
 
-`cancel(id)` retires an action or live interaction and its prompts. Activation
+`cancel(id)` retires an action or live interaction and its prompts. It returns
+`true` once, then `nil, error` for the retired ID. Activation
 cancellation deactivates its connection, including one returned by a late reply.
 Pairing sends `CancelPairing`; Bluetooth connection cancellation sends `Disconnect`.
 Targets stay reserved through daemon cleanup. Each connection serializes Bluetooth
@@ -475,7 +536,8 @@ are forwarded unchanged.
 
 #### Credential and pairing requests
 
-Call `agent("network" | "bluetooth", enabled)` to register or withdraw an agent.
+Once `status().phase` is `ready`, call `agent("network" | "bluetooth", enabled)`
+to register or withdraw an agent.
 The snapshot's `agent` flag reports successful registration. Each native connection
 uses a unique NetworkManager agent identifier. Bluetooth pairing
 requires that flag; registration uses `KeyboardDisplay`. The native owner
@@ -539,9 +601,9 @@ libsecret. It works in headless entries using the session D-Bus connection.
 | `close()` | Retire callbacks and cancel work; return result metadata or `nil` |
 | `restart()` | Reconnect after outstanding native work has drained |
 
-Operations return an action ID or `nil, error`. Attributes are a nonempty table of
-UTF-8 string keys and values; they are lookup metadata, not secret storage.
-Use application-specific attributes to identify your items.
+`lookup`, `store` and `remove` return a decimal-string action ID or `nil, error`.
+`cancel` and `restart` return `true` or `nil, error`. Use a nonempty table of
+application-specific UTF-8 string keys and values as public lookup metadata.
 
 Lookup options accept
 `unlock` (default `false`). Store accepts `content_type` (default
@@ -565,8 +627,9 @@ failure or the deletion limit can leave earlier deletions applied.
 One active operation or undelivered result is admitted per handle. The limits are
 32 attributes, 16 KiB aggregate attribute data and 1 MiB secret data. Secret
 Service owner replacement fails the connection; use `restart()` to reconnect.
-Closing returns result metadata. Cancellation retires local waiting;
-the handle becomes reusable after native work drains.
+`close()` consumes any pending result without returning the secret or content
+type. Cancellation ends local waiting; reuse requires result delivery and
+completion of native cleanup.
 
 Keep secret strings only as long as needed. Lua strings cannot be reliably wiped.
 
@@ -599,7 +662,7 @@ Action methods return a decimal-string action ID or `nil, error`.
 read. Acknowledgment is not an observed state change: read the next snapshot to
 observe effects. Cancellation or transport failure cannot undo a request
 already received by the service. Mutations are not replayed after owner replacement.
-Each connection bounds outstanding actions and retained native results to 16.
+Each connection admits up to 16 outstanding actions and retained results combined.
 
 `status()` reports connection `phase` (`stopped`, `connecting`, `ready`, `failed`
 or `closed`), optional `error` and `has_snapshot`. `snapshot()` is `nil` until a
@@ -637,9 +700,9 @@ cross-seat identities. `activate` does not lock the current session.
 Acquired `inhibitors` contain `id`, `what`, `who`, `why` and `mode`; their IDs equal
 their acquisition action IDs. `login:release(id)` closes an acquired lease and
 returns `true` or `nil, error`. Use `cancel(id)` for an acquisition still pending.
-Acquired and pending leases have a separate combined 16-entry budget. Release
-delay inhibitors after handling preparation; owner loss and close release all
-leases. Session removal retires its identity and associated outstanding actions.
+Acquired and pending leases share a separate 16-entry budget and block restart.
+Release delay inhibitors after handling preparation; owner loss and close release
+all leases. Session removal retires its identity and associated outstanding actions.
 
 #### Power profiles
 
@@ -689,15 +752,15 @@ Operational methods return `true` or `nil, error`. Callbacks may be removed with
 `nil`. Phases are `locking`, `locked`, `unlocking`, `unlocked`, `finished`, `closed`.
 Only `locked` confirms compositor acceptance. Unlock reaches `unlocked` after a
 Wayland synchronization round trip. Logind reporting has a separate result;
-`reported_locked` is absent until acknowledged.
+`reported_locked` is the last acknowledgment for the current logind session.
+It is absent until logind acknowledges a hint for that session.
 
-Lock surfaces use the ordinary scene API and always render an opaque background.
-They cannot be closed independently. Use `surface:on_configure(callback)`,
-`surface:on_close(callback)` and `surface:on_input(callback)` to replace surface
-callbacks. Output removal retires its surface.
+Lock surfaces use the [surface API](#surfaces-and-elements) and always render
+an opaque background. They cannot be closed independently. Output removal
+retires its surface.
 
 PAM messages contain `kind` (`secret`, `text`, `information`, `error`) and `text`.
-Responses for informational/error messages are ignored. Prompt IDs are decimal
+Pass `""` for information and error messages. Prompt IDs are decimal
 strings identifying the current conversation. A conversation contains at most 16 messages,
 each message/response at most 4096 bytes. Results have `outcome` (`authenticated`,
 `denied`, `failed`, `cancelled`) and optional `error`. Install prompt/result callbacks
@@ -796,17 +859,28 @@ plus undelivered results are bounded to 16.
 
 ### D-Bus services
 
-`hw.dbus {bus = "session"}` (or `"system"`) opens an asynchronous connection.
+`hw.dbus {bus = "session"}` (or `"system"`) returns an asynchronous connection
+or `nil, error`. Each invocation has eight slots. `close()` releases the slot,
+names and queued events. `on_status` receives the connection; read `status().phase`
+for `connecting`, `ready`, `failed` or `closed`.
 The C++ API is in [`include/hyprworks/dbus.hpp`](include/hyprworks/dbus.hpp).
 Register `bus:on_event(function(bus, event) ... end)` before requesting a name.
 
+- `bus:call {destination, path, interface, member, signature, arguments, interactive}`
+  returns a decimal request ID or `nil, error`. Omit `signature` and `arguments`
+  for an empty body. `interactive` defaults to false. A `reply` carries the same
+  `id` and either `arguments` or `error_name` and `error`. `bus:cancel(id)` drops
+  a pending or queued reply. The remote call may still execute.
+- `bus:subscribe(match)` returns a decimal subscription ID or `nil, error`.
+  Matching `signal` events carry that `id`, `sender`, `path`, `interface`,
+  `member` and `arguments`. `bus:unsubscribe(id)` also drops queued signals
+  for that subscription.
 - `bus:request_name(name)` starts acquisition of an available name.
   `name_acquired`, `name_failed` and `name_lost` events identify the name
   in `event.member`; failures include `error_name` and `error`.
 - `bus:owned_names()` returns ownership acknowledged through these name operations.
   `bus:release_name(name)` completes asynchronously
   with `name_lost`; an operation already pending on that name must complete first.
-  Connection closure releases its names.
 - `bus:export {path, interface, methods, signals, properties}` declares
   one interface and generates introspection. Supply at least one member:
 
@@ -832,8 +906,12 @@ Register `bus:on_event(function(bus, event) ... end)` before requesting a name.
   `UnknownObject`. Request IDs remain unique across connection restarts.
 - `retired` events include the request ID and reason for removal or
   caller disappearance. `peer_gone` identifies departed unique names for session
-  cleanup. `bus:cancel(id)` cancels local reply tracking; each exported protocol
-  defines remote cancellation.
+  cleanup.
+
+Use Lua sequences for arguments, arrays and structs, tables keyed by dictionary
+keys for dictionaries, and `{signature = ..., value = ...}` for variants.
+`ay` uses a binary string. `t` accepts a nonnegative integer or decimal string;
+values above `math.maxinteger` arrive as strings.
 
 Signature `h` uses owned descriptor userdata. `hw.dbus_fd(integer_fd)` and received
 FDs hold close-on-exec duplicates. `fd:fileno()` borrows the number;
@@ -977,12 +1055,15 @@ The source revision and offered types are checked before starting capture.
 
 The frontend returns a permission-scoped PipeWire remote. Target streams using
 their `pipewire-serial` (`t`) property with `PW_KEY_TARGET_OBJECT`.
-Streams deliver BGRA
-frames within 4096×4096 and renegotiate dimensions on resize. Each invocation
-supports up to eight portal sessions, with one source per selection or up to four
-when `multiple` is enabled. Snapshots publish up to 512 sources within a 2 MiB
-metadata budget.
+Streams deliver BGRA frames within 4096×4096 and renegotiate dimensions on
+resize. After the initial frame, capture pauses while the stream has no
+consumer. Each invocation supports up to eight portal sessions, with one
+source per selection or up to four when `multiple` is enabled. Snapshots
+publish up to 512 sources within a 2 MiB metadata budget.
+
 Closing, caller departure, source loss and shutdown release sessions and streams.
+If PipeWire disconnects, sessions using it close and appear in `failures`.
+A new selection can reconnect after PipeWire returns.
 
 Sessions expose requested `persist_mode` (0, 1 or 2) and optional validated
 `restore_data`. `choose` may grant no greater persistence than requested.
@@ -1186,6 +1267,7 @@ with a default action and up to three buttons each.
 ### Interactive children
 
 `hw.process.start(argv, options)` starts a child with nonblocking parent-side pipes.
+It returns a handle or `nil, error`. Each invocation has 64 process slots.
 `timeout` (0–24 h in milliseconds; zero disables expiry) and
 `output_limit` (0–16 MiB **per captured stream**) are
 required. Exceeding the output limit retains a bounded tail and marks the result
@@ -1226,9 +1308,9 @@ assert(p:close_input())
 - `p:on_exit(callback)` delivers `(p, result)` after pending output. `result`
   includes `outcome`, `exit_code`, `signal`, `stdout`, `stderr`, `truncated`,
   `stdin_discarded` and an optional `error`. `p:result()` returns the same
-  fields after completion. `p:start(argv, options)` starts another child on
-  the handle and resets the stream offsets and result. A cancelled child must
-  finish draining before restart.
+  fields after completion. `p:start(argv, options)` returns `true` for a new
+  child or `nil, error`. Success resets the stream offsets and result.
+  A cancelled child must finish draining before restart.
 - `close()` requests cancellation without waiting, suppresses callbacks and
   returns signal success or an error. After cancellation or timeout the
   runtime closes any remaining output pipes once the child exits, even if
@@ -1252,11 +1334,13 @@ seconds for elapsed-time measurements. `hw.on_clock_change(callback)` schedules
 an initial call and observes wall-clock adjustments and `/etc/localtime`
 changes. The callback takes no arguments. Pass `nil` to unsubscribe.
 
-`hw.timer(milliseconds, callback [, repeating])` returns a timer. Delay is a
-nonnegative integer and must be positive for repeating timers. The callback
-receives `(timer, ticks)` with elapsed ticks coalesced. Use `timer:start(ms
-[, repeating])`, `stop()`, `on_tick(callback)` and `close()`. Stopped and
-expired timers keep their slots until closed. Each invocation has 128 slots.
+`hw.timer(ms, callback [, repeating])` returns a timer or `nil, error`.
+The delay is a nonnegative integer, positive for repeating timers. The
+callback receives `(timer, ticks)` with elapsed ticks coalesced.
+`timer:start(ms [, repeating])` returns `true` or `nil, error`.
+`stop()` disarms the timer and `on_tick(callback)` replaces its callback.
+Stopped and expired timers keep one of the invocation's 128 slots until
+`close()` releases the slot and clears the callback.
 
 ### Clipboard and files
 
@@ -1281,8 +1365,8 @@ assert(hw.clipboard.read(seat, types[1], {file = destination, limit = 32 * 1024 
     function(count, err) assert(count, err) end))
 ```
 
-Representations accept a readable sealed descriptor, `{mime = "...", file = path}` or
-`{mime = "...", data = bytes}`.
+Each representation needs a unique `mime` and exactly one of `fd` (a readable
+sealed descriptor), `file` (a path) or `data` (bytes).
 
 One write publishes up to 16 MIME representations. Encode captured frames
 asynchronously before publishing. Inline data is binary (16 MiB total). Descriptor
@@ -1314,8 +1398,8 @@ There is no automatic reading, history or ownership reclamation. Applications
 choose which non-sensitive offers to read, retain and explicitly republish.
 Before republishing asynchronously collected data, compare the selection revision
 with a fresh snapshot so a newer selection is not overwritten.
-All clipboard reads and writes share 16 transfers until completion, disconnect
-or invocation closure.
+Each invocation can receive 16 transfers and send 16 transfers concurrently.
+Clipboard and drag-and-drop share these limits.
 
 #### Drag-and-drop
 
@@ -1332,12 +1416,15 @@ retain their payload after the drag source is retired.
 or directory and return its path; the caller removes it. `hw.fs.mkdir(path)`
 creates one directory. `hw.fs.create(path, bytes)` requires a new destination.
 `hw.fs.write(path, bytes)` atomically replaces it. `hw.fs.read(path, limit)`
-reads a bounded file. `hw.fs.watch(path, callback [, directory])` watches a
-file by name or, with `directory = true`, a directory's immediate children.
-The callback receives `(watch, event)`. On `event.overflow`, reread the
-source. On `event.invalidated`, call `watch:start(path [, directory])` once
-the directory exists again. `watch:on_change(callback)` replaces the callback;
-`watch:close()` releases one of the invocation's 64 slots.
+reads a bounded file.
+
+`hw.fs.watch(path, callback [, directory])` returns a watch or `nil, error`.
+It watches a file by name or, with `directory = true`, a directory's immediate
+children. The callback receives `(watch, event)`. On `event.overflow`, reread
+the source. On `event.invalidated`, restart once the directory exists again.
+`watch:start(path [, directory])` returns `true` or `nil, error`. Failure
+preserves the current watch and pending changes. `watch:on_change(callback)`
+replaces the callback; `watch:close()` clears it and releases one of 64 slots.
 
 For existing preferences use `hw.fs.update(path, limit, edit)`. It takes
 an exclusive, nonblocking lock on `path .. ".lock"` **before reading**, passes
@@ -1400,27 +1487,32 @@ streams exclusive until the connection closes.
 
 ### Polkit authentication
 
-`hw.polkit()` opens the login session's authentication agent. Use `on_status`
-for registration changes. `on_event` receives `(agent, event)`:
+`hw.polkit {session = id, locale = locale}` registers the login session's
+authentication agent asynchronously. Both options are optional. `hw.polkit()`
+shares the agent. `on_status` receives `(agent)` initially and on changes;
+`status()` reports `phase` (`connecting`, `ready`, `failed`, `closed`) and
+optional `error`. `on_event` receives `(agent, event)`:
 
 | `event.kind` | Fields and response |
 |---|---|
-| `request` | `id`, `message`, `icon`, `identities`. Call `agent:authenticate(id, uid)` or `agent:cancel(id)`. |
+| `request` | `id`, `action`, `message`, `icon`, `details`, `identities`. Call `agent:authenticate(id, uid)` or `agent:cancel(id)`. |
 | `prompt` | `id`, `prompt`, `text`, `echo`. Call `agent:respond(id, prompt, response)`. |
-| `info`, `error` | `text` |
-| `completed` | `authorized`, `cancelled` |
+| `info`, `error` | `id`, `text` |
+| `completed` | `id`, `authorized`, `cancelled` |
 
-`hw.polkit` accepts optional `session` and `locale`. Request and prompt IDs are
-opaque decimal strings. Choose one of the offered
+Request and prompt IDs are decimal strings. Choose one of the offered
 `{uid, name}` identities. Each response belongs to one prompt and accepts up
 to 4095 bytes of single-line text (NUL, CR and LF are invalid). Mask input
 when `echo` is false and clear the editor after submission or dismissal.
 `completed` reports authentication; Polkit returns the authorization decision
 to the requesting application.
 
-One request stays active until completion, cancellation or authority loss.
-`close()` releases the registration and callbacks; `restart()` registers
-with the original options.
+Only one request can be active. Cancellation or authority loss retires the
+prompt and queues a cancelled completion. At 32 undelivered events, the agent
+rejects new requests until callbacks free space. `restart()` uses the original
+options and requires no active request or undelivered events. Like `authenticate`,
+`respond` and `cancel`, it returns `true` or `nil, error`. `close()` cancels
+active work and discards events and callbacks.
 
 ### Workspace captures
 
@@ -1452,11 +1544,13 @@ delivery and releases the session; already delivered image sources remain valid.
 Workspace removal ends capture with `"unavailable"`. Workspace captures remain
 active across window-catalog restarts and closure.
 
-Each invocation allows eight active window, workspace, output, recording or portal captures and 128 MiB of capture
-buffers per invocation, with a 64 MiB per-buffer limit. Integer
+Window, workspace, output, recording and portal captures share eight slots
+and 128 MiB of buffers per invocation, with a 64 MiB per-buffer limit. Integer
 `max_width` and `max_height` default to 4096 and accept 1–8192;
-`max_fps` defaults to 30 and accepts 1–60. `once = true` closes after the first
-frame; `cursor = true` includes the pointer.
+`max_fps` limits capture requests to 1–60 per second (default 30).
+The compositor may wait for content to change before delivering another frame.
+`once = true` releases the slot before calling back with the first frame.
+`cursor = true` includes the pointer.
 Frames preserve aspect ratio and are downscaled after capture: these dimensions
 bound delivered images, while compositor buffers retain their native size.
 Retained frame sources share the image subsystem's separate 128 MiB budget.
@@ -1465,7 +1559,7 @@ Release captures when their previews leave the viewport.
 ### Images
 
 Image sources support PNG, JPEG, WebP and SVG. `hw.media.load_image(options, callback)`
-loads a source independently of a surface:
+returns a load handle or `nil, error`:
 
 ```lua
 local operation = assert(hw.media.load_image({
@@ -1512,8 +1606,8 @@ composes 1–8 images over black, with scaling and clipping. Dimensions are at m
 `hw.media.record({path = ..., output = name,
 max_fps = 30, crop = {x = ..., y = ..., width = ..., height = ...}}, callback)`
 records H.264 video in Matroska. Select an output with `output = name` or a window
-with `window = catalog_id`. Crop is optional and uses captured pixel coordinates.
-Capture dimensions are limited to 4096 per axis, preserving aspect ratio.
+with `window = catalog_id`. Frames retain their aspect ratio within 4096×4096.
+Optional `crop` coordinates refer to pixels after rotation and scaling.
 
 Set `microphone` and/or `monitor` to PulseAudio source names. A sink's
 monitor source captures its playback. Two sources mix at equal gain into a
@@ -1521,11 +1615,11 @@ monitor source captures its playback. Two sources mix at equal gain into a
 latency correction and silence for missing samples. Omit `output` and `window`
 for audio-only Matroska. Recording currently requires a GUI invocation.
 
-If an audio source or the audio server disconnects after setup, capture stops
-and the recorder finalizes queued frames and buffered audio. A saved file has
+If the window, output, audio source or audio server disappears, the recorder
+finalizes queued frames and buffered audio. A saved file has
 `success = true` and `warning = "recording source disconnected"`. Check
 `warning` to distinguish an early finish from `stop()`. Setup, encoding and
-publication errors still report failure.
+publication errors still report failure, as does losing video before the first frame.
 
 For example, pass the destination and monitor source after `--`, optionally
 followed by an output name and a microphone source:
@@ -1543,6 +1637,7 @@ PNG and recording operations expose `status()`, `stop()` and `close()`.
 `stop()` finalizes a recording; `close()` cancels and suppresses delivery.
 Completion calls `callback(operation, result)` with `success`, `path`, `error`,
 `bytes` and `frames`. Status also includes `phase` and `dropped` frames.
+`bytes`, `frames` and `dropped` are decimal strings.
 An invocation admits four media operations. Recording queues two frames, drops
 excess frames, and fails at 8 GiB. Recording continues until stopped, cancelled
 or its capture source is lost.
@@ -1556,17 +1651,27 @@ failure reports that the file was published but durability is uncertain.
 
 ## Embedding
 
-Use `find_package(hyprworks CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
+Use `find_package(hyprworks 0.9.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
 The shared libraries use full-version SONAMEs. Rebuild native clients for each
 release. `hyprworks::lua::check_entry(path)` returns `std::expected<void,
 std::string>` and performs the same syntax check as `hyprworks --check`.
 
+`desktop::DesktopEntries::launch(id, uris, action, activation_token, scope)`
+requires only the desktop ID. The other arguments default to empty.
+
 Native `host::ProcessOptions::stdin_fd` borrows an input descriptor through
 `Process::start()`, which duplicates it into the child. It is mutually exclusive
 with `stdin_file` and terminal mode.
 
-An embedder owns `hyprworks::lua::Invocation`, calls `load()` and `run()`, and
-keeps it alive through cross-thread quit/reload requests. Native-only hosts
-drive each connection's `prepare_wait()` and `dispatch()` themselves.
+`hyprworks::lua::Invocation` defaults to headless. Pass `hyprworks::lua::EventLoop::gui`
+for Wayland. `load(path, arguments, watch)` executes the entry; `run()` drives the
+event loop and closes the invocation. If `reload_requested()` is true, create
+a fresh invocation. Otherwise read `exit_code()`. Keep the invocation alive
+through cross-thread calls to `request_quit()` and `request_reload()`.
+
+Native-only hosts drive each connection's `prepare_wait()` and `dispatch()`.
+If the host queues events, pass the undelivered count as `retained` to
+`dispatch` for Polkit, shortcuts and menus, and to `prepare_wait`, `invoke`
+and `close` for notifications. It defaults to zero.

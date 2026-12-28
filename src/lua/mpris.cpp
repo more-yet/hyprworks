@@ -97,7 +97,7 @@ int player_action(lua_State* lua, Submit submit) {
 
 int media_action(lua_State* lua) {
     static const char* actions[] = {"play", "pause", "play_pause", "stop", "next", "previous", "raise", "quit", nullptr};
-    const auto action = check_option(lua, 3, nullptr, actions);
+    const auto action = check_option(lua, 3, actions);
     return player_action(lua, [&](auto& connection, const auto& key) { return connection.action(key, static_cast<mpris::Action>(action)); });
 }
 

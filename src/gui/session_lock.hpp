@@ -24,7 +24,8 @@ struct SessionLock {
     logind::Connection login;
     logind::WaitSet login_wait;
     std::size_t authentication_offset = 0, login_offset = 0;
-    std::string pam_service, report_error, report_owner;
+    std::string pam_service, report_error;
+    std::optional<std::uint64_t> report_session;
     std::shared_ptr<const authentication::Prompt> prompt;
     std::shared_ptr<const authentication::Result> result;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> surfaces_pending;
@@ -35,6 +36,7 @@ struct SessionLock {
     explicit SessionLock(Gui& gui);
     ~SessionLock();
     void start();
+    void cancel_authentication();
     void unlock();
     void add_output(Output& output);
     bool active() const;

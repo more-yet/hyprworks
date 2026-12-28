@@ -85,6 +85,7 @@ struct NotificationServer::State {
     Status status;
     std::vector<Notification> notifications;
     std::vector<Event> events;
+    std::size_t retained = 0;
     std::uint32_t last_id = 0;
     std::uint64_t generation = 0;
     bool more = false;
@@ -95,9 +96,13 @@ struct NotificationServer::State {
         bus = sd_bus_close_unref(bus); more = false; callback_error = {};
     }
 
-    void ready(std::size_t event_count = 1) const {
+    bool full(std::size_t queued, std::size_t count = 1) const {
+        return queued >= 256 || events.size() + count > 256 - queued;
+    }
+
+    void ready(std::size_t queued, std::size_t count = 1) const {
         if (status.phase != Phase::ready) throw std::runtime_error("notification server is not ready");
-        if (events.size() + event_count > 256) throw std::length_error("notification event queue is full");
+        if (full(queued, count)) throw std::length_error("notification event queue is full");
     }
 
     void close(std::size_t index, CloseReason reason) {
@@ -110,7 +115,7 @@ struct NotificationServer::State {
     static int acquired(sd_bus_message* message, void* data, sd_bus_error*) noexcept {
         auto& state = *static_cast<State*>(data);
         try {
-            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(error->message ? error->message : error->name);
+            if (const auto* error = sd_bus_message_get_error(message)) throw std::runtime_error(dbus::error_message(error));
             std::uint32_t reply;
             require(sd_bus_message_read(message, "u", &reply));
             if (reply != 1 && reply != 4) throw std::runtime_error("another notification server owns the name");
@@ -140,7 +145,7 @@ struct NotificationServer::State {
     static int notify(sd_bus_message* message, void* data, sd_bus_error* error) noexcept {
         auto& state = *static_cast<State*>(data);
         try {
-            state.ready();
+            state.ready(state.retained);
             Notification notification;
             std::size_t bytes = 0;
             notification.sender = sd_bus_message_get_sender(message);
@@ -191,10 +196,11 @@ struct NotificationServer::State {
             require(sd_bus_message_read(message, "u", &id));
             const auto found = std::ranges::find(state.notifications, id, &Notification::id);
             if (found == state.notifications.end()) throw std::runtime_error("unknown notification");
-            state.ready();
+            state.ready(state.retained);
             state.close(static_cast<std::size_t>(found - state.notifications.begin()), CloseReason::requested);
             return sd_bus_reply_method_return(message, "");
-        } catch (const std::exception& exception) { return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "%s", exception.what()); }
+        } catch (const std::length_error& exception) { return sd_bus_error_setf(error, SD_BUS_ERROR_LIMITS_EXCEEDED, "%s", exception.what()); }
+        catch (const std::exception& exception) { return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "%s", exception.what()); }
     }
 };
 
@@ -241,19 +247,19 @@ void NotificationServer::stop() noexcept {
     state_->disconnect(); state_->status = {}; state_->notifications.clear(); state_->events.clear(); ++state_->generation;
 }
 
-std::expected<void, std::string> NotificationServer::close(std::uint32_t id, CloseReason reason) {
+std::expected<void, std::string> NotificationServer::close(std::uint32_t id, CloseReason reason, std::size_t retained) {
     try {
         auto& state = *state_;
         const auto found = std::ranges::find(state.notifications, id, &Notification::id);
         if (found == state.notifications.end() || static_cast<unsigned>(reason) < 1 || static_cast<unsigned>(reason) > 4)
             throw std::runtime_error("unknown notification or close reason");
-        state.ready();
+        state.ready(retained);
         state.close(static_cast<std::size_t>(found - state.notifications.begin()), reason);
         ++state.generation; return {};
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
 
-std::expected<void, std::string> NotificationServer::invoke(std::uint32_t id, const std::string& action, const std::string& activation_token) {
+std::expected<void, std::string> NotificationServer::invoke(std::uint32_t id, const std::string& action, const std::string& activation_token, std::size_t retained) {
     try {
         auto& state = *state_;
         const auto found = std::ranges::find(state.notifications, id, &Notification::id);
@@ -263,7 +269,7 @@ std::expected<void, std::string> NotificationServer::invoke(std::uint32_t id, co
         const auto resident_hint = found->hints.find("resident");
         const bool* hint = resident_hint == found->hints.end() ? nullptr : std::get_if<bool>(&resident_hint->second);
         const bool resident = hint && *hint;
-        state.ready(resident ? 1 : 2);
+        state.ready(retained, resident ? 1 : 2);
         if (!activation_token.empty()) check(sd_bus_emit_signal(state.bus, path, interface, "ActivationToken", "us", id, activation_token.c_str()));
         check(sd_bus_emit_signal(state.bus, path, interface, "ActionInvoked", "us", id, action.c_str()));
         state.events.push_back({EventKind::action, id, CloseReason::undefined, action, false});
@@ -272,13 +278,16 @@ std::expected<void, std::string> NotificationServer::invoke(std::uint32_t id, co
     } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
 
-WaitSet NotificationServer::prepare_wait() {
+WaitSet NotificationServer::prepare_wait(std::size_t retained) {
     auto& state = *state_;
     WaitSet wait; wait.generation = ++state.generation;
     if (!state.bus) return wait;
     dbus::prepare(state.bus, wait.fd, wait.deadline);
-    for (const auto& notification : state.notifications)
-        if (notification.expires_at && (!wait.deadline || *notification.expires_at < *wait.deadline)) wait.deadline = notification.expires_at;
+    state.retained = retained;
+    if (!state.full(retained)) {
+        for (const auto& notification : state.notifications)
+            if (notification.expires_at && (!wait.deadline || *notification.expires_at < *wait.deadline)) wait.deadline = notification.expires_at;
+    }
     if (state.more || !state.events.empty()) wait.deadline = Clock::time_point::min();
     return wait;
 }
@@ -294,7 +303,7 @@ Update NotificationServer::dispatch(const WaitSet& ready) {
         state.more = dbus::process(state.bus, state.callback_error);
         const auto now = Clock::now();
         if (state.status.phase == Phase::ready) {
-            for (std::size_t i = 0; i < state.notifications.size() && state.events.size() < 256;)
+            for (std::size_t i = 0; i < state.notifications.size() && !state.full(state.retained);)
                 if (state.notifications[i].expires_at && now >= *state.notifications[i].expires_at) state.close(i, CloseReason::expired);
                 else ++i;
         }

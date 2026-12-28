@@ -17,6 +17,7 @@ constexpr char authority_interface[] = "org.freedesktop.PolicyKit1.Authority";
 constexpr char agent_path[] = "/org/hyprworks/AuthenticationAgent";
 constexpr char agent_interface[] = "org.freedesktop.PolicyKit1.AuthenticationAgent";
 constexpr char cancelled_error[] = "org.freedesktop.PolicyKit1.Error.Cancelled";
+constexpr std::size_t event_limit = 32;
 using dbus::check;
 using dbus::require;
 
@@ -53,6 +54,7 @@ struct Agent::State {
     std::string owner, cookie;
     std::shared_ptr<const Request> request;
     std::vector<Event> events;
+    std::size_t event_capacity = event_limit;
     std::uint64_t generation = 0, last_id = 0, last_prompt = 0, prompt = 0;
     std::optional<bool> authorization;
     bool more = false, status_pending = false;
@@ -69,7 +71,7 @@ struct Agent::State {
     void release() noexcept {
         release_session();
         if (call) sd_bus_reply_method_errorf(call.get(), cancelled_error, "Authentication cancelled");
-        call.reset(); request.reset(); cookie.clear(); events.clear(); owner.clear();
+        call.reset(); request.reset(); cookie.clear(); owner.clear();
         registration = sd_bus_slot_unref(registration);
         object = sd_bus_slot_unref(object); owner_watch = sd_bus_slot_unref(owner_watch);
         bus = sd_bus_close_unref(bus);
@@ -83,15 +85,13 @@ struct Agent::State {
     void fail(const std::string& error) {
         const auto id = request ? request->id : 0;
         std::erase_if(events, [id](const auto& event) { return event.kind != EventKind::completed || event.id == id; });
-        auto completed = std::move(events);
         release();
-        events = std::move(completed);
         status = {Phase::failed, error}; status_pending = true; ++generation;
         if (id) events.push_back({.kind = EventKind::completed, .id = id, .request = {}, .text = {}, .cancelled = true});
     }
 
     void message(EventKind kind, const char* text, bool echo = false) {
-        if (events.size() == 32) throw std::runtime_error("authentication event limit reached (32)");
+        if (events.size() >= event_capacity) throw std::runtime_error("authentication event limit reached (32)");
         const auto length = strnlen(text, 16385);
         if (length > 16384 || !g_utf8_validate(text, static_cast<gssize>(length), nullptr))
             throw std::runtime_error("invalid authentication message");
@@ -105,7 +105,6 @@ struct Agent::State {
     }
 
     void initiate(std::uint32_t uid) {
-        release_session();
         auto* identity = polkit_unix_user_new(static_cast<int>(uid));
         session = polkit_agent_session_new(identity, cookie.c_str());
         g_object_unref(identity);
@@ -136,8 +135,10 @@ struct Agent::State {
 
     void finish(bool success, bool cancelled) {
         const auto id = request->id;
-        std::erase_if(events, [id](const auto& event) { return event.id == id && event.kind == EventKind::prompt; });
-        if (events.size() == 32) throw std::runtime_error("authentication event limit reached (32)");
+        std::erase_if(events, [id](const auto& event) {
+            return event.id == id && (event.kind == EventKind::request || event.kind == EventKind::prompt);
+        });
+        if (events.size() == event_limit) throw std::runtime_error("authentication event limit reached (32)");
         events.push_back({.kind = EventKind::completed, .id = id, .request = {}, .text = {},
             .authorized = success, .cancelled = cancelled});
         release_session();
@@ -150,7 +151,7 @@ struct Agent::State {
         auto& state = *static_cast<State*>(data);
         try {
             if (const auto* error = sd_bus_message_get_error(message))
-                throw std::runtime_error(error->message ? error->message : error->name);
+                throw std::runtime_error(dbus::error_message(error));
             state.owner = sd_bus_message_get_sender(message);
             state.status = {Phase::ready, {}}; state.status_pending = true;
         } catch (...) { state.callback_error = std::current_exception(); }
@@ -176,6 +177,8 @@ struct Agent::State {
         auto& state = *static_cast<State*>(data);
         if (!state.trusted(message)) return sd_bus_error_set_const(error, SD_BUS_ERROR_ACCESS_DENIED, "Only the registered Polkit authority may authenticate");
         if (state.request) return sd_bus_error_set_const(error, "org.freedesktop.PolicyKit1.Error.Failed", "An authentication request is already active");
+        if (state.events.size() >= state.event_capacity)
+            return sd_bus_error_set_const(error, SD_BUS_ERROR_LIMITS_EXCEEDED, "Authentication event limit reached (32)");
         try {
             auto request = std::make_shared<Request>();
             std::size_t bytes = 0;
@@ -230,7 +233,6 @@ struct Agent::State {
             check(sd_bus_message_exit_container(message));
             if (bytes > 65536 || request->action.empty() || request->identities.empty())
                 throw std::runtime_error("invalid authentication request or metadata exceeds 64 KiB");
-            if (state.events.size() == 32) throw std::runtime_error("authentication event limit reached (32)");
             if (state.last_id == UINT64_MAX) throw std::runtime_error("authentication request identifiers exhausted");
             request->id = ++state.last_id;
             state.events.push_back({.kind = EventKind::request, .id = request->id, .request = request, .text = {}});
@@ -261,10 +263,11 @@ bool Agent::pending(std::uint64_t id, std::uint64_t prompt) const noexcept {
     return state.request && state.request->id == id && (!prompt || state.prompt == prompt);
 }
 void Agent::stop() noexcept {
-    state_->release(); state_->status = {}; state_->status_pending = true; ++state_->generation;
+    state_->release(); state_->events.clear(); state_->status = {}; state_->status_pending = true; ++state_->generation;
 }
 
 std::expected<void, std::string> Agent::start(const Options& options, const std::string& address) {
+    if (state_->request || !state_->events.empty()) return std::unexpected("Polkit authentication or events are pending");
     if (options.session.size() > 256 || options.locale.size() > 256 ||
         options.session.contains('\0') || options.locale.contains('\0'))
         return std::unexpected("invalid Polkit session or locale");
@@ -296,9 +299,9 @@ std::expected<void, std::string> Agent::start(const Options& options, const std:
             SD_BUS_VTABLE_END
         };
         check(sd_bus_add_object_vtable(state.bus, &state.object, agent_path, agent_interface, vtable, &state));
-        check(sd_bus_add_match(state.bus, &state.owner_watch,
+        check(sd_bus_add_match_async(state.bus, &state.owner_watch,
             "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.PolicyKit1'",
-            State::owner_changed, &state));
+            State::owner_changed, nullptr, &state));
         auto message = dbus::method(state.bus, authority, authority_path, authority_interface, "RegisterAuthenticationAgent");
         check(sd_bus_message_append(message.get(), "(sa{sv})ss", "unix-session", 1, "session-id", "s", session.c_str(), locale.c_str(), agent_path));
         check(sd_bus_call_async(state.bus, &state.registration, message.get(), State::registered, &state, UINT64_MAX));
@@ -331,11 +334,12 @@ WaitSet Agent::prepare_wait() {
     return wait;
 }
 
-Update Agent::dispatch(const WaitSet& ready) {
+Update Agent::dispatch(const WaitSet& ready, std::size_t retained) {
     auto& state = *state_;
     if (ready.generation != state.generation || ready.fds[0].fd != (state.bus ? sd_bus_get_fd(state.bus) : -1)) return {};
     ++state.generation;
     if (state.bus) try {
+        state.event_capacity = retained < event_limit ? event_limit - retained : 0;
         state.more = dbus::process(state.bus, state.callback_error);
         for (int i = 0; i < state.poll_count; ++i)
             state.polls[static_cast<std::size_t>(i)].revents = static_cast<gushort>(ready.fds[static_cast<std::size_t>(i) + 1].revents);

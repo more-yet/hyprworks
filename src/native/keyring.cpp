@@ -194,7 +194,7 @@ struct Connection::State {
         std::string label, collection;
         std::optional<Secret> value;
         unsigned removed = 0;
-        bool unlock = false, submitted = false, terminal = false, cancel_requested = false;
+        bool unlock = false, submitted = false, cancel_requested = false;
 
         Operation(Kind kind, std::uint64_t id, std::span<const Attribute> values)
             : kind(kind), id(id) {
@@ -220,7 +220,7 @@ struct Connection::State {
     Status status{Phase::connecting, {}};
     std::unique_ptr<Operation> operation;
     std::optional<Result> result;
-    bool opening = true, opening_cancel_requested = false, stopping = false, done = false;
+    bool stopping = false;
 
     State() {
         if (active_contexts.fetch_add(1) >= 8) {
@@ -238,49 +238,49 @@ struct Connection::State {
     }
     ~State() {
         g_clear_object(&opening_cancel);
-        g_main_context_unref(context);
-        ::close(fd);
-        if (!done) active_contexts.fetch_sub(1);
+        if (context) {
+            g_main_context_unref(context);
+            active_contexts.fetch_sub(1);
+        }
+        if (fd >= 0) ::close(fd);
     }
 
     void notify() noexcept {
+        if (stopping) return;
         const std::uint64_t value = 1;
         while (::write(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
     }
 
-    void cancel_operation(ActionOutcome outcome, const char* error) {
-        if (!operation || operation->terminal) return;
+    bool cancel_operation(ActionOutcome outcome, const char* error) {
+        if (!operation || operation->cancel_requested || result) return false;
         Result completed;
         completed.id = operation->id;
         completed.outcome = outcome;
         completed.may_have_executed = operation->submitted;
         completed.error = error;
         result = std::move(completed);
-        operation->terminal = true;
         operation->cancel_requested = true;
-        notify();
-        g_main_context_wakeup(context);
+        return true;
     }
 
     void fail(const char* error) {
         std::lock_guard lock(mutex);
         if (stopping) return;
         status = {Phase::failed, error};
-        opening_cancel_requested = true;
         cancel_operation(ActionOutcome::failed, error);
         notify();
     }
 
     bool opening_live() {
         std::lock_guard lock(mutex);
-        return opening && status.phase == Phase::connecting && !stopping && !opening_cancel_requested;
+        return status.phase == Phase::connecting && !stopping;
     }
 
-    void finish_open(bool success, const char* error = "Secret Service is unavailable") {
+    void finish_open(bool success) {
         std::lock_guard lock(mutex);
-        opening = false;
+        g_clear_object(&opening_cancel);
         if (!stopping && status.phase == Phase::connecting)
-            status = success ? Status{Phase::ready, {}} : Status{Phase::failed, error};
+            status = success ? Status{Phase::ready, {}} : Status{Phase::failed, "Secret Service is unavailable"};
         notify();
     }
 
@@ -318,17 +318,15 @@ struct Connection::State {
 
     bool operation_live() {
         std::lock_guard lock(mutex);
-        return !operation->terminal && !stopping && status.phase == Phase::ready;
+        return !operation->cancel_requested;
     }
 
     void finish_operation(Result completed) {
         std::lock_guard lock(mutex);
         completed.id = operation->id;
         completed.may_have_executed = operation->submitted;
-        if (!operation->terminal && !stopping) result = std::move(completed);
-        operation->terminal = true;
+        if (!operation->cancel_requested) result = std::move(completed);
         operation->stage = Stage::complete;
-        notify();
     }
 
     static void set_error(Result& completed, GError* error) {
@@ -487,13 +485,13 @@ struct Connection::State {
             {
                 std::lock_guard lock(mutex);
                 shutting_down = stopping || status.phase == Phase::failed;
-                if ((opening_cancel_requested || shutting_down) && !g_cancellable_is_cancelled(opening_cancel))
+                if (shutting_down && opening_cancel && !g_cancellable_is_cancelled(opening_cancel))
                     cancel_opening = G_CANCELLABLE(g_object_ref(opening_cancel));
                 if (operation) {
                     if (operation->cancel_requested && !g_cancellable_is_cancelled(operation->cancellable))
                         cancel_request = G_CANCELLABLE(g_object_ref(operation->cancellable));
                     const bool ready = operation->stage != Stage::pending && operation->stage != Stage::complete;
-                    if (ready && (shutting_down || operation->terminal)) operation->stage = Stage::complete;
+                    if (ready && operation->cancel_requested) operation->stage = Stage::complete;
                     else if (ready && status.phase == Phase::ready && !lifetime.pending) {
                         request = operation.get();
                         issue = operation->stage;
@@ -505,7 +503,7 @@ struct Connection::State {
                         notify();
                     }
                 }
-                finished = !opening && !operation && shutting_down;
+                finished = !opening_cancel && !operation && shutting_down;
             }
             released.reset();
             if (cancel_opening) { g_cancellable_cancel(cancel_opening); g_object_unref(cancel_opening); }
@@ -535,7 +533,6 @@ struct Connection::State {
             lifetime.retain(G_OBJECT(service));
             g_clear_object(&service);
         }
-        g_clear_object(&opening_cancel);
         while (lifetime.pending) g_main_context_iteration(context, true);
         bool drained = false;
         auto* barrier = g_idle_source_new();
@@ -550,9 +547,8 @@ struct Connection::State {
         g_main_context_pop_thread_default(context);
         {
             std::lock_guard lock(mutex);
+            g_clear_pointer(&context, g_main_context_unref);
             active_contexts.fetch_sub(1);
-            done = true;
-            notify();
         }
     }
 
@@ -570,7 +566,7 @@ Connection::~Connection() { stop(); }
 std::expected<void, std::string> Connection::start() {
     if (state_) {
         std::lock_guard lock(state_->mutex);
-        if (state_->operation || state_->opening || (state_->stopping && !state_->done))
+        if (state_->operation || state_->opening_cancel || (state_->stopping && state_->context))
             return std::unexpected("a keyring operation is still draining");
         if (state_->result) return std::unexpected("a keyring result awaits delivery");
     }
@@ -583,8 +579,8 @@ std::expected<void, std::string> Connection::start() {
         status_ = {Phase::connecting, {}};
         ++generation_;
         return {};
-    } catch (const std::exception&) {
-        status_ = {Phase::failed, "cannot start keyring async context (limit 8, including draining connections)"};
+    } catch (const std::exception& error) {
+        status_ = {Phase::failed, error.what()};
         return std::unexpected(status_.error);
     }
 }
@@ -594,19 +590,20 @@ std::optional<Result> Connection::stop() noexcept {
     status_ = {};
     if (!state_) return {};
     std::lock_guard lock(state_->mutex);
+    if (state_->stopping) return {};
     state_->stopping = true;
-    state_->opening_cancel_requested = true;
+    ::close(std::exchange(state_->fd, -1));
     state_->cancel_operation(ActionOutcome::cancelled, "");
     auto result = std::exchange(state_->result, {});
     if (result) result->secret.reset();
-    g_main_context_wakeup(state_->context);
+    if (state_->context) g_main_context_wakeup(state_->context);
     return result;
 }
 
 bool Connection::draining() const noexcept {
     if (!state_) return false;
     std::lock_guard lock(state_->mutex);
-    return state_->stopping && !state_->done;
+    return state_->stopping && state_->context;
 }
 
 const Status& Connection::status() const noexcept { return status_; }
@@ -695,9 +692,11 @@ std::expected<std::uint64_t, std::string> Connection::remove(std::span<const Att
 std::expected<void, std::string> Connection::cancel(std::uint64_t id) {
     if (!state_) return std::unexpected("unknown keyring request");
     std::lock_guard lock(state_->mutex);
-    if (!state_->operation || state_->operation->id != id || state_->operation->terminal || state_->stopping)
+    if (!state_->operation || state_->operation->id != id || state_->stopping ||
+        !state_->cancel_operation(ActionOutcome::cancelled, ""))
         return std::unexpected("unknown keyring request");
-    state_->cancel_operation(ActionOutcome::cancelled, "");
+    state_->notify();
+    g_main_context_wakeup(state_->context);
     ++generation_;
     return {};
 }
