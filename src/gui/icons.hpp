@@ -12,11 +12,15 @@ struct IconTheme {
     struct Directory {
         std::string path;
         double minimum, maximum;
-        std::size_t theme, root;
+    };
+    struct Layer {
+        std::vector<std::string> roots;
+        std::vector<Directory> directories;
+        std::vector<std::size_t> order;
+        int pixels = 0;
     };
     std::string name;
-    std::vector<std::string> search_roots;
-    std::vector<Directory> directories;
+    std::vector<Layer> layers;
     std::vector<std::string> fallback_paths;
     std::map<std::pair<std::string, int>, std::string> paths;
 };

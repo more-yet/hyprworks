@@ -406,7 +406,7 @@ void prepare_displays(Displays& displays, WaitSet& wait) {
 int dispatch_displays(Displays& displays) {
     auto* lua = displays.gui.owner.lua;
     if (std::exchange(displays.pending, false) &&
-        dispatch_callback(lua, displays, displays.on_change, displays.generation, [](lua_State*) { return 0; }) < 0) return -1;
+        dispatch_callback(lua, displays, displays.on_change, displays.generation) < 0) return -1;
     for (std::size_t i = 0; i < displays.configurations.size() && displays.on_result >= 0;) {
         if (!displays.configurations[i]->complete) { ++i; continue; }
         const auto result = displays.configurations[i]->result;

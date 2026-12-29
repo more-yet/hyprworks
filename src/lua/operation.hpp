@@ -18,6 +18,8 @@ struct OperationBinding {
 
 int run_operation(lua_State* lua, int callback, Operation::Work work);
 void push_field(lua_State* lua, const Field& value);
+void push_record(lua_State* lua, const FileEntry& entry);
+void push_record(lua_State* lua, const ProcessEntry& entry);
 int dispatch_operations(InvocationState& state);
 void register_operations(lua_State* lua);
 

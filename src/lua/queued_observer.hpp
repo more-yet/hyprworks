@@ -41,8 +41,6 @@ struct LogindBinding : QueuedObserver<logind::Connection, ActionResult> {};
 struct PowerProfilesBinding : QueuedObserver<power_profiles::Connection, ActionResult> {};
 struct StorageBinding : QueuedObserver<storage::Connection, storage::Result> {};
 
-void push_storage_result(lua_State* lua, const storage::Result& result);
-
 template<auto Handle>
 int queued_status(lua_State* lua) {
     const auto& binding = Handle(lua, true);

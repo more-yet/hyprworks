@@ -40,11 +40,11 @@ auto descriptors(Prepared& wait) {
     else return std::span(wait.fds);
 }
 
-template<class Binding, class Push>
-int deliver_events(lua_State* lua, Binding& binding, Push push_event) {
+template<class Binding>
+int deliver_events(lua_State* lua, Binding& binding) {
     const auto generation = binding.generation;
     if (std::exchange(binding.status_pending, false) &&
-        dispatch_callback(lua, binding, binding.on_status, generation, [](lua_State*) { return 0; }) < 0) return -1;
+        dispatch_callback(lua, binding, binding.on_status, generation) < 0) return -1;
     while (binding.on_event >= 0 && !binding.events.empty()) {
         const auto event = binding.events.front();
         const int status = dispatch_callback(lua, binding, binding.on_event, generation, [&](lua_State* lua) {
@@ -57,32 +57,36 @@ int deliver_events(lua_State* lua, Binding& binding, Push push_event) {
     return 0;
 }
 
-int dispatch_callbacks(InvocationState& state) {
+int dispatch_callbacks(InvocationState& state, host::Clock::time_point now) {
     auto* lua = state.lua;
     if (state.settings && state.settings->dispatch(lua, state.wait) < 0) return -1;
-    if (dispatch_workspaces(lua, state) < 0) return -1;
-    for (auto bus : std::span(state.buses))
-        if (bus && deliver_events(lua, *bus, push_bus_event) < 0) return -1;
+    for (auto binding : std::span(state.workspaces))
+        if (binding && deliver_action(lua, *binding) < 0) return -1;
+    for (const auto& slot : std::span(state.buses)) {
+        if (!slot || !slot->pending()) continue;
+        const auto bus = slot;
+        if (deliver_events(lua, *bus) < 0) return -1;
+    }
     if (state.power && deliver_observer(lua, *state.power) < 0) return -1;
-    if (state.connectivity && dispatch_connectivity(lua, *state.connectivity) < 0) return -1;
+    if (state.connectivity && deliver_results(lua, *state.connectivity) < 0) return -1;
     if (state.keyring && dispatch_keyring(lua, *state.keyring) < 0) return -1;
-    if (state.logind && deliver_results(lua, *state.logind, push_action_result) < 0) return -1;
-    if (state.power_profiles && deliver_results(lua, *state.power_profiles, push_action_result) < 0) return -1;
-    if (state.storage && deliver_results(lua, *state.storage, push_storage_result) < 0) return -1;
-    if (state.brightness && deliver_results(lua, *state.brightness, push_action_result) < 0) return -1;
+    if (state.logind && deliver_results(lua, *state.logind) < 0) return -1;
+    if (state.power_profiles && deliver_results(lua, *state.power_profiles) < 0) return -1;
+    if (state.storage && deliver_results(lua, *state.storage) < 0) return -1;
+    if (state.brightness && deliver_results(lua, *state.brightness) < 0) return -1;
     if (state.audio && deliver_action(lua, *state.audio) < 0) return -1;
     if (state.media && deliver_action(lua, *state.media) < 0) return -1;
-    if (state.notifications && deliver_events(lua, *state.notifications, push_notification_event) < 0) return -1;
+    if (state.notifications && deliver_events(lua, *state.notifications) < 0) return -1;
     if (state.tray && deliver_action(lua, *state.tray) < 0) return -1;
     for (auto menu : std::span(state.menus))
         if (menu && dispatch_menu(lua, *menu) < 0) return -1;
-    if (state.shortcuts && deliver_events(lua, *state.shortcuts, push_shortcut_event) < 0) return -1;
+    if (state.shortcuts && deliver_events(lua, *state.shortcuts) < 0) return -1;
     if (dispatch_mime(lua, state) < 0) return -1;
     if (dispatch_operations(state) < 0) return -1;
     if (state.desktop && deliver_action(lua, *state.desktop) < 0) return -1;
     if (state.polkit && dispatch_polkit(lua, *state.polkit) < 0) return -1;
     if (state.pinentry && deliver_observer(lua, *state.pinentry) < 0) return -1;
-    if (dispatch_utilities(lua, state) < 0) return -1;
+    if (dispatch_utilities(state, now) < 0) return -1;
     if (state.gui && !state.requests.load(std::memory_order_relaxed)) return dispatch_gui(*state.gui);
     return 0;
 }
@@ -231,13 +235,10 @@ void Invocation::prepare_wait() {
         append_wait(binding, connection);
         if (binding.pending()) wait.include_deadline(WaitSet::Clock::time_point::min());
     });
-    for (const auto& timer : state.timers) if (timer) {
-        wait.include_deadline(timer->timer.deadline());
-        if (timer->pending) wait.include_deadline(WaitSet::Clock::time_point::min());
-    }
+    for (const auto& timer : state.timers) if (timer) wait.include_deadline(timer->timer.deadline());
     for (const auto& process : state.processes) if (process) {
         if (process->child->running()) append_wait(*process, *process->child);
-        if (process->exit_pending || process->drain_pending || process->output_pending()) wait.include_deadline(WaitSet::Clock::time_point::min());
+        if (process->pending()) wait.include_deadline(WaitSet::Clock::time_point::min());
     }
     for (const auto& watch : state.watches) if (watch) {
         if (watch->watch.running()) watch->offset = wait.append(watch->watch.prepare_wait());
@@ -292,9 +293,8 @@ void Invocation::dispatch() {
         else
             binding.retain(connection.dispatch(binding.wait));
     });
-    for (auto& timer : state.timers) if (timer) timer->pending += timer->timer.dispatch(now);
     for (auto& process : state.processes)
-        if (process && process->child->running() && !process->output_pending() && consume_wait(*process)) {
+        if (process && process->child->running() && consume_wait(*process) && !process->output_pending()) {
             const auto queued = process->child->queued();
             process->exit_pending |= process->child->dispatch(process->wait, process->on_output >= 0 ? &process->chunks : nullptr);
             process->drain_pending |= queued && !process->child->queued();
@@ -331,7 +331,7 @@ void Invocation::dispatch() {
         }
     }
 
-    if (dispatch_callbacks(state) < 0 && lua_touserdata(state.lua, -1) != &interrupted)
+    if (dispatch_callbacks(state, now) < 0 && lua_touserdata(state.lua, -1) != &interrupted)
         throw std::runtime_error(error_message(state.lua));
 }
 

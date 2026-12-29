@@ -14,6 +14,35 @@
 #include <unistd.h>
 
 namespace hyprworks::lua {
+
+constexpr int max_file_bytes = 16 * 1024 * 1024;
+
+void push_bytes(lua_State* lua, std::string&& bytes) {
+    constexpr std::size_t pressure = 3 * max_file_bytes;
+    auto& used = invocation(lua).external_string_bytes;
+    const bool large = bytes.size() > LUAL_BUFFERSIZE && bytes.capacity() <= max_file_bytes;
+    if (large && used < pressure && lua_gc(lua, LUA_GCISRUNNING) > 0) {
+        if (used + bytes.capacity() >= pressure) lua_gc(lua, LUA_GCCOLLECT);
+        else lua_gc(lua, LUA_GCSTEP, bytes.capacity());
+    }
+    if (!large || used >= pressure) {
+        lua_pushlstring(lua, bytes.data(), bytes.size());
+        return;
+    }
+    struct Storage {
+        std::string bytes;
+        std::size_t& used;
+    };
+    auto* storage = new Storage{std::move(bytes), used};
+    used += storage->bytes.capacity();
+    lua_pushexternalstring(lua, storage->bytes.data(), storage->bytes.size(), [](void* owner, void*, std::size_t, std::size_t) -> void* {
+        auto* storage = static_cast<Storage*>(owner);
+        storage->used -= storage->bytes.capacity();
+        delete storage;
+        return nullptr;
+    }, storage);
+}
+
 namespace {
 
 constexpr char timer_metatable[] = "hyprworks.timer";
@@ -107,19 +136,19 @@ int timer_start(lua_State* lua) {
     const auto timer = read_timer(lua, 2);
     if (resume_handle(lua, invocation(lua).timers, binding) < 0) return -1;
     binding.timer = timer;
-    binding.pending = 0; ++binding.generation;
+    ++binding.generation;
     lua_pushboolean(lua, true); return 1;
 }
 
 int timer_stop(lua_State* lua) {
     auto& binding = timer_handle(lua);
-    binding.timer.stop(); binding.pending = 0; ++binding.generation;
+    binding.timer.stop(); ++binding.generation;
     return 0;
 }
 
 int timer_close(lua_State* lua) {
     auto& binding = timer_handle(lua);
-    binding.timer.stop(); binding.pending = 0; ++binding.generation;
+    binding.timer.stop(); ++binding.generation;
     untrack(lua, invocation(lua).timers, binding);
     unref(lua, binding.callback);
     return 0;
@@ -134,6 +163,7 @@ void parse_arguments(lua_State* lua, int argument, std::vector<std::string>& arg
     luaL_checktype(lua, argument, LUA_TTABLE);
     const auto size = lua_rawlen(lua, argument);
     luaL_argcheck(lua, size > 0 && size <= 256, argument, "expected 1..256 process arguments");
+    arguments.reserve(size);
     std::size_t bytes = 0;
     for (std::size_t i = 0; i < size; ++i) {
         lua_rawgeti(lua, argument, static_cast<lua_Integer>(i + 1));
@@ -281,10 +311,10 @@ int on_drain(lua_State* lua) {
 int process_write(lua_State* lua) {
     const auto data = check_view(lua, 2);
     const auto result = process_handle(lua).child->write(data);
-    return protected_call(lua, [&](lua_State* lua) {
-        if (result) { lua_pushinteger(lua, static_cast<lua_Integer>(*result)); return 1; }
-        lua_pushnil(lua); lua_pushstring(lua, result.error().c_str()); return 2;
-    }, 2);
+    if (!result) return operation_error(lua, result.error());
+    lua_pushinteger(lua, static_cast<lua_Integer>(*result));
+    lua_pushnil(lua);
+    return 2;
 }
 int close_input(lua_State* lua) { return operation_result(lua, process_handle(lua).child->close_input()); }
 int process_hangup(lua_State* lua) {
@@ -348,22 +378,18 @@ std::string_view file_path(lua_State* lua, int index) {
 int read_file(lua_State* lua) {
     const auto path = file_path(lua, 1);
     const auto limit = check_integer(lua, 2);
-    luaL_argcheck(lua, limit >= 0 && limit <= 16 * 1024 * 1024, 2, "read limit must be 0..16 MiB");
-    const auto result = host::read_file(std::string(path), static_cast<std::size_t>(limit));
-    return protected_call(lua, [&](lua_State* lua) {
-        if (result) { lua_pushlstring(lua, result->data(), result->size()); return 1; }
-        lua_pushnil(lua); lua_pushlstring(lua, result.error().data(), result.error().size()); return 2;
-    }, 2);
+    luaL_argcheck(lua, limit >= 0 && limit <= max_file_bytes, 2, "read limit must be 0..16 MiB");
+    auto result = host::read_file(std::string(path), static_cast<std::size_t>(limit));
+    if (!result) return operation_error(lua, result.error());
+    return protected_call(lua, [&](lua_State* lua) { push_bytes(lua, std::move(*result)); return 1; }, 2);
 }
 
 template<bool directory>
 int temporary(lua_State* lua) {
     const auto result = host::temporary(std::string(file_path(lua, 1)), directory);
-    const int status = protected_call(lua, [&](lua_State* lua) {
-        if (result) { lua_pushstring(lua, result->c_str()); return 1; }
-        lua_pushnil(lua); lua_pushstring(lua, result.error().c_str()); return 2;
-    }, 2);
-    if (status < 0 && result) { if (directory) rmdir(result->c_str()); else unlink(result->c_str()); }
+    if (!result) return operation_error(lua, result.error());
+    const int status = protected_call(lua, [&](lua_State* lua) { lua_pushstring(lua, result->c_str()); return 1; }, 2);
+    if (status < 0) { if (directory) rmdir(result->c_str()); else unlink(result->c_str()); }
     return status;
 }
 int make_directory(lua_State* lua) {
@@ -392,13 +418,13 @@ int lock_file(lua_State* lua) {
     luaL_setmetatable(lua, lock_type);
     const auto result = lock->acquire(std::string(path));
     if (result) return 1;
-    return protected_call(lua, [&](lua_State* lua) { lua_pushnil(lua); lua_pushstring(lua, result.error().c_str()); return 2; }, 2);
+    return operation_error(lua, result.error());
 }
 
 int update_file(lua_State* lua) {
     const auto name = file_path(lua, 1);
     const auto limit = check_integer(lua, 2);
-    luaL_argcheck(lua, limit >= 0 && limit <= 16 * 1024 * 1024, 2, "file limit must be 0..16 MiB");
+    luaL_argcheck(lua, limit >= 0 && limit <= max_file_bytes, 2, "file limit must be 0..16 MiB");
     luaL_checktype(lua, 3, LUA_TFUNCTION);
     lua_pushvalue(lua, 3);
     const auto path = std::filesystem::absolute(name).string();
@@ -407,15 +433,17 @@ int update_file(lua_State* lua) {
     auto current = host::read_file(path, static_cast<std::size_t>(limit));
     if (!current) throw std::runtime_error(current.error());
     if (protected_call(lua, [&](lua_State* lua) {
-        lua_pushlstring(lua, current->data(), current->size());
+        push_bytes(lua, std::move(*current));
+        lua_insert(lua, 2);
+        lua_pushvalue(lua, 2);
         lua_call(lua, 1, 1);
         if (!lua_isnil(lua, -1)) luaL_checktype(lua, -1, LUA_TSTRING);
-        return 1;
-    }, 1, 0, 1) < 0) return -1;
+        return 2;
+    }, 2, 0, 1) < 0) return -1;
     std::size_t n = 0;
     const char* bytes = lua_tolstring(lua, -1, &n);
     if (n > static_cast<std::size_t>(limit)) throw std::runtime_error("edited file exceeds limit");
-    const bool changed = bytes && std::string_view(bytes, n) != *current;
+    const bool changed = bytes && bytes != lua_tostring(lua, -2) && !lua_rawequal(lua, -1, -2);
     if (changed) {
         host::AtomicFileWriter file(path);
         file.append({bytes, n}); file.commit(true);
@@ -473,27 +501,29 @@ void read_clock_change(InvocationState& state) {
     state.clock_pending = true;
 }
 
-int dispatch_utilities(lua_State* lua, InvocationState& state) {
+int dispatch_utilities(InvocationState& state, host::Clock::time_point now) {
+    auto* lua = state.lua;
     if (std::exchange(state.clock_pending, false) && state.on_clock_change >= 0 &&
         !state.requests.load(std::memory_order_relaxed)) {
         tzset();
         if (call_no_args(lua, state.on_clock_change) < 0) return -1;
     }
-    for (auto timer : std::span(state.timers)) {
-        if (!timer) continue;
+    for (const auto& slot : std::span(state.timers)) {
+        if (!slot) continue;
+        const auto deadline = slot->timer.deadline();
+        if (!deadline || *deadline > now) continue;
         if (state.requests.load(std::memory_order_relaxed)) return 0;
-        auto& binding = *timer;
-        if (!binding.pending) continue;
-        const auto ticks = std::exchange(binding.pending, 0);
-        const auto generation = binding.generation;
-        if (dispatch_callback(lua, binding, binding.callback, generation, [&](lua_State* lua) {
+        const auto timer = slot;
+        const auto ticks = timer->timer.dispatch(now);
+        if (dispatch_callback(lua, *timer, timer->callback, timer->generation, [&](lua_State* lua) {
             lua_pushinteger(lua, static_cast<lua_Integer>(ticks));
             return 1;
         }) < 0) return -1;
     }
-    for (auto process : std::span(state.processes)) {
-        if (!process) continue;
+    for (const auto& slot : std::span(state.processes)) {
+        if (!slot || (!slot->closed && !slot->pending())) continue;
         if (state.requests.load(std::memory_order_relaxed)) return 0;
+        const auto process = slot;
         auto& binding = *process;
         if (binding.closed) {
             if (!binding.child->running()) untrack(lua, state.processes, binding);
@@ -515,8 +545,10 @@ int dispatch_utilities(lua_State* lua, InvocationState& state) {
                 binding.delivered[i] += chunk.size(); return true;
             });
             if (status < 0) return -1;
-            if (!status && binding.generation == generation && binding.on_output >= 0)
+            if (binding.generation == generation && binding.on_output >= 0 && (!status || binding.child->running())) {
+                if (status) chunk.clear();
                 binding.chunks[i] = std::move(chunk);
+            }
         }
         if (generation != binding.generation) continue;
         if (std::exchange(binding.drain_pending, false) &&
@@ -530,14 +562,12 @@ int dispatch_utilities(lua_State* lua, InvocationState& state) {
             return 1;
         }) < 0) return -1;
     }
-    for (auto watch : std::span(state.watches)) {
-        if (!watch) continue;
+    for (const auto& slot : std::span(state.watches)) {
+        if (!slot || !slot->pending.changed) continue;
         if (state.requests.load(std::memory_order_relaxed)) return 0;
-        auto& binding = *watch;
-        if (!binding.pending.changed) continue;
-        const auto event = std::exchange(binding.pending, {});
-        const auto generation = binding.generation;
-        if (dispatch_callback(lua, binding, binding.callback, generation, [&](lua_State* lua) {
+        const auto watch = slot;
+        const auto event = std::exchange(watch->pending, {});
+        if (dispatch_callback(lua, *watch, watch->callback, watch->generation, [&](lua_State* lua) {
             lua_createtable(lua, 0, 2);
             lua_pushboolean(lua, event.overflow); lua_setfield(lua, -2, "overflow");
             lua_pushboolean(lua, event.invalidated); lua_setfield(lua, -2, "invalidated");

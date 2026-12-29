@@ -12,7 +12,7 @@ struct TimerBinding {
     static constexpr std::size_t limit = 128;
     host::Timer timer;
     int handle = LUA_NOREF, callback = LUA_NOREF;
-    std::uint64_t pending = 0, generation = 0;
+    std::uint64_t generation = 0;
     bool closed = false;
 };
 
@@ -24,13 +24,10 @@ struct ProcessBinding {
     int handle = LUA_NOREF, on_exit = LUA_NOREF, on_output = LUA_NOREF, on_drain = LUA_NOREF;
     std::array<std::string, 2> chunks;
     std::array<std::uint64_t, 2> delivered{};
-    bool drain_pending = false;
-    bool output_pending() const {
-        return on_output >= 0 && (delivered[0] < child->output_offset(false) + child->output(false).size() ||
-            delivered[1] < child->output_offset(true) + child->output(true).size());
-    }
     std::uint64_t generation = 0;
-    bool exit_pending = false, closed = false;
+    bool exit_pending = false, drain_pending = false, closed = false;
+    bool output_pending() const { return on_output >= 0 && delivered != child->output_counts(); }
+    bool pending() const { return exit_pending || drain_pending || output_pending(); }
 };
 
 struct WatchBinding {

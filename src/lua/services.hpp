@@ -23,19 +23,17 @@ void register_filesystem(lua_State* lua);
 void register_commands(lua_State* lua);
 void register_system(lua_State* lua);
 void register_workspaces(lua_State* lua);
-int dispatch_workspaces(lua_State* lua, InvocationState& state);
 void register_host(lua_State* lua);
-int dispatch_utilities(lua_State* lua, InvocationState& state);
+int dispatch_utilities(InvocationState& state, host::Clock::time_point now);
 void read_clock_change(InvocationState& state);
 void register_polkit(lua_State* lua);
 void register_pinentry(lua_State* lua);
 int dispatch_polkit(lua_State* lua, PolkitBinding& binding);
 void register_dbus(lua_State* lua);
-void push_bus_event(lua_State* lua, const dbus::Event& event);
+void push_event(lua_State* lua, const std::shared_ptr<const dbus::Event>& event);
 
 void register_upower(lua_State* lua);
 void register_connectivity(lua_State* lua);
-int dispatch_connectivity(lua_State* lua, ConnectivityBinding& binding);
 void register_keyring(lua_State* lua);
 int dispatch_keyring(lua_State* lua, KeyringBinding& binding);
 void register_logind(lua_State* lua);
@@ -48,7 +46,7 @@ void register_audio(lua_State* lua);
 void register_mpris(lua_State* lua);
 
 void register_notifications(lua_State* lua);
-void push_notification_event(lua_State* lua, const notifications::Event& event);
+void push_event(lua_State* lua, const notifications::Event& event);
 
 void register_tray(lua_State* lua);
 int dispatch_menu(lua_State* lua, MenuBinding& binding);
@@ -57,6 +55,6 @@ void register_desktop(lua_State* lua);
 int dispatch_mime(lua_State* lua, InvocationState& state);
 
 void register_shortcuts(lua_State* lua);
-void push_shortcut_event(lua_State* lua, const shortcuts::Event& event);
+void push_event(lua_State* lua, const shortcuts::Event& event);
 
 }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(hyprworks VERSION 1.0.0 LANGUAGES C CXX)
+project(hyprworks VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -18,11 +18,12 @@ pkg_check_modules(HYPRWORKS_NATIVE REQUIRED IMPORTED_TARGET
     json-c>=0.19 libsystemd>=262 wayland-client>=1.26.0
     gio-unix-2.0>=2.90.1 libsecret-1>=0.21.8 libpulse>=17.0 polkit-agent-1>=128 pam>=1.7.1 gpg-error)
 pkg_check_modules(HYPRWORKS_LUA REQUIRED IMPORTED_TARGET
-    libpulse
     lua>=5.5.1 wayland-client>=1.26.0 xkbcommon>=1.13.2
     cairo pangocairo libpng librsvg-2.0 libturbojpeg>=3.0 libwebp atspi-2
     libpipewire-0.3>=1.4 libeis-1.0>=1.4 gio-unix-2.0>=2.90.1
-    json-c>=0.19 libsystemd>=262 libavcodec libavformat libavutil libswscale)
+    json-c>=0.19 libsystemd>=262)
+pkg_check_modules(RECORDING REQUIRED IMPORTED_TARGET
+    lua>=5.5.1 cairo libpulse libavcodec libavformat libavutil libswscale)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-unix-2.0>=2.90.1)
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(WAYLAND_SCANNER REQUIRED wayland-scanner>=1.26.0)
@@ -58,6 +59,7 @@ target_include_directories(hyprworks PUBLIC
     PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(hyprworks PRIVATE PkgConfig::HYPRWORKS_NATIVE Threads::Threads ${CMAKE_DL_LIBS})
 file(RELATIVE_PATH HYPRWORKS_HELPER_FROM_LIBRARY "${CMAKE_INSTALL_FULL_LIBDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}")
+file(RELATIVE_PATH HYPRWORKS_LIBRARY_FROM_HELPER "${CMAKE_INSTALL_FULL_LIBEXECDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
 set(HYPRWORKS_BUILD_ROOT "${CMAKE_CURRENT_BINARY_DIR}/runtime/$<CONFIG>")
 target_compile_definitions(hyprworks PRIVATE
     HYPRWORKS_VERSION="${PROJECT_VERSION}"
@@ -109,8 +111,14 @@ add_executable(hyprworks-clipboard src/clipboard.cpp "${CMAKE_CURRENT_BINARY_DIR
 target_include_directories(hyprworks-clipboard PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(hyprworks-clipboard PRIVATE PkgConfig::WAYLAND)
 
+add_library(hyprworks-record MODULE src/gui/record.cpp src/gui/record_audio.cpp)
+target_link_libraries(hyprworks-record PRIVATE hyprworks::hyprworks PkgConfig::RECORDING Threads::Threads)
+set_target_properties(hyprworks-record PROPERTIES
+    PREFIX "" OUTPUT_NAME "hyprworks-record-${PROJECT_VERSION}"
+    LIBRARY_OUTPUT_DIRECTORY "${HYPRWORKS_BUILD_ROOT}${CMAKE_INSTALL_FULL_LIBEXECDIR}"
+    INSTALL_RPATH "$ORIGIN/${HYPRWORKS_LIBRARY_FROM_HELPER}")
+
 add_library(hyprworks-lua SHARED
-    src/gui/record_audio.cpp
     src/lua/hyprland/commands.cpp src/lua/system.cpp src/lua/gsettings.cpp
     src/lua/operation.cpp src/lua/filesystem.cpp
     src/runtime/invocation.cpp src/runtime/signals.cpp src/runtime/event_loop.cpp src/lua/host.cpp src/lua/hyprland/workspaces.cpp src/lua/hyprland/shortcuts.cpp
@@ -123,8 +131,9 @@ add_library(hyprworks-lua SHARED
     src/gui/portal_clipboard.cpp src/gui/portal_remote.cpp src/gui/printing.cpp src/gui/screenshots.cpp src/gui/accessibility.cpp
     ${GUI_PROTOCOL_SOURCES})
 add_library(hyprworks::lua ALIAS hyprworks-lua)
+add_dependencies(hyprworks-lua hyprworks-record)
 target_link_libraries(hyprworks-lua PUBLIC hyprworks::hyprworks
-    PRIVATE PkgConfig::HYPRWORKS_LUA Threads::Threads)
+    PRIVATE PkgConfig::HYPRWORKS_LUA Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_definitions(hyprworks-lua PRIVATE HYPRWORKS_VERSION="${PROJECT_VERSION}")
 target_include_directories(hyprworks-lua PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(hyprworks-lua PROPERTIES EXPORT_NAME lua INSTALL_RPATH "$ORIGIN")
@@ -143,6 +152,7 @@ install(TARGETS hyprworks hyprworks-lua EXPORT hyprworks-targets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(TARGETS hyprworks-cli hyprworks-clipboard RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(TARGETS hyprworks-launch hyprworks-print RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
+install(TARGETS hyprworks-record LIBRARY DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
 install(FILES share/hyprworks.portal DESTINATION "${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals")
 install(FILES share/hyprworks.pam DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}/pam.d" RENAME hyprworks)
 install(DIRECTORY include/hyprworks DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")

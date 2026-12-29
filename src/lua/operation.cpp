@@ -56,34 +56,38 @@ void push_field(lua_State* lua, const Field& value) {
     else lua_pushinteger(lua, std::get<std::int64_t>(value));
 }
 
+static void push_record(lua_State* lua, const Record& record) {
+    lua_createtable(lua, 0, static_cast<int>(record.size()));
+    for (const auto& [name, value] : record) {
+        push_field(lua, value);
+        lua_setfield(lua, -2, name.c_str());
+    }
+}
+
 int dispatch_operations(InvocationState& state) {
     for (auto& slot : state.operations) {
         const auto binding = slot;
         if (!binding) continue;
-        const auto deliver = [&](const Record& event) {
+        const auto deliver = [&](const auto& event) {
             return dispatch_callback(state.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
-                lua_createtable(lua, 0, static_cast<int>(event.size()));
-                for (const auto& [name, value] : event) {
-                    push_field(lua, value);
-                    lua_setfield(lua, -2, name.c_str());
-                }
+                push_record(lua, event);
                 return 1;
             });
         };
-        Record event;
-        for (unsigned n = 0; n < 32 && !state.requests.load(); ++n) {
-            if (binding->job.take(event)) {
+        const int status = std::visit([&](const auto& batch) {
+            for (const auto& event : batch) {
+                if (binding->closed || state.requests.load()) break;
                 if (deliver(event) < 0) return -1;
-                continue;
             }
-            if (auto result = binding->job.join_if_finished()) {
-                slot.reset();
-                const int status = deliver(*result);
-                binding->close(state.lua);
-                if (status < 0) return -1;
-            }
-            break;
-        }
+            if (batch.size() == Operation::batch_size || state.requests.load()) return 0;
+            auto result = binding->job.join_if_finished();
+            if (!result) return 0;
+            slot.reset();
+            const int delivered = deliver(*result);
+            binding->close(state.lua);
+            return delivered;
+        }, binding->job.take());
+        if (status < 0) return -1;
     }
     return 0;
 }

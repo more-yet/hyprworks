@@ -54,7 +54,7 @@ int close(lua_State* lua) {
 
 int restart(lua_State* lua) {
     auto& binding = handle(lua, true);
-    if (binding.result) return operation_result(lua, std::unexpected(std::string("a keyring result awaits delivery")));
+    if (binding.result) return operation_error(lua, "a keyring result awaits delivery");
     const auto before = binding.connection.status();
     const auto result = binding.connection.start();
     if (result || before != binding.connection.status()) {
@@ -86,7 +86,7 @@ int lookup(lua_State* lua) {
     if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TTABLE);
     const bool unlock = !lua_isnoneornil(lua, 3) && boolean_field(lua, 3, "unlock", false);
     auto& binding = handle(lua);
-    if (binding.result) return request_result(lua, std::unexpected(std::string("a keyring result awaits delivery")));
+    if (binding.result) return operation_error(lua, "a keyring result awaits delivery");
     return request_result(lua, binding.connection.lookup(std::span(attributes).first(count), unlock));
 }
 
@@ -105,7 +105,7 @@ int store(lua_State* lua) {
         if (!lua_isnil(lua, -1)) collection = check_view(lua, -1);
     }
     auto& binding = handle(lua);
-    if (binding.result) return request_result(lua, std::unexpected(std::string("a keyring result awaits delivery")));
+    if (binding.result) return operation_error(lua, "a keyring result awaits delivery");
     return request_result(lua, binding.connection.store(std::span(attributes).first(count),
         std::as_bytes(std::span(secret.data(), secret.size())), label, content_type, collection));
 }
@@ -115,7 +115,7 @@ int remove(lua_State* lua) {
     std::array<keyring::Attribute, 32> attributes;
     const auto count = read_attributes(lua, 2, attributes);
     auto& binding = handle(lua);
-    if (binding.result) return request_result(lua, std::unexpected(std::string("a keyring result awaits delivery")));
+    if (binding.result) return operation_error(lua, "a keyring result awaits delivery");
     return request_result(lua, binding.connection.remove(std::span(attributes).first(count)));
 }
 
@@ -129,7 +129,7 @@ int cancel(lua_State* lua) {
 int dispatch_keyring(lua_State* lua, KeyringBinding& binding) {
     const auto generation = binding.generation;
     if (std::exchange(binding.status_pending, false) &&
-        dispatch_callback(lua, binding, binding.on_status, generation, [](lua_State*) { return 0; }) < 0) return -1;
+        dispatch_callback(lua, binding, binding.on_status, generation) < 0) return -1;
     const auto result = binding.result;
     if (!result) return 0;
     return dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {

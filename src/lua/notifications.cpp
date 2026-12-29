@@ -149,7 +149,7 @@ int notification_dismiss(lua_State* lua) {
 
 int notification_restart(lua_State* lua) {
     auto& binding = notification_handle(lua, true);
-    if (!binding.events.empty()) return operation_result(lua, std::unexpected(std::string("notification events await delivery")));
+    if (!binding.events.empty()) return operation_error(lua, "notification events await delivery");
     const auto result = binding.server.start(binding.options);
     if (result || binding.server.status().phase == notifications::Phase::failed) {
         binding.closed = false; binding.status_pending = true; ++binding.generation;
@@ -166,7 +166,7 @@ int notification_close(lua_State* lua) {
 
 }
 
-void push_notification_event(lua_State* lua, const notifications::Event& event) {
+void push_event(lua_State* lua, const notifications::Event& event) {
     static const char* kinds[] = {"received", "closed", "action"};
     lua_createtable(lua, 0, 3);
     lua_pushstring(lua, kinds[static_cast<unsigned>(event.kind)]); lua_setfield(lua, -2, "kind");

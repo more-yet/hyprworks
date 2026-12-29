@@ -4,18 +4,25 @@ Hyprworks runs Lua applications on Linux and Hyprland. Use the `hyprworks`
 command, embed the Lua runtime in C++23, or use the native library directly.
 See the [API guide](API.md) for Lua functions and C++ integration.
 
-## Upgrading to 1.0
+## Upgrading to 1.1
+
+Lua applications using the documented 1.0 API can keep their existing entry
+and modules. Hyprworks now starts the image decoder, initializes text layout
+and loads FFmpeg on demand. The first recording may take longer to start.
+Directory and process listings can batch up to 32 entries before waking an
+idle event loop. Callbacks still receive one entry at a time.
+
+Rebuild C++ clients for 1.1.0. The libraries use full-version SONAMEs and
+the [CMake package](API.md#embedding) requires an exact version. Packagers
+must include `hyprworks-record-1.1.0.so` and keep the FFmpeg dependency.
 
 The documented Lua API and command-line options are the compatibility
 contract for 1.x. Minor releases may add fields, methods and options.
 Applications should ignore unfamiliar fields. Incompatible changes to
 these contracts require a new major version.
 
-Lua applications using the documented 0.10.0 API can keep their existing
-entry and modules. Run `hyprworks --check` with `HYPRWORKS_CONFIG_DIR` set
-to check the entry, then run the application to check its imports and services.
-Rebuild C++ clients for each release. The libraries use full-version SONAMEs
-and the [CMake package](API.md#embedding) requires an exact version.
+Run `hyprworks --check` with `HYPRWORKS_CONFIG_DIR` set to check the entry,
+then run the application to check its imports and services.
 
 ## Capabilities
 
@@ -50,9 +57,10 @@ sudo cmake --install build
 ```
 
 Use `DESTDIR` to stage an installation. The private launch and print helpers
-default to `lib/hyprworks` under the install prefix. Set `CMAKE_INSTALL_LIBEXECDIR`
-to choose another directory. The native library locates the helpers relative
-to its own installed path.
+and the versioned recording module default to `lib/hyprworks` under the install
+prefix. Set `CMAKE_INSTALL_LIBEXECDIR` to choose another directory. The native
+library locates them relative to its own installed path. The recording worker
+loads FFmpeg on first use.
 
 ## Command line
 
@@ -80,6 +88,6 @@ Hyprworks watches the entry and loaded local modules by default. See
 - For a GStreamer sink that accepts any media type, specify
   `video/x-raw,format=BGRA` after `pipewiresrc` to negotiate ScreenCast video.
 - GVfs can temporarily omit an item restored and immediately trashed again.
-- Under image memory pressure Lua may run a full collection, which can
-  interrupt rendering on large heaps. Retained images still count toward
-  the 128 MiB limit.
+- Under memory pressure from images or large file and descriptor reads,
+  Lua may run a full collection, which can interrupt rendering on large heaps.
+  Retained images still count toward the 128 MiB limit.

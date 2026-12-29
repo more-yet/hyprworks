@@ -16,6 +16,27 @@ int permissions(lua_State* lua) {
 
 }
 
+void push_record(lua_State* lua, const FileEntry& entry) {
+    const auto& info = entry.info;
+    const auto type = S_ISREG(info.st_mode) ? "file" : S_ISDIR(info.st_mode) ? "directory" :
+        S_ISLNK(info.st_mode) ? "symlink" : "special";
+    const std::string_view path = entry.path;
+    const auto slash = path.rfind('/');
+    lua_createtable(lua, 0, 12);
+    string_field(lua, "kind", "entry");
+    string_field(lua, "path", path);
+    string_field(lua, "name", slash == path.npos ? path : path.substr(slash + 1));
+    string_field(lua, "type", type);
+    lua_pushinteger(lua, info.st_mode & 07777U); lua_setfield(lua, -2, "mode");
+    lua_pushinteger(lua, info.st_uid); lua_setfield(lua, -2, "uid");
+    lua_pushinteger(lua, info.st_gid); lua_setfield(lua, -2, "gid");
+    lua_pushinteger(lua, info.st_size); lua_setfield(lua, -2, "size");
+    lua_pushinteger(lua, info.st_mtim.tv_sec); lua_setfield(lua, -2, "modified");
+    lua_pushinteger(lua, info.st_mtim.tv_nsec); lua_setfield(lua, -2, "modified_ns");
+    identifier(lua, info.st_dev); lua_setfield(lua, -2, "device");
+    identifier(lua, info.st_ino); lua_setfield(lua, -2, "inode");
+}
+
 void register_filesystem(lua_State* lua) {
     lua_getfield(lua, -1, "fs");
     const luaL_Reg files[] = {

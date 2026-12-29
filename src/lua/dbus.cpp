@@ -47,15 +47,20 @@ int fd_read(lua_State* lua) {
     if (fstat(fd, &status) < 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
         status.st_size > limit || actual < 0 || (actual & seals) != seals)
         throw std::runtime_error("expected bounded sealed bytes");
-    std::string bytes(static_cast<std::size_t>(status.st_size), '\0');
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const auto count = pread(fd, bytes.data() + offset, bytes.size() - offset, static_cast<off_t>(offset));
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) throw std::runtime_error("cannot read sealed bytes");
-        offset += static_cast<std::size_t>(count);
-    }
-    return protected_call(lua, [&](lua_State* lua) { lua_pushlstring(lua, bytes.data(), bytes.size()); return 1; }, 1);
+    const auto size = static_cast<std::size_t>(status.st_size);
+    std::string bytes;
+    bytes.resize_and_overwrite(size, [&](char* data, std::size_t) noexcept {
+        std::size_t offset = 0;
+        while (offset < size) {
+            const auto count = pread(fd, data + offset, size - offset, static_cast<off_t>(offset));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) break;
+            offset += static_cast<std::size_t>(count);
+        }
+        return offset;
+    });
+    if (bytes.size() != size) throw std::runtime_error("cannot read sealed bytes");
+    return protected_call(lua, [&](lua_State* lua) { push_bytes(lua, std::move(bytes)); return 1; }, 1);
 }
 int sealed_bytes(lua_State* lua) {
     const auto bytes = check_view(lua, 1);
@@ -80,7 +85,7 @@ int fd_duplicate(lua_State* lua) {
     const auto number = luaL_checkinteger(lua, 1);
     if (number < 0 || number > INT_MAX) return luaL_error(lua, "invalid file descriptor");
     const auto result = dbus::FileDescriptor::duplicate(static_cast<int>(number));
-    if (!result) return operation_result(lua, std::expected<void, std::string>(std::unexpected(result.error())));
+    if (!result) return operation_error(lua, result.error());
     return protected_call(lua, [&](lua_State* lua) { push_descriptor(lua, *result); return 1; }, 1);
 }
 
@@ -165,6 +170,7 @@ void read_value(lua_State* lua, int index, dbus::Value& value, dbus::BodyBudget&
             const auto size = lua_rawlen(lua, index);
             if (size > dbus::BodyBudget::max_nodes - budget.nodes)
                 throw std::runtime_error("invalid D-Bus container length");
+            if (array && types.size() == 1 && types != "v" && types != "h") body.reserve(size);
             for (std::size_t i = 0; i < size; ++i) {
                 body.push_back({std::string(array ? types : dbus::take_type(types)), false});
                 lua_rawgeti(lua, index, static_cast<lua_Integer>(i + 1));
@@ -181,6 +187,8 @@ void read_body(lua_State* lua, int index, std::string_view signature, dbus::Body
     dbus::BodyBudget budget;
     index = lua_absindex(lua, index);
     const auto count = lua_rawlen(lua, index);
+    if (count > signature.size()) throw std::runtime_error("D-Bus arguments must match signature arity");
+    body.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         body.push_back({std::string(dbus::take_type(signature)), false});
         lua_rawgeti(lua, index, static_cast<lua_Integer>(i + 1));
@@ -190,7 +198,9 @@ void read_body(lua_State* lua, int index, std::string_view signature, dbus::Body
     if (!signature.empty()) throw std::runtime_error("D-Bus arguments must match signature arity");
 }
 
-void push_value(lua_State* lua, const dbus::Value& value) {
+}
+
+void push_bus_value(lua_State* lua, const dbus::Value& value) {
     if (!lua_checkstack(lua, 8)) throw std::runtime_error("cannot grow Lua stack");
     if (const auto* data = std::get_if<bool>(&value.data)) lua_pushboolean(lua, *data);
     else if (const auto* data = std::get_if<std::int64_t>(&value.data)) lua_pushinteger(lua, *data);
@@ -202,23 +212,27 @@ void push_value(lua_State* lua, const dbus::Value& value) {
     else if (const auto* data = std::get_if<dbus::FileDescriptor>(&value.data)) push_descriptor(lua, *data);
     else {
         const auto& body = std::get<dbus::Body>(value.data);
-        const bool variant = value.signature == "v", dictionary = value.signature.starts_with("a{");
-        lua_createtable(lua, variant || dictionary ? 0 : static_cast<int>(body.size()),
-            variant ? 2 : dictionary ? static_cast<int>(body.size()) : 0);
-        if (variant) {
+        if (value.signature == "v") {
+            lua_createtable(lua, 0, 2);
             string_field(lua, "signature", body[0].signature);
-            push_value(lua, body[0]); lua_setfield(lua, -2, "value");
-        } else if (dictionary) {
+            push_bus_value(lua, body[0]); lua_setfield(lua, -2, "value");
+        } else if (value.signature.starts_with("a{")) {
+            lua_createtable(lua, 0, static_cast<int>(body.size()));
             for (const auto& entry : body) {
                 const auto& pair = std::get<dbus::Body>(entry.data);
-                push_value(lua, pair[0]); push_value(lua, pair[1]); lua_rawset(lua, -3);
+                push_bus_value(lua, pair[0]);
+                push_bus_value(lua, pair[1]);
+                lua_rawset(lua, -3);
             }
         } else {
+            lua_createtable(lua, static_cast<int>(body.size()), 0);
             lua_Integer index = 1;
-            for (const auto& item : body) { push_value(lua, item); lua_rawseti(lua, -2, index++); }
+            for (const auto& item : body) { push_bus_value(lua, item); lua_rawseti(lua, -2, index++); }
         }
     }
 }
+
+namespace {
 
 int bus_open(lua_State* lua) {
     auto& state = invocation(lua);
@@ -270,7 +284,7 @@ int bus_cancel(lua_State* lua) {
     auto& bus = bus_handle(lua);
     const auto id = check_uint64(lua, 2, 1);
     if (std::erase_if(bus.events, [id](const auto& event) {
-        return event.kind == dbus::EventKind::reply && event.id == id;
+        return event->kind == dbus::EventKind::reply && event->id == id;
     })) {
         ++bus.generation;
         return operation_result(lua, {});
@@ -285,7 +299,7 @@ int bus_unsubscribe(lua_State* lua) {
     if (result) {
         ++bus.generation;
         std::erase_if(bus.events, [id](const auto& event) {
-            return event.kind == dbus::EventKind::signal && event.id == id;
+            return event->kind == dbus::EventKind::signal && event->id == id;
         });
     }
     return operation_result(lua, result);
@@ -373,7 +387,7 @@ int bus_unexport(lua_State* lua) {
     if (result) {
         ++binding.generation;
         std::erase_if(binding.events, [&](const auto& event) {
-            return event.kind == dbus::EventKind::method && event.path == path && event.interface == interface;
+            return event->kind == dbus::EventKind::method && event->path == path && event->interface == interface;
         });
     }
     return operation_result(lua, result);
@@ -451,23 +465,25 @@ void BusBinding::retain(dbus::Update update) {
     status_pending |= update.status_changed;
     if (!update.events.empty()) try {
         for (const auto& retired : update.events) if (retired.kind == dbus::EventKind::retired)
-            std::erase_if(events, [&](const auto& event) { return event.kind == dbus::EventKind::method && event.id == retired.id; });
+            std::erase_if(events, [&](const auto& event) { return event->kind == dbus::EventKind::method && event->id == retired.id; });
+        const bool merging = !events.empty();
         std::size_t bytes = 0, descriptors = 0;
-        for (const auto& event : events) dbus::count_resources(event, bytes, descriptors);
+        for (const auto& event : events) dbus::count_resources(*event, bytes, descriptors);
         for (auto& event : update.events) {
             if (events.size() == 256) throw std::length_error("D-Bus event queue exceeds 256 entries");
-            dbus::count_resources(event, bytes, descriptors);
-            events.push_back(std::move(event));
+            if (merging) dbus::count_resources(event, bytes, descriptors);
+            events.push_back(std::make_shared<const dbus::Event>(std::move(event)));
         }
     } catch (const std::length_error& error) {
         connection.fail(error.what());
         status_pending = true;
     }
     if (connection.status().phase == dbus::Phase::failed)
-        std::erase_if(events, [](const auto& event) { return event.kind == dbus::EventKind::method; });
+        std::erase_if(events, [](const auto& event) { return event->kind == dbus::EventKind::method; });
 }
 
-void push_bus_event(lua_State* lua, const dbus::Event& event) {
+void push_event(lua_State* lua, const std::shared_ptr<const dbus::Event>& queued) {
+    const auto& event = *queued;
     static const char* kinds[] = {"reply", "signal", "method", "retired", "name_acquired", "name_lost", "name_failed", "peer_gone"};
     lua_createtable(lua, 0, 9);
     lua_pushstring(lua, kinds[static_cast<unsigned>(event.kind)]); lua_setfield(lua, -2, "kind");
@@ -477,7 +493,7 @@ void push_bus_event(lua_State* lua, const dbus::Event& event) {
     if (!event.error.empty()) { string_field(lua, "error", event.error); string_field(lua, "error_name", event.error_name); }
     lua_createtable(lua, static_cast<int>(event.arguments.size()), 0);
     lua_Integer index = 1;
-    for (const auto& value : event.arguments) { push_value(lua, value); lua_rawseti(lua, -2, index++); }
+    for (const auto& value : event.arguments) { push_bus_value(lua, value); lua_rawseti(lua, -2, index++); }
     lua_setfield(lua, -2, "arguments");
 }
 
@@ -488,10 +504,6 @@ void read_bus_value(lua_State* lua, int index, std::string_view signature, dbus:
     value = {std::string(signature), false};
     dbus::BodyBudget budget;
     read_value(lua, index, value, budget, 0);
-}
-
-void push_bus_value(lua_State* lua, const dbus::Value& value) {
-    push_value(lua, value);
 }
 
 void register_dbus(lua_State* lua) {

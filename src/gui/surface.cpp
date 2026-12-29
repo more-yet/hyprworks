@@ -4,6 +4,7 @@
 #include "session_lock.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <charconv>
 #include <cmath>
@@ -325,6 +326,7 @@ const wp_fractional_scale_v1_listener scale_listener{
         if (!scale || scale > 8 * 120) { surface.gui->error = "unsupported surface scale"; return; }
         if (surface.scale_120 == static_cast<int>(scale)) return;
         surface.scale_120 = static_cast<int>(scale);
+        surface.images_pending = !surface.image_elements.empty();
         dirty(surface); surface.configure_pending = true;
         if (surface.frame) wl_callback_destroy(std::exchange(surface.frame, nullptr));
     }
@@ -593,6 +595,12 @@ void parse_tree(lua_State* lua, int table, ParsedTree& tree, Gui& gui, int paren
             luaL_checktype(lua, -1, LUA_TTABLE);
             const auto count = lua_rawlen(lua, -1);
             if (count > 2048 - tree.elements.size()) luaL_error(lua, "too many children");
+            const auto required = tree.elements.size() + count;
+            if (required > tree.elements.capacity()) {
+                const auto capacity = std::bit_ceil(required);
+                tree.elements.reserve(capacity);
+                tree.specified.reserve(capacity);
+            }
             for (std::size_t child = 1; child <= count; ++child) {
                 lua_rawgeti(lua, -1, static_cast<lua_Integer>(child));
                 parse_tree(lua, -1, tree, gui, index, depth + 1); lua_pop(lua, 1);
@@ -763,9 +771,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
             next.layout = std::exchange(previous.layout, nullptr);
             if (same_text_layout(next, previous)) {
                 next.text_dirty = previous.text_dirty;
-                next.text_width = previous.text_width;
                 next.natural_text_width = previous.natural_text_width;
-                next.natural_text_height = previous.natural_text_height;
             }
         }
     }
@@ -794,6 +800,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
     }
     surface.named_elements = std::move(named);
     surface.image_elements = std::move(images);
+    surface.images_pending = !surface.image_elements.empty();
     surface.scroll_elements = std::move(scrolls);
     surface.range_elements = std::move(ranges);
     for (const int index : surface.range_elements) {
@@ -877,11 +884,12 @@ int replace_children(lua_State* lua) {
     if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TTABLE);
     const bool preserve = !lua_isnoneornil(lua, 3) && boolean_field(lua, 3, "preserve_state", false);
     ParsedTree parsed{lua, {}, {}};
-    parsed.elements.reserve(previous_size); parsed.specified.reserve(previous_size);
     lua_pushvalue(lua, 2);
     if (protected_call(lua, [&](lua_State* lua) {
         const auto count = lua_rawlen(lua, 2);
         if (count > 2048) luaL_error(lua, "too many children");
+        const auto capacity = std::max(previous_size, static_cast<std::size_t>(count));
+        parsed.elements.reserve(capacity); parsed.specified.reserve(capacity);
         for (std::size_t i = 1; i <= count; ++i) {
             lua_rawgeti(lua, 2, static_cast<lua_Integer>(i));
             parse_tree(lua, -1, parsed, gui, -1, depth);
@@ -915,7 +923,10 @@ int set_element(lua_State* lua) {
         if (live.pressed == identity.element || pressed.target_index == identity.element) live.pressed = -1;
     }
     invalidate_element(live, identity.element, damage);
-    if (element.image && !element.image_notified) wake(gui.owner);
+    if (element.image && !element.image_notified) {
+        live.images_pending = true;
+        wake(gui.owner);
+    }
     lua_pushboolean(lua, true); return 1;
 }
 

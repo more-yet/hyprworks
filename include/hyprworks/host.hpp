@@ -22,7 +22,7 @@ class Timer {
 public:
     std::expected<void, std::string> start(std::chrono::milliseconds delay, bool repeat = false);
     void stop() noexcept;
-    std::optional<Clock::time_point> deadline() const noexcept;
+    std::optional<Clock::time_point> deadline() const noexcept { return deadline_; }
     std::uint64_t dispatch(Clock::time_point now = Clock::now()) noexcept;
 private:
     std::optional<Clock::time_point> deadline_;
@@ -77,6 +77,7 @@ public:
     std::size_t input_discarded() const noexcept;
     std::string_view output(bool stderr_stream) const noexcept;
     std::uint64_t output_offset(bool stderr_stream) const noexcept;
+    std::array<std::uint64_t, 2> output_counts() const noexcept;
     std::string_view error() const noexcept;
     const std::optional<ProcessResult>& result() const noexcept;
     ProcessWait prepare_wait();
@@ -131,9 +132,9 @@ public:
     std::expected<void, std::string> start(const std::string& path, bool directory = false);
     std::expected<void, std::string> add(const std::string& path, bool directory = false);
     void stop() noexcept;
-    pollfd prepare_wait() const noexcept;
+    pollfd prepare_wait() const noexcept { return {fd_, POLLIN, 0}; }
     FileUpdate dispatch();
-    bool running() const noexcept;
+    bool running() const noexcept { return fd_ >= 0; }
 private:
     int fd_ = -1;
     struct Target {

@@ -157,8 +157,6 @@ std::expected<void, std::string> FileLock::acquire(const std::string& path) {
 
 FileWatch::~FileWatch() { stop(); }
 void FileWatch::stop() noexcept { close_fd(fd_); targets_.clear(); }
-bool FileWatch::running() const noexcept { return fd_ >= 0; }
-pollfd FileWatch::prepare_wait() const noexcept { return {fd_, POLLIN, 0}; }
 
 std::expected<void, std::string> FileWatch::start(const std::string& path, bool directory) {
     FileWatch next;

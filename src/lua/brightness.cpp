@@ -38,7 +38,7 @@ int snapshot(lua_State* lua) {
     }, 1);
 }
 int close(lua_State* lua) {
-    return close_queued_observer(lua, handle(lua, true), push_action_result);
+    return close_queued_observer(lua, handle(lua, true));
 }
 int restart(lua_State* lua) {
     return restart_queued_observer(lua, handle(lua, true), "brightness results await delivery");
@@ -49,7 +49,7 @@ int set_brightness(lua_State* lua) {
     const auto value = check_integer(lua, 3);
     luaL_argcheck(lua, value >= 0 && value <= UINT32_MAX, 3, "brightness requires a device level");
     auto& binding = handle(lua);
-    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("brightness results await delivery")));
+    if (!binding.results.empty()) return operation_error(lua, "brightness results await delivery");
     return request_result(lua, binding.connection.set_brightness(id, static_cast<std::uint32_t>(value)));
 }
 int cancel(lua_State* lua) {

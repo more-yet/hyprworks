@@ -29,7 +29,7 @@ int snapshot(lua_State* lua) {
     }, 1);
 }
 int close(lua_State* lua) {
-    return close_queued_observer(lua, handle(lua, true), push_action_result);
+    return close_queued_observer(lua, handle(lua, true));
 }
 int restart(lua_State* lua) {
     return restart_queued_observer(lua, handle(lua, true), "power profiles results await delivery");
@@ -38,7 +38,7 @@ int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 int set_profile(lua_State* lua) {
     const auto value = check_view(lua, 2);
     auto& binding = handle(lua);
-    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("power profiles results await delivery")));
+    if (!binding.results.empty()) return operation_error(lua, "power profiles results await delivery");
     return request_result(lua, binding.connection.set_profile(value));
 }
 int cancel(lua_State* lua) {

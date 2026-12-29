@@ -116,21 +116,6 @@ int push_status(lua_State* lua, const hyprland::ConnectionStatus& status, bool c
     return 1;
 }
 
-void push_switch_result(lua_State* lua, const hyprland::SwitchResult& result) {
-    static const char* outcomes[] = {"acknowledged", "compositor_error", "failed", "cancelled"};
-    lua_createtable(lua, 0, 4);
-    identifier(lua, result.id);
-    lua_setfield(lua, -2, "id");
-    lua_pushstring(lua, outcomes[static_cast<unsigned>(result.outcome)]);
-    lua_setfield(lua, -2, "outcome");
-    lua_pushboolean(lua, result.may_have_executed);
-    lua_setfield(lua, -2, "may_have_executed");
-    if (result.error) {
-        push_error(lua, *result.error);
-        lua_setfield(lua, -2, "error");
-    }
-}
-
 int workspace_failure(lua_State* lua, const hyprland::Error& error) {
     return protected_call(lua, [&](lua_State* lua) { lua_pushnil(lua); push_error(lua, error); return 2; }, 2);
 }
@@ -237,9 +222,21 @@ int workspace_restart(lua_State* lua) {
 int workspace_close(lua_State* lua) {
     auto& binding = workspace(lua, true);
     untrack(lua, invocation(lua).workspaces, binding);
-    return close_action_observer(lua, binding, push_switch_result);
+    return close_action_observer(lua, binding);
 }
 
+}
+
+void push_action_result(lua_State* lua, const hyprland::SwitchResult& result) {
+    static const char* outcomes[] = {"acknowledged", "compositor_error", "failed", "cancelled"};
+    lua_createtable(lua, 0, 4);
+    identifier(lua, result.id); lua_setfield(lua, -2, "id");
+    lua_pushstring(lua, outcomes[static_cast<unsigned>(result.outcome)]); lua_setfield(lua, -2, "outcome");
+    lua_pushboolean(lua, result.may_have_executed); lua_setfield(lua, -2, "may_have_executed");
+    if (result.error) {
+        push_error(lua, *result.error);
+        lua_setfield(lua, -2, "error");
+    }
 }
 
 void register_workspaces(lua_State* lua) {
@@ -264,12 +261,6 @@ void register_workspaces(lua_State* lua) {
     lua_pop(lua, 1);
     lua_pushcfunction(lua, guarded<workspace_open>);
     lua_setfield(lua, -2, "workspaces");
-}
-
-int dispatch_workspaces(lua_State* lua, InvocationState& state) {
-    for (auto binding : std::span(state.workspaces))
-        if (binding && deliver_action(lua, *binding, push_switch_result) < 0) return -1;
-    return 0;
 }
 
 }

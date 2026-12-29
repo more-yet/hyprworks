@@ -3,6 +3,7 @@
 #include "dbus_body.hpp"
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <exception>
 #include <limits>
 #include <string_view>
@@ -39,6 +40,48 @@ void validate_value_signature(std::string_view signature) {
         throw std::runtime_error("D-Bus value requires one complete type");
 }
 
+template<class Wire, class Number = Wire>
+bool read_numbers(sd_bus_message* message, Value& value, BodyBudget& budget, unsigned depth) {
+    const char type = value.signature[1];
+    const void* data;
+    std::size_t size;
+    const int result = sd_bus_message_read_array(message, type, &data, &size);
+    if (result == -EOPNOTSUPP) return false;
+    require(result);
+    const auto count = size / sizeof(Wire);
+    if (size % sizeof(Wire)) throw std::length_error("invalid D-Bus array length");
+    if (count) budget.node(depth, count);
+    auto& body = value.data.emplace<Body>();
+    body.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        Wire number;
+        std::memcpy(&number, static_cast<const char*>(data) + i * sizeof(Wire), sizeof(Wire));
+        body.emplace_back(std::string(1, type), static_cast<Number>(number));
+    }
+    return true;
+}
+
+bool read_array(sd_bus_message* message, Value& value, BodyBudget& budget, unsigned depth) {
+    switch (value.signature[1]) {
+        case 'y': {
+            const void* data; std::size_t size;
+            require(sd_bus_message_read_array(message, 'y', &data, &size));
+            budget.payload(size);
+            value.data = size ? std::string(static_cast<const char*>(data), size) : std::string{};
+            return true;
+        }
+        case 'b': return read_numbers<std::uint32_t, bool>(message, value, budget, depth);
+        case 'n': return read_numbers<std::int16_t, std::int64_t>(message, value, budget, depth);
+        case 'q': return read_numbers<std::uint16_t, std::uint64_t>(message, value, budget, depth);
+        case 'i': return read_numbers<std::int32_t, std::int64_t>(message, value, budget, depth);
+        case 'u': return read_numbers<std::uint32_t, std::uint64_t>(message, value, budget, depth);
+        case 'x': return read_numbers<std::int64_t>(message, value, budget, depth);
+        case 't': return read_numbers<std::uint64_t>(message, value, budget, depth);
+        case 'd': return read_numbers<double>(message, value, budget, depth);
+        default: return false;
+    }
+}
+
 Value read_value(sd_bus_message* message, BodyBudget& budget, unsigned depth) {
     budget.node(depth);
     char type;
@@ -70,18 +113,14 @@ Value read_value(sd_bus_message* message, BodyBudget& budget, unsigned depth) {
             value.data = std::string(data, size); break;
         }
         case 'a': case 'r': case 'e': case 'v': {
-            if (type == 'a') value.signature += contents;
-            else if (type == 'r') value.signature = "(" + std::string(contents) + ")";
+            if (type == 'a') {
+                value.signature += contents;
+                if (read_array(message, value, budget, depth + 1)) break;
+            } else if (type == 'r') value.signature = "(" + std::string(contents) + ")";
             else if (type == 'e') value.signature = "{" + std::string(contents) + "}";
-            if (value.signature == "ay") {
-                const void* data; std::size_t size;
-                require(sd_bus_message_read_array(message, 'y', &data, &size));
-                budget.payload(size);
-                value.data = size ? std::string(static_cast<const char*>(data), size) : std::string{};
-                break;
-            }
             require(sd_bus_message_enter_container(message, type, contents));
             Body body;
+            if (type == 'e') body.reserve(2);
             while (!check(sd_bus_message_at_end(message, false))) body.push_back(read_value(message, budget, depth + 1));
             check(sd_bus_message_exit_container(message));
             value.data = std::move(body);
@@ -276,6 +315,7 @@ struct Connection::State {
     std::vector<std::unique_ptr<Name>> names;
     std::vector<Incoming> incoming;
     std::vector<Event> events;
+    std::size_t event_bytes = 0, event_fds = 0;
     std::uint64_t last_id = 0, generation = 0;
     std::exception_ptr callback_error;
     bool more = false;
@@ -285,9 +325,14 @@ struct Connection::State {
             if (object->path == path && object->interface == interface) return *object;
         throw std::runtime_error("unknown D-Bus exported interface");
     }
+    void erase_events(EventKind kind, std::uint64_t id) {
+        if (!std::erase_if(events, [&](const Event& event) { return event.kind == kind && event.id == id; })) return;
+        event_bytes = event_fds = 0;
+        for (const auto& event : events) count_resources(event, event_bytes, event_fds);
+    }
     void retire(std::vector<Incoming>::iterator& request, const char* name, const char* reason, bool send) {
         if (send) check(sd_bus_reply_method_errorf(request->message.get(), name, "%s", reason));
-        std::erase_if(events, [&](const Event& event) { return event.kind == EventKind::method && event.id == request->id; });
+        erase_events(EventKind::method, request->id);
         queue({.kind = EventKind::retired, .id = request->id,
             .sender = sd_bus_message_get_sender(request->message.get()), .error_name = name, .error = reason});
         request = incoming.erase(request);
@@ -318,10 +363,11 @@ struct Connection::State {
                 while (!check(sd_bus_message_at_end(message, false))) event.arguments.push_back(read_value(message, budget, 0));
             }
         }
-        std::size_t bytes = 0, fds = 0;
-        for (const auto& pending : events) count_resources(pending, bytes, fds);
+        auto bytes = event_bytes, fds = event_fds;
         count_resources(event, bytes, fds);
         events.push_back(std::move(event));
+        event_bytes = bytes;
+        event_fds = fds;
     }
     void disconnect() noexcept {
         incoming.clear(); pending.clear(); subscriptions.clear(); exports.clear(); names.clear();
@@ -568,7 +614,7 @@ std::expected<void, std::string> Connection::start(bool system, const std::strin
     auto& state = *state_;
     try {
         state.pending.reserve(64); state.subscriptions.reserve(64); state.exports.reserve(128);
-        state.names.reserve(32); state.incoming.reserve(32); state.events.reserve(256);
+        state.names.reserve(32); state.incoming.reserve(32);
         dbus::open(state.bus, address, system);
         check(sd_bus_add_filter(state.bus, &state.properties_slot, State::properties, &state));
         check(sd_bus_add_match_async(state.bus, &state.owner_slot,
@@ -583,6 +629,7 @@ std::expected<void, std::string> Connection::start(bool system, const std::strin
 
 void Connection::stop() noexcept {
     state_->disconnect(); state_->events.clear();
+    state_->event_bytes = state_->event_fds = 0;
     state_->callback_error = {}; state_->status = {}; ++state_->generation;
 }
 
@@ -616,7 +663,7 @@ std::expected<void, std::string> Connection::cancel(std::uint64_t id) {
     const auto found = std::ranges::find_if(state.pending, [id](const auto& request) { return request->id == id; });
     if (found == state.pending.end()) return std::unexpected("unknown D-Bus outgoing request");
     state.pending.erase(found);
-    std::erase_if(state.events, [id](const auto& event) { return event.kind == EventKind::reply && event.id == id; });
+    state.erase_events(EventKind::reply, id);
     ++state.generation; return {};
 }
 
@@ -638,7 +685,7 @@ std::expected<void, std::string> Connection::unsubscribe(std::uint64_t id) {
     const auto found = std::ranges::find_if(state.subscriptions, [id](const auto& subscription) { return subscription->id == id; });
     if (found == state.subscriptions.end()) return std::unexpected("unknown D-Bus subscription");
     state.subscriptions.erase(found);
-    std::erase_if(state.events, [id](const auto& event) { return event.kind == EventKind::signal && event.id == id; });
+    state.erase_events(EventKind::signal, id);
     ++state.generation; return {};
 }
 
@@ -864,6 +911,7 @@ Update Connection::dispatch(const WaitSet& ready) {
     } catch (const std::exception& error) {
         fail(error.what());
     }
+    state.event_bytes = state.event_fds = 0;
     return {before != state.status, std::exchange(state.events, {})};
 }
 

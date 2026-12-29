@@ -285,7 +285,7 @@ int dispatch_session_lock(SessionLock& lock) {
     auto* lua = lock.gui.owner.lua;
     const auto generation = lock.generation;
     if (std::exchange(lock.pending, false) &&
-        dispatch_callback(lua, lock, lock.on_status, generation, [](lua_State*) { return 0; }) < 0) return -1;
+        dispatch_callback(lua, lock, lock.on_status, generation) < 0) return -1;
     while (!lock.surfaces_pending.empty() && lock.on_surface >= 0) {
         const auto [surface, output] = lock.surfaces_pending.front();
         const auto status = dispatch_callback(lua, lock, lock.on_surface, generation, [&](lua_State* lua) {

@@ -331,10 +331,6 @@ bool start_gui(RuntimeContext& state) {
     if (!locale || !*locale) locale = std::getenv("LC_CTYPE");
     if (!locale || !*locale) locale = std::getenv("LANG");
     gui.compose = xkb_compose_table_new_from_locale(gui.xkb, locale && *locale ? locale : "C", XKB_COMPOSE_COMPILE_NO_FLAGS);
-    gui.fonts = pango_cairo_font_map_new();
-    if (!gui.fonts) throw std::runtime_error("cannot initialize Pango font map");
-    gui.text_context = pango_font_map_create_context(gui.fonts);
-    if (!gui.text_context) throw std::runtime_error("cannot initialize Pango");
     gui.display = wl_display_connect(nullptr);
     if (!gui.display) throw std::runtime_error("cannot connect to Wayland");
     gui.registry = wl_display_get_registry(gui.display);
@@ -345,7 +341,6 @@ bool start_gui(RuntimeContext& state) {
         if (!(gui.protocols & (UINT32_C(1) << i)))
             throw std::runtime_error(std::string("compositor requires ") + required_protocols[i].first +
                 " v" + std::to_string(required_protocols[i].second));
-    gui.images.start(state.wake_fd);
     gui.accessibility = std::make_unique<Accessibility>(gui);
     return true;
 }
@@ -407,7 +402,6 @@ void close_gui(Gui& gui) noexcept {
     }
     gui.display = nullptr;
     if (gui.text_context) g_object_unref(gui.text_context);
-    if (gui.fonts) g_object_unref(gui.fonts);
     if (gui.compose) xkb_compose_table_unref(gui.compose);
     if (gui.xkb) xkb_context_unref(gui.xkb);
 }
@@ -449,11 +443,6 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
             (surface->mapped && surface->popup_reposition_pending) ||
             ((surface->dirty || surface->refresh_scale || surface->on_frame >= 0) && surface->frame_ready()))
             wait.include_deadline(Clock::time_point::min());
-        for (const int index : surface->image_elements) {
-            const auto& element = surface->elements[static_cast<std::size_t>(index)];
-            if (element.image && !element.image_notified && element.image->ready())
-                wait.include_deadline(Clock::time_point::min());
-        }
     }
     if (gui.windows) prepare_windows(*gui.windows, wait);
     prepare_displays(*gui.displays, wait);
@@ -517,6 +506,7 @@ int dispatch_gui(Gui& gui) {
         if (surface && surface->close_pending && dispatch_close(*surface) < 0) return -1;
     if (gui.windows && deliver_observer(state.lua, *gui.windows) < 0) return -1;
     if (dispatch_captures(gui) < 0) return -1;
+    if (gui.images.decode_thread.joinable()) gui.images.wake_pending.exchange(false, std::memory_order_acquire);
     if (dispatch_media(gui) < 0) return -1;
     if (std::exchange(gui.outputs_pending, false) && gui.on_outputs >= 0 && !state.requests.load(std::memory_order_relaxed) &&
         call_no_args(state.lua, gui.on_outputs) < 0) return -1;
@@ -532,8 +522,9 @@ int dispatch_gui(Gui& gui) {
         if (surface->configured && std::exchange(surface->configure_pending, false) &&
             notify_surface(*surface, surface->on_configure) < 0) return -1;
         if (surface->on_frame >= 0 && surface->frame_ready() && notify_surface(*surface, surface->on_frame) < 0) return -1;
-        if (surface->closed) continue;
+        if (surface->closed || !std::exchange(surface->images_pending, false)) continue;
         const auto revision = surface->revision;
+        bool can_submit = true;
         for (std::size_t i = 0; !surface->closed && surface->revision == revision && i < surface->image_elements.size(); ++i) {
             const int index = surface->image_elements[i];
             auto& element = surface->elements[static_cast<std::size_t>(index)];
@@ -547,8 +538,12 @@ int dispatch_gui(Gui& gui) {
                     element.image = std::move(image); element.image_notified = false;
                 }
             }
-            gui.images.submit(element.image);
-            if (element.image_notified || !element.image->ready()) continue;
+            if (element.image_notified) continue;
+            if (can_submit) can_submit = gui.images.submit(element.image, state.wake_fd);
+            if (!element.image->ready()) {
+                surface->images_pending = true;
+                continue;
+            }
             element.image_notified = true; invalidate_element(*surface, index, geometry_changed);
             if (notify_element(*surface, index, "loaded", element.image) < 0) return -1;
         }

@@ -49,7 +49,7 @@ int status(lua_State* lua) {
 
 int restart(lua_State* lua) {
     auto& binding = handle(lua, true);
-    if (!binding.events.empty()) return operation_result(lua, std::unexpected(std::string("Polkit events await delivery")));
+    if (!binding.events.empty()) return operation_error(lua, "Polkit events await delivery");
     const auto result = binding.agent.start(binding.options);
     if (result || binding.agent.status().phase == polkit::Phase::failed) {
         ++binding.generation; binding.closed = false; binding.status_pending = true;
@@ -84,7 +84,7 @@ int cancel(lua_State* lua) {
 int dispatch_polkit(lua_State* lua, PolkitBinding& binding) {
     const auto generation = binding.generation;
     if (std::exchange(binding.status_pending, false) &&
-        dispatch_callback(lua, binding, binding.on_status, generation, [](lua_State*) { return 0; }) < 0) return -1;
+        dispatch_callback(lua, binding, binding.on_status, generation) < 0) return -1;
     while (binding.on_event >= 0 && !binding.events.empty()) {
         if (!binding.current(binding.events.front())) {
             binding.events.erase(binding.events.begin());

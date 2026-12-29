@@ -38,6 +38,10 @@ queue. It delivers up to 32 events per operation per turn. The slot is free
 before the `complete` or `error` callback runs. A cancelled worker occupies
 its slot until it finishes.
 
+Directory and process listings can wait for up to 32 entries or the end of
+the scan before waking an idle event loop. This can delay the first result,
+especially on slow filesystems. Each entry gets its own callback in scan order.
+
 ### Files, trash and archives
 
 For example, this headless directory listing accepts a path after `--`:
@@ -1334,9 +1338,11 @@ for resulting units. The invocation does not reap the application.
 
 Native callers can pass a `std::array<std::string, 2>` by pointer as the
 second argument to `host::Process::dispatch`. Each call replaces its contents
-with that turn's stdout and stderr, in that order. Leave managed children
-waitable. If another reaper collects the status or the host ignores `SIGCHLD`,
-the process reports `failed` with a reaping error.
+with that turn's stdout and stderr, in that order. `output_counts()` returns
+the total bytes received on each stream in the same order, including bytes
+discarded by the retention limit. A successful start resets both counts.
+Leave managed children waitable. If another reaper collects the status or
+the host ignores `SIGCHLD`, the process reports `failed` with a reaping error.
 
 ### Timers and clock changes
 
@@ -1427,7 +1433,8 @@ retain their payload after the drag source is retired.
 or directory and return its path; the caller removes it. `hw.fs.mkdir(path)`
 creates one directory. `hw.fs.create(path, bytes)` requires a new destination.
 `hw.fs.write(path, bytes)` atomically replaces it. `hw.fs.read(path, limit)`
-reads a bounded file.
+returns the complete contents of a regular file or `nil, error` if the
+read fails or the file exceeds `limit` (0–16 MiB).
 
 `hw.fs.watch(path, callback [, directory])` returns a watch or `nil, error`.
 It watches a file by name or, with `directory = true`, a directory's immediate
@@ -1446,6 +1453,13 @@ failure. An error raised by `edit` preserves the original file and releases the 
 For a longer session, `local lock <close> = assert(hw.fs.lock(lock_path))`
 holds the lock until scope exit or `lock:close()`. All participants must use
 the same lock path; leave the lock file in place between acquisitions.
+
+`hw.fs.read`, the input to `hw.fs.update` and sealed `fd:read` can reuse
+large native buffers as Lua strings. Lua releases these buffers with the
+strings, but `collectgarbage("count")` excludes their contents. At 48 MiB
+of external storage, Hyprworks can request a full collection if the
+collector is running. Further reads use ordinary Lua strings while the
+invocation remains above that threshold. The read limits stay the same.
 
 ### GnuPG pinentry
 
@@ -1612,7 +1626,9 @@ Delivered sources are immutable and provide:
 `hw.media.png_size(fd)` validates a sealed PNG descriptor and returns its byte count.
 `hw.media.save_png(fd, path, callback)` retains the descriptor and asynchronously
 publishes a new file. `hw.sealed_bytes(bytes)` creates an immutable descriptor;
-`fd:read(limit)` reads a bounded sealed payload.
+`fd:read(limit)` reads a sealed payload of at most `limit` bytes (up to
+8 MiB) into a Lua string. The string remains valid after `fd:close()`.
+Large reads share the external string storage policy described for `hw.fs.read`.
 
 `hw.media.compose_images{width = ..., height = ..., layers = {
 {source = image, x = ..., y = ..., width = ..., height = ...}, ...}}`
@@ -1667,7 +1683,7 @@ failure reports that the file was published but durability is uncertain.
 
 ## Embedding
 
-Use `find_package(hyprworks 1.0.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
+Use `find_package(hyprworks 1.1.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
 The shared libraries use full-version SONAMEs. Rebuild native clients for each

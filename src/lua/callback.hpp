@@ -3,7 +3,15 @@
 #include "../runtime/invocation.hpp"
 #include "dispatch.hpp"
 
+namespace hyprworks::connectivity { struct Result; }
+namespace hyprworks::storage { struct Result; }
+namespace hyprworks::hyprland { struct SwitchResult; }
+
 namespace hyprworks::lua {
+
+void push_action_result(lua_State* lua, const connectivity::Result& result);
+void push_action_result(lua_State* lua, const storage::Result& result);
+void push_action_result(lua_State* lua, const hyprland::SwitchResult& result);
 
 template<class Binding>
 Binding& check_observer(lua_State* lua, const char* metatable, bool allow_closed, const char* closed_error) {
@@ -74,7 +82,7 @@ std::expected<void, std::string> restart_observer(Binding& binding, const Option
 
 template<class Binding>
 int restart_queued_observer(lua_State* lua, Binding& binding, const char* pending_error) {
-    if (!binding.results.empty()) return operation_result(lua, std::unexpected(std::string(pending_error)));
+    if (!binding.results.empty()) return operation_error(lua, pending_error);
     return operation_result(lua, start_observer(binding));
 }
 
@@ -87,8 +95,8 @@ void close_observer(lua_State* lua, Binding& binding) {
     unref(lua, binding.on_status);
 }
 
-template<class Binding, class Push>
-int close_queued_observer(lua_State* lua, Binding& binding, Push push) {
+template<class Binding>
+int close_queued_observer(lua_State* lua, Binding& binding) {
     const auto stopped = binding.connection.stop();
     const auto queued = std::exchange(binding.results, {});
     close_observer(lua, binding);
@@ -96,33 +104,33 @@ int close_queued_observer(lua_State* lua, Binding& binding, Push push) {
     return protected_call(lua, [&](lua_State* lua) {
         lua_createtable(lua, static_cast<int>(stopped.size() + queued.size()), 0);
         lua_Integer index = 1;
-        for (const auto& result : stopped) { push(lua, result); lua_rawseti(lua, -2, index++); }
-        for (const auto& result : queued) { push(lua, result); lua_rawseti(lua, -2, index++); }
+        for (const auto& result : stopped) { push_action_result(lua, result); lua_rawseti(lua, -2, index++); }
+        for (const auto& result : queued) { push_action_result(lua, result); lua_rawseti(lua, -2, index++); }
         return 1;
     }, 1);
 }
 
-template<class Binding, class Push = decltype(&push_action_result)>
-int deliver_action(lua_State* lua, Binding& binding, Push push = push_action_result) {
+template<class Binding>
+int deliver_action(lua_State* lua, Binding& binding) {
     const auto generation = binding.generation;
     if (deliver_observer(lua, binding) < 0) return -1;
     if (!binding.result || binding.on_result < 0) return 0;
     const auto result = *binding.result;
     return dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
-        push(lua, result); return 1;
+        push_action_result(lua, result); return 1;
     }, [&] {
         binding.result.reset(); return true;
     });
 }
 
-template<class Binding, class Push>
-int deliver_results(lua_State* lua, Binding& binding, Push push) {
+template<class Binding>
+int deliver_results(lua_State* lua, Binding& binding) {
     const auto generation = binding.generation;
     if (deliver_observer(lua, binding) < 0) return -1;
     for (std::size_t count = 0; count < 16 && binding.on_result >= 0 && !binding.results.empty(); ++count) {
         const auto result = binding.results.front();
         const int status = dispatch_callback(lua, binding, binding.on_result, generation, [&](lua_State* lua) {
-            push(lua, result); return 1;
+            push_action_result(lua, result); return 1;
         }, [&] {
             binding.results.erase(binding.results.begin()); return true;
         });
@@ -131,14 +139,14 @@ int deliver_results(lua_State* lua, Binding& binding, Push push) {
     return 0;
 }
 
-template<class Binding, class Push>
-int close_action_observer(lua_State* lua, Binding& binding, Push push_result) {
+template<class Binding>
+int close_action_observer(lua_State* lua, Binding& binding) {
     auto result = binding.connection.stop();
     if (binding.result) result = std::exchange(binding.result, {});
     close_observer(lua, binding);
     unref(lua, binding.on_result);
     return protected_call(lua, [&](lua_State* lua) {
-        if (result) push_result(lua, *result); else lua_pushnil(lua);
+        if (result) push_action_result(lua, *result); else lua_pushnil(lua);
         return 1;
     }, 1);
 }

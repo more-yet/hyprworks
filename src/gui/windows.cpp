@@ -865,7 +865,7 @@ int dispatch_captures(Gui& gui) {
             string_field(lua, "kind", error ? (capture.unavailable ? "unavailable" : "error") : "frame");
             if (error) string_field(lua, "error", error);
             else {
-                push_image(lua, image); lua_setfield(lua, -2, "source");
+                push_new_image(lua, image); lua_setfield(lua, -2, "source");
                 lua_pushinteger(lua, image->width); lua_setfield(lua, -2, "width");
                 lua_pushinteger(lua, image->height); lua_setfield(lua, -2, "height");
                 lua_pushinteger(lua, capture.buffer_width); lua_setfield(lua, -2, "source_width");

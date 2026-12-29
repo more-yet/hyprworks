@@ -7,6 +7,7 @@ namespace hyprworks::lua {
 namespace {
 
 constexpr char media_metatable[] = "hyprworks.mpris";
+constexpr char pending_error[] = "an MPRIS result awaits delivery";
 
 MediaBinding& media_handle(lua_State* lua, bool allow_closed = false) {
     return check_observer<MediaBinding>(lua, media_metatable, allow_closed, "MPRIS connection is closed");
@@ -78,65 +79,77 @@ int media_restart(lua_State* lua) {
     return operation_result(lua, restart_observer(binding));
 }
 
-template<class Submit>
-int player_action(lua_State* lua, Submit submit) {
+std::pair<MediaBinding&, mpris::PlayerKey> player(lua_State* lua) {
     luaL_checktype(lua, 2, LUA_TTABLE);
     field(lua, 2, "name");
     const auto name = check_view(lua, -1);
     field(lua, 2, "owner");
     const auto owner = check_view(lua, -1);
     luaL_argcheck(lua, name.size() <= 255 && owner.size() <= 255, 2, "invalid player key");
-    auto& binding = media_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an MPRIS result awaits delivery"); return 2; }
-    const mpris::PlayerKey key{std::string(name), std::string(owner)};
-    return request_result(lua, submit(binding.connection, key));
+    return {media_handle(lua), {std::string(name), std::string(owner)}};
 }
 
 int media_action(lua_State* lua) {
     static const char* actions[] = {"play", "pause", "play_pause", "stop", "next", "previous", "raise", "quit", nullptr};
     const auto action = check_option(lua, 3, actions);
-    return player_action(lua, [&](auto& connection, const auto& key) { return connection.action(key, static_cast<mpris::Action>(action)); });
+    auto [binding, key] = player(lua);
+    if (binding.result) return operation_error(lua, pending_error);
+    return request_result(lua, binding.connection.action(key, static_cast<mpris::Action>(action)));
 }
 
 int media_seek(lua_State* lua) {
     const auto offset = check_integer(lua, 3);
-    return player_action(lua, [&](auto& connection, const auto& key) { return connection.seek(key, offset); });
+    auto [binding, key] = player(lua);
+    if (binding.result) return operation_error(lua, pending_error);
+    return request_result(lua, binding.connection.seek(key, offset));
 }
 
 int media_set_position(lua_State* lua) {
     const auto track = check_view(lua, 3);
     const auto position = check_integer(lua, 4);
-    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_position(key, track, position); });
+    auto [binding, key] = player(lua);
+    if (binding.result) return operation_error(lua, pending_error);
+    return request_result(lua, binding.connection.set_position(key, track, position));
 }
 
 int media_set_volume(lua_State* lua) {
     const auto volume = check_number(lua, 3);
-    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_volume(key, volume); });
+    auto [binding, key] = player(lua);
+    if (binding.result) return operation_error(lua, pending_error);
+    return request_result(lua, binding.connection.set_volume(key, volume));
 }
 
 int media_set_rate(lua_State* lua) {
     const auto rate = check_number(lua, 3);
-    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_rate(key, rate); });
+    auto [binding, key] = player(lua);
+    if (binding.result) return operation_error(lua, pending_error);
+    return request_result(lua, binding.connection.set_rate(key, rate));
 }
 
 int media_set_shuffle(lua_State* lua) {
     luaL_checktype(lua, 3, LUA_TBOOLEAN);
     const bool shuffle = lua_toboolean(lua, 3);
-    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_shuffle(key, shuffle); });
+    auto [binding, key] = player(lua);
+    if (binding.result) return operation_error(lua, pending_error);
+    return request_result(lua, binding.connection.set_shuffle(key, shuffle));
 }
 
 int media_set_loop_status(lua_State* lua) {
     const auto status = check_view(lua, 3);
-    return player_action(lua, [&](auto& connection, const auto& key) { return connection.set_loop_status(key, status); });
+    auto [binding, key] = player(lua);
+    if (binding.result) return operation_error(lua, pending_error);
+    return request_result(lua, binding.connection.set_loop_status(key, status));
 }
 
 int media_open_uri(lua_State* lua) {
     const auto uri = check_view(lua, 3);
-    return player_action(lua, [&](auto& connection, const auto& key) { return connection.open_uri(key, uri); });
+    auto [binding, key] = player(lua);
+    if (binding.result) return operation_error(lua, pending_error);
+    return request_result(lua, binding.connection.open_uri(key, uri));
 }
 
 int media_close(lua_State* lua) {
-    return close_action_observer(lua, media_handle(lua, true), push_action_result);
+    return close_action_observer(lua, media_handle(lua, true));
 }
 
 }

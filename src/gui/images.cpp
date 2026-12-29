@@ -38,6 +38,14 @@ void reserve(Image& image, std::size_t bytes) {
     image.bytes += bytes;
 }
 
+void release_input(Image& image) {
+    std::string{}.swap(image.encoded);
+    const auto retained = image.surface ? static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4 : 0;
+    assert(image.bytes >= retained);
+    if (image.bytes != retained) image.images.bytes.fetch_sub(image.bytes - retained, std::memory_order_relaxed);
+    image.bytes = retained;
+}
+
 template<int Channels>
 void premultiply(Image& image, const unsigned char* source) {
     auto* target = reinterpret_cast<std::uint32_t*>(cairo_image_surface_get_data(image.surface));
@@ -100,11 +108,14 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         dimensions(png.width, png.height);
         image.width = static_cast<int>(png.width); image.height = static_cast<int>(png.height);
         image.allocate();
-        png.format = PNG_FORMAT_RGBA;
+        const bool alpha = png.format & PNG_FORMAT_FLAG_ALPHA;
+        constexpr auto native = std::endian::native == std::endian::little ? PNG_FORMAT_BGRA : PNG_FORMAT_ARGB;
+        png.format = alpha ? PNG_FORMAT_RGBA : native;
         auto* pixels = cairo_image_surface_get_data(image.surface);
         if (!png_image_finish_read(&png, nullptr, pixels, cairo_image_surface_get_stride(image.surface), nullptr))
             throw std::runtime_error(png.message);
-        premultiply<4>(image, pixels);
+        if (alpha) premultiply<4>(image, pixels);
+        else cairo_surface_mark_dirty(image.surface);
     } else if (image.encoded.size() >= 2 && static_cast<unsigned char>(image.encoded[0]) == 0xff &&
         static_cast<unsigned char>(image.encoded[1]) == 0xd8) {
         const std::unique_ptr<void, decltype(&tj3Destroy)> jpeg(tj3Init(TJINIT_DECOMPRESS), tj3Destroy);
@@ -149,13 +160,16 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         image.allocate();
         config.options.use_scaling = 1;
         config.options.scaled_width = image.width; config.options.scaled_height = image.height;
-        config.output.colorspace = MODE_RGBA; config.output.is_external_memory = 1;
+        constexpr auto native = std::endian::native == std::endian::little ? MODE_BGRA : MODE_ARGB;
+        config.output.colorspace = config.input.has_alpha ? MODE_RGBA : native;
+        config.output.is_external_memory = 1;
         config.output.u.RGBA.rgba = cairo_image_surface_get_data(image.surface);
         config.output.u.RGBA.stride = cairo_image_surface_get_stride(image.surface);
         config.output.u.RGBA.size = static_cast<std::size_t>(config.output.u.RGBA.stride) * static_cast<std::size_t>(image.height);
         check_cancelled(image);
         if (WebPDecode(input, image.encoded.size(), &config) != VP8_STATUS_OK) throw std::runtime_error("WebP decode failed");
-        premultiply<4>(image, config.output.u.RGBA.rgba);
+        if (config.input.has_alpha) premultiply<4>(image, config.output.u.RGBA.rgba);
+        else cairo_surface_mark_dirty(image.surface);
     } else {
         GError* error = nullptr;
         const std::unique_ptr<RsvgHandle, decltype(&g_object_unref)> svg(
@@ -196,6 +210,7 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
     }
     check_cancelled(image);
     if (image.width > image.max_width || image.height > image.max_height) {
+        release_input(image);
         Image scaled(image.images);
         const double ratio = std::min(double(image.max_width) / image.width, double(image.max_height) / image.height);
         scaled.width = std::max(1, static_cast<int>(image.width * ratio));
@@ -207,9 +222,7 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         cairo_pattern_set_filter(cairo_get_source(cr.get()), CAIRO_FILTER_BILINEAR);
         cairo_paint(cr.get());
         if (cairo_status(cr.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(cr.get())));
-        const auto source_bytes = static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4;
-        image.bytes = image.bytes - source_bytes + scaled.bytes;
-        scaled.bytes = source_bytes;
+        std::swap(image.bytes, scaled.bytes);
         std::swap(image.surface, scaled.surface);
         image.width = scaled.width; image.height = scaled.height;
     }
@@ -244,54 +257,51 @@ Image::~Image() {
 void Image::publish() {
     assert(state != State::ready && (surface || !error.empty()));
     if (!error.empty() && surface) cairo_surface_destroy(std::exchange(surface, nullptr));
-    std::string{}.swap(encoded);
-    const auto retained = surface ? static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4 : 0;
-    assert(bytes >= retained);
-    images.bytes.fetch_sub(bytes - retained, std::memory_order_relaxed);
-    bytes = retained;
+    release_input(*this);
     if (surface) cairo_surface_flush(surface);
     state.store(State::ready, std::memory_order_release);
 }
 
-bool Images::submit(const std::shared_ptr<Image>& image) {
+bool Images::submit(const std::shared_ptr<Image>& image, int wake) {
     assert(&image->images == this);
     if (image->state.load(std::memory_order_acquire) != Image::State::pending) return true;
     assert(!image->surface && image->bytes == image->encoded.size());
     std::lock_guard lock(mutex);
     std::erase_if(queue, [](const auto& job) { return job.use_count() == 1 || job->cancelled; });
     if (stopping || queue.size() >= 32) return false;
+    if (!decode_thread.joinable()) {
+        decode_thread = std::thread(&Images::run, this, wake);
+        stopped = false;
+    }
     queue.push_back(image);
     image->state = Image::State::decoding;
-    changed.notify_one();
+    if (queue.size() == 1) changed.notify_one();
     return true;
 }
 
-void Images::start(int wake) {
-    stopped = false;
-    try { decode_thread = std::thread([this, wake] {
-        std::optional<IconTheme> icon_cache;
-        for (;;) {
-            std::shared_ptr<Image> image;
-            {
-                std::unique_lock lock(mutex);
-                changed.wait(lock, [&] { return stopping || !queue.empty(); });
-                if (stopping) break;
-                image = std::move(queue.front()); queue.pop_front();
-            }
-            if (image.use_count() > 1) {
-                try { decode(*image, icon_cache); }
-                catch (const std::exception& error) { image->error = error.what(); }
-                catch (...) { image->error = "image decoding failed"; }
-                image->publish();
-            }
-            image.reset();
-            const std::uint64_t value = 1;
-            while (::write(wake, &value, sizeof(value)) < 0 && errno == EINTR) {}
+void Images::run(int wake) {
+    std::optional<IconTheme> icon_cache;
+    const std::uint64_t value = 1;
+    for (;;) {
+        std::shared_ptr<Image> image;
+        {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&] { return stopping || !queue.empty(); });
+            if (stopping) break;
+            image = std::move(queue.front()); queue.pop_front();
         }
-        stopped.store(true, std::memory_order_release);
-        const std::uint64_t value = 1;
-        while (::write(wake, &value, sizeof(value)) < 0 && errno == EINTR) {}
-    }); } catch (...) { stopped = true; throw; }
+        if (image.use_count() > 1) {
+            try { decode(*image, icon_cache); }
+            catch (const std::exception& error) { image->error = error.what(); }
+            catch (...) { image->error = "image decoding failed"; }
+            image->publish();
+        }
+        image.reset();
+        if (!wake_pending.exchange(true, std::memory_order_release))
+            while (::write(wake, &value, sizeof(value)) < 0 && errno == EINTR) {}
+    }
+    stopped.store(true, std::memory_order_release);
+    while (::write(wake, &value, sizeof(value)) < 0 && errno == EINTR) {}
 }
 
 void Images::request_stop() {

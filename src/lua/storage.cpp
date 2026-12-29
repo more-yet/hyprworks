@@ -78,7 +78,7 @@ int snapshot(lua_State* lua) {
     }, 1);
 }
 int close(lua_State* lua) {
-    return close_queued_observer(lua, handle(lua, true), push_storage_result);
+    return close_queued_observer(lua, handle(lua, true));
 }
 int restart(lua_State* lua) {
     return restart_queued_observer(lua, handle(lua, true), "storage results await delivery");
@@ -89,7 +89,7 @@ template<auto method> int action(lua_State* lua) {
     if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TBOOLEAN);
     const bool interactive = lua_toboolean(lua, 3);
     auto& binding = handle(lua);
-    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("storage results await delivery")));
+    if (!binding.results.empty()) return operation_error(lua, "storage results await delivery");
     return request_result(lua, (binding.connection.*method)(id, interactive));
 }
 int mount(lua_State* lua) {
@@ -106,7 +106,7 @@ int mount(lua_State* lua) {
             return 0;
         }, 0, 0, 1) < 0) return -1;
     }
-    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("storage results await delivery")));
+    if (!binding.results.empty()) return operation_error(lua, "storage results await delivery");
     return request_result(lua, binding.connection.mount(id, options));
 }
 template<auto method>
@@ -116,7 +116,7 @@ int text_action(lua_State* lua) {
     if (!lua_isnoneornil(lua, 4)) luaL_checktype(lua, 4, LUA_TBOOLEAN);
     const bool interactive = lua_toboolean(lua, 4);
     auto& binding = handle(lua);
-    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("storage results await delivery")));
+    if (!binding.results.empty()) return operation_error(lua, "storage results await delivery");
     return request_result(lua, (binding.connection.*method)(id, text, interactive));
 }
 int cancel(lua_State* lua) {
@@ -124,8 +124,8 @@ int cancel(lua_State* lua) {
     return operation_result(lua, handle(lua).connection.cancel(id));
 }
 }
-void push_storage_result(lua_State* lua, const storage::Result& result) {
-    push_action_result(lua, result);
+void push_action_result(lua_State* lua, const storage::Result& result) {
+    push_action_result(lua, static_cast<const ActionResult&>(result));
     if (result.value) string_field(lua, "value", *result.value);
 }
 void register_storage(lua_State* lua) {

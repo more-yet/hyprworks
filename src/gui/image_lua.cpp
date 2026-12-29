@@ -8,13 +8,17 @@ void collect_images(lua_State* lua, const Images& images, std::size_t bytes) {
         lua_gc(lua, LUA_GCCOLLECT);
 }
 
-int push_image(lua_State* lua, const std::shared_ptr<Image>& image) {
+int push_image_reference(lua_State* lua, const std::shared_ptr<Image>& image) {
     assert(image && image->ready() && image->surface);
-    if (lua_gc(lua, LUA_GCISRUNNING)) lua_gc(lua, LUA_GCSTEP, image->bytes);
     auto* storage = new (lua_newuserdatauv(lua, sizeof(std::shared_ptr<Image>), 0)) std::shared_ptr<Image>();
     luaL_setmetatable(lua, image_type);
     *storage = image;
     return 1;
+}
+
+int push_new_image(lua_State* lua, const std::shared_ptr<Image>& image) {
+    if (lua_gc(lua, LUA_GCISRUNNING)) lua_gc(lua, LUA_GCSTEP, image->bytes);
+    return push_image_reference(lua, image);
 }
 
 }

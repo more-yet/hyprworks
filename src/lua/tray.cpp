@@ -171,7 +171,7 @@ int menu_restart(lua_State* lua) {
 }
 
 int tray_close(lua_State* lua) {
-    return close_action_observer(lua, tray_handle(lua, true), push_action_result);
+    return close_action_observer(lua, tray_handle(lua, true));
 }
 
 int menu_close(lua_State* lua) {
@@ -179,20 +179,16 @@ int menu_close(lua_State* lua) {
     untrack(lua, invocation(lua).menus, binding);
     binding.activations.clear();
     unref(lua, binding.on_activation);
-    return close_action_observer(lua, binding, push_action_result);
+    return close_action_observer(lua, binding);
 }
 
-template<class Submit>
-int item_action(lua_State* lua, Submit submit) {
+std::pair<TrayBinding&, tray::ItemKey> tray_item(lua_State* lua) {
     luaL_checktype(lua, 2, LUA_TTABLE);
     field(lua, 2, "service"); const auto service = check_view(lua, -1);
     field(lua, 2, "owner"); const auto owner = check_view(lua, -1);
     field(lua, 2, "path"); const auto path = check_view(lua, -1);
     luaL_argcheck(lua, service.size() <= 255 && owner.size() <= 255 && path.size() <= 16384, 2, "invalid tray key");
-    auto& binding = tray_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "a result awaits delivery"); return 2; }
-    const tray::ItemKey key{std::string(service), std::string(owner), std::string(path)};
-    return request_result(lua, submit(binding.connection, key));
+    return {tray_handle(lua), {std::string(service), std::string(owner), std::string(path)}};
 }
 
 int tray_action(lua_State* lua) {
@@ -201,9 +197,10 @@ int tray_action(lua_State* lua) {
     const auto x = check_integer(lua, 4), y = check_integer(lua, 5);
     luaL_argcheck(lua, x >= INT32_MIN && x <= INT32_MAX, 4, "x exceeds int32");
     luaL_argcheck(lua, y >= INT32_MIN && y <= INT32_MAX, 5, "y exceeds int32");
-    return item_action(lua, [&](auto& connection, const auto& key) {
-        return connection.action(key, static_cast<tray::Action>(action), static_cast<std::int32_t>(x), static_cast<std::int32_t>(y));
-    });
+    auto [binding, key] = tray_item(lua);
+    if (binding.result) return operation_error(lua, "a result awaits delivery");
+    return request_result(lua, binding.connection.action(key, static_cast<tray::Action>(action),
+        static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)));
 }
 
 int tray_scroll(lua_State* lua) {
@@ -211,18 +208,17 @@ int tray_scroll(lua_State* lua) {
     static const char* directions[] = {"vertical", "horizontal", nullptr};
     const bool horizontal = check_option(lua, 4, directions) == 1;
     luaL_argcheck(lua, delta >= INT32_MIN && delta <= INT32_MAX, 3, "delta exceeds int32");
-    return item_action(lua, [&](auto& connection, const auto& key) {
-        return connection.scroll(key, static_cast<std::int32_t>(delta), horizontal);
-    });
+    auto [binding, key] = tray_item(lua);
+    if (binding.result) return operation_error(lua, "a result awaits delivery");
+    return request_result(lua, binding.connection.scroll(key, static_cast<std::int32_t>(delta), horizontal));
 }
 
 int menu_about_to_show(lua_State* lua) {
     const auto id = check_integer(lua, 2);
     luaL_argcheck(lua, id >= 0 && id <= INT32_MAX, 2, "invalid menu item ID");
     auto& binding = menu_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "a result awaits delivery"); return 2; }
-    const auto result = binding.connection.about_to_show(static_cast<std::int32_t>(id));
-    return request_result(lua, result);
+    if (binding.result) return operation_error(lua, "a result awaits delivery");
+    return request_result(lua, binding.connection.about_to_show(static_cast<std::int32_t>(id)));
 }
 
 int menu_event(lua_State* lua) {
@@ -232,9 +228,8 @@ int menu_event(lua_State* lua) {
     const auto timestamp = check_integer(lua, 4);
     luaL_argcheck(lua, event.size() <= 128 && timestamp >= 0 && timestamp <= UINT32_MAX, 3, "invalid menu event or timestamp");
     auto& binding = menu_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "a result awaits delivery"); return 2; }
-    const auto result = binding.connection.event(static_cast<std::int32_t>(id), std::string(event), static_cast<std::uint32_t>(timestamp));
-    return request_result(lua, result);
+    if (binding.result) return operation_error(lua, "a result awaits delivery");
+    return request_result(lua, binding.connection.event(static_cast<std::int32_t>(id), std::string(event), static_cast<std::uint32_t>(timestamp)));
 }
 
 }

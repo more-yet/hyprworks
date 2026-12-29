@@ -49,39 +49,39 @@ struct Gui;
 
 struct Box {
     double x = 0, y = 0, w = 0, h = 0;
+    double area() const { return w * h; }
     bool contains(double px, double py) const { return px >= x && py >= y && px < x + w && py < y + h; }
     bool operator==(const Box&) const = default;
 };
 
 enum class Kind { row, column, scroll, box, text, image, button, toggle, slider, input };
 struct Element {
-    std::string id, text, placeholder, font, mask, scroll_target;
-    std::string accessible_role, accessible_name, accessible_description;
+    Box clip, box;
+    int end = 0, parent = -1;
+    Kind kind = Kind::box;
+    bool arrange_dirty = true, text_dirty = true, image_notified = false;
+    double intrinsic_width = -1, measured_width = -1, measured_height = 0;
     double width = -1, height = -1, grow = 0, padding = 0, gap = 0, radius = 0;
     double x = 0, y = 0, border_width = 0;
+    int halign = 0, valign = 0, align = 0;
+    std::uint32_t background = 0, color = 0, border_color = 0;
+    PangoLayout* layout = nullptr;
+    std::shared_ptr<Image> image;
+    std::string id, text, placeholder, font, mask, scroll_target;
+    std::string accessible_role, accessible_name, accessible_description;
     double value = 0, scroll = 0, scroll_limit = 0, step = 0;
     double caret_width = 0, focus_width = 0;
     std::optional<double> scroll_origin;
-    Box box, clip;
-    double intrinsic_w = 0, intrinsic_h = 0, measured_width = -1, measured_height = 0;
-    PangoLayout* layout = nullptr;
-    std::shared_ptr<Image> image;
     std::uint64_t edit_revision = 0;
     std::string preedit;
-    Kind kind = Kind::box;
-    int parent = -1, end = 0, thumb_index = -1, target_index = -1;
-    int halign = 0, valign = 0, align = 0;
-    std::uint32_t background = 0, color = 0, border_color = 0;
+    int thumb_index = -1, target_index = -1;
     std::uint32_t selection_color = 0, caret_color = 0, placeholder_color = 0, focus_color = 0;
-    int callback = -2, text_width = -1;
-    int natural_text_width = 0, natural_text_height = 0;
+    int callback = -2, natural_text_width = -1;
     int cursor = 0, anchor = 0;
     std::uint32_t preedit_seat = 0;
     int preedit_cursor = 0, preedit_end = 0;
     bool accessible_hidden = false;
     bool enabled = true, wrap = false, ellipsize = false, password = false, horizontal = false, thumb = false, jump = false;
-    bool measure_dirty = true, arrange_dirty = true, text_dirty = true;
-    bool image_notified = false;
 };
 
 struct PopupPlacement {
@@ -148,7 +148,8 @@ struct Surface {
     bool focus_visible = false;
     std::uint32_t press_serial = 0, press_seat = 0;
     bool press_touch = false;
-    bool closed = false, configured = false, dirty = true, layout_dirty = true, waiting_buffer = false;
+    bool closed = false, configured = false, dirty = true, waiting_buffer = false;
+    bool images_pending = false;
     bool configure_pending = false, close_pending = false, grab_pending = false;
     bool mapped = false, refresh_scale = false, popup_reposition_pending = false;
     bool dismiss_focus_loss = false, dismiss_escape = false, dismiss_grab_cleared = false, focus_seen = false;
@@ -169,7 +170,10 @@ struct Buffer {
     std::size_t bytes = 0;
     int width = 0, height = 0;
     bool busy = false;
-    Box damage;
+    std::array<Box, 4> damage;
+    std::size_t damage_count = 0;
+    void add_damage(Box box);
+    double damaged_area() const;
     ~Buffer();
 };
 
@@ -336,7 +340,6 @@ struct Gui {
     hyprland_focus_grab_manager_v1* focus_grabs = nullptr;
     xkb_context* xkb = nullptr;
     xkb_compose_table* compose = nullptr;
-    PangoFontMap* fonts = nullptr;
     PangoContext* text_context = nullptr;
     std::array<std::unique_ptr<Surface>, regular_surface_limit + lock_surface_limit> surfaces;
     std::unique_ptr<WindowCatalog> windows;

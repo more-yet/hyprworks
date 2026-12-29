@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cmath>
 #include <fcntl.h>
+#include <span>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -22,6 +23,13 @@ Box intersect(Box a, Box b) {
 
 void text_layout(Gui& gui, Element& element, double width) {
     if (!element.layout) {
+        if (!gui.text_context) {
+            auto* fonts = pango_cairo_font_map_new();
+            if (!fonts) throw std::runtime_error("cannot initialize Pango font map");
+            gui.text_context = pango_font_map_create_context(fonts);
+            g_object_unref(fonts);
+            if (!gui.text_context) throw std::runtime_error("cannot initialize Pango");
+        }
         element.layout = pango_layout_new(gui.text_context);
         auto* font = pango_font_description_from_string(element.font.c_str());
         pango_layout_set_font_description(element.layout, font); pango_font_description_free(font);
@@ -29,16 +37,14 @@ void text_layout(Gui& gui, Element& element, double width) {
     }
     const int text_width = width < 0 || (!element.wrap && !element.ellipsize) ? -1 :
         static_cast<int>(std::clamp(width, 0.0, 16384.0) * PANGO_SCALE);
-    if (!element.text_dirty) {
-        if (element.text_width != text_width) pango_layout_set_width(element.layout, text_width);
-        element.text_width = text_width;
-        return;
-    }
+    pango_layout_set_width(element.layout, text_width);
+    if (!element.text_dirty) return;
     std::string display;
     if (element.kind == Kind::input && element.text.empty() && element.preedit.empty()) {
         pango_layout_set_text(element.layout, element.placeholder.data(), static_cast<int>(element.placeholder.size()));
     } else if (element.password) {
         const auto count = g_utf8_strlen(element.text.c_str(), -1);
+        display.reserve(static_cast<std::size_t>(count) * element.mask.size());
         for (glong i = 0; i < count; ++i) display += element.mask;
         pango_layout_set_text(element.layout, display.data(), static_cast<int>(display.size()));
     } else if (element.kind == Kind::input && !element.preedit.empty()) {
@@ -61,61 +67,96 @@ void text_layout(Gui& gui, Element& element, double width) {
     pango_layout_set_alignment(element.layout, static_cast<PangoAlignment>(element.align));
     pango_layout_set_ellipsize(element.layout,
         element.ellipsize && !element.wrap && element.kind != Kind::input ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_NONE);
-    pango_layout_set_width(element.layout, text_width);
-    element.text_width = text_width; element.text_dirty = false;
+    element.text_dirty = false;
+}
+
+int natural_text_width(Gui& gui, Element& element) {
+    if (element.natural_text_width < 0) {
+        text_layout(gui, element, -1);
+        pango_layout_get_pixel_size(element.layout, &element.natural_text_width, nullptr);
+    }
+    return element.natural_text_width;
+}
+
+double intrinsic_width(Surface& surface, int index) {
+    auto& elements = surface.elements;
+    auto& element = elements[static_cast<std::size_t>(index)];
+    if (element.width >= 0) return element.width;
+    if (element.intrinsic_width >= 0) return element.intrinsic_width;
+    element.measured_width = -1;
+    double width = 0;
+    if (!element.font.empty()) {
+        width = natural_text_width(*surface.gui, element);
+    } else if (element.image) {
+        if (element.image->icon_size) width = element.image->icon_size;
+        else if (element.image->ready() && element.image->surface) width = element.image->width / surface.scale();
+    }
+    const bool horizontal = element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
+    int count = 0;
+    for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
+        const auto child_width = intrinsic_width(surface, child);
+        if (horizontal) width += child_width;
+        else width = std::max(width, child_width);
+        ++count;
+    }
+    if (horizontal) width += std::max(0, count - 1) * element.gap;
+    element.intrinsic_width = width + element.padding * 2;
+    return element.intrinsic_width;
 }
 
 void measure(Surface& surface, int index, double width) {
     auto& elements = surface.elements;
     auto& element = elements[static_cast<std::size_t>(index)];
-    if (!element.measure_dirty && element.measured_width == width) return;
-    element.measure_dirty = false; element.measured_width = width; element.arrange_dirty = true;
+    if (element.measured_width == width) return;
+    element.measured_width = width; element.arrange_dirty = true;
     const double inner = std::max(0.0, width - element.padding * 2);
     double height = 0;
-    if (element.layout) {
+    if (!element.font.empty()) {
         text_layout(*surface.gui, element, inner);
-        int w, h; pango_layout_get_pixel_size(element.layout, &w, &h);
-        height = h;
-    } else if (element.kind == Kind::image) height = element.intrinsic_h - element.padding * 2;
-    double used = 0, growth = 0; int count = 0;
+        if (element.height < 0) {
+            int pixels;
+            pango_layout_get_pixel_size(element.layout, nullptr, &pixels);
+            height = pixels;
+        }
+    } else if (element.image) {
+        if (element.image->icon_size) height = element.image->icon_size;
+        else if (element.image->ready() && element.image->surface) height = element.image->height / surface.scale();
+    }
+    double available = inner, growth = 0;
     const bool horizontal = element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
     const bool vertical = element.kind == Kind::column || (element.kind == Kind::scroll && !element.horizontal);
-    for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
-        const auto& item = elements[static_cast<std::size_t>(child)];
-        if (element.kind == Kind::row) {
+    if (element.kind == Kind::row) {
+        double used = 0;
+        int count = 0;
+        for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
+            const auto& item = elements[static_cast<std::size_t>(child)];
             if (item.grow > 0) growth += item.grow;
-            else used += item.intrinsic_w;
+            else used += intrinsic_width(surface, child);
+            ++count;
         }
-        ++count;
+        available = std::max(0.0, inner - used - element.gap * std::max(0, count - 1));
     }
-    const double gaps = element.gap * std::max(0, count - 1);
+    int count = 0;
     for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
         auto& item = elements[static_cast<std::size_t>(child)];
-        double child_width = item.width >= 0 ? item.width : item.halign ? item.intrinsic_w : inner;
-        if (element.kind == Kind::row)
-            child_width = item.grow > 0 ? std::max(0.0, inner - used - gaps) * item.grow / growth : item.intrinsic_w;
-        else if (horizontal) child_width = item.intrinsic_w;
+        double child_width = inner;
+        if (element.kind == Kind::row && item.grow > 0)
+            child_width = available * item.grow / growth;
+        else if (horizontal || item.halign || item.width >= 0)
+            child_width = intrinsic_width(surface, child);
         measure(surface, child, child_width);
-        if (vertical) height += item.measured_height;
+        if (vertical) { height += item.measured_height; ++count; }
         else height = std::max(height, item.measured_height);
     }
-    if (vertical) height += gaps;
+    if (vertical) height += element.gap * std::max(0, count - 1);
     element.measured_height = element.height >= 0 ? element.height : height + 2 * element.padding;
 }
 
 void damage(Surface& surface, Box box) {
     if (box.w <= 0 || box.h <= 0) return;
     surface.dirty = true;
-    for (auto& buffer : surface.gui->buffers) {
-        if (buffer->surface != surface.id) continue;
-        auto& pending = buffer->damage;
-        if (pending.w <= 0 || pending.h <= 0) pending = box;
-        else {
-            const double x = std::min(pending.x, box.x), y = std::min(pending.y, box.y);
-            pending = {x, y, std::max(pending.x + pending.w, box.x + box.w) - x,
-                std::max(pending.y + pending.h, box.y + box.h) - y};
-        }
-    }
+    for (auto& buffer : surface.gui->buffers)
+        if (buffer->surface == surface.id) buffer->add_damage(box);
 }
 
 void arrange(Surface& surface, int index, Box box, Box clip) {
@@ -134,18 +175,21 @@ void arrange(Surface& surface, int index, Box box, Box clip) {
     double used = 0, growth = 0; int count = 0;
     const bool horizontal = element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
     const bool vertical = element.kind == Kind::column || (element.kind == Kind::scroll && !element.horizontal);
-    for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
-        const auto& item = elements[static_cast<std::size_t>(child)];
-        if (item.grow > 0 && element.kind == Kind::column) growth += item.grow;
-        else used += horizontal ? item.measured_width : item.measured_height;
-        ++count;
+    if (element.kind == Kind::column || element.kind == Kind::scroll) {
+        for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
+            const auto& item = elements[static_cast<std::size_t>(child)];
+            if (item.grow > 0 && element.kind == Kind::column) growth += item.grow;
+            else used += horizontal ? item.measured_width : item.measured_height;
+            ++count;
+        }
+        used += element.gap * std::max(0, count - 1);
     }
-    used += element.gap * std::max(0, count - 1);
     if (element.kind == Kind::scroll) {
         element.scroll_limit = std::max(0.0, used - (horizontal ? inner.w : inner.h));
         element.scroll = std::clamp(element.scroll, 0.0, element.scroll_limit);
     }
     double offset = element.kind == Kind::scroll ? -element.scroll : 0;
+    const auto child_clip = intersect(inner, clip);
     for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
         auto& item = elements[static_cast<std::size_t>(child)];
         Box child_box{inner.x, inner.y, item.measured_width, item.height >= 0 ? item.height : item.valign ? item.measured_height : inner.h};
@@ -175,7 +219,7 @@ void arrange(Surface& surface, int index, Box box, Box clip) {
                 child_box.h = length;
             }
         }
-        arrange(surface, child, child_box, intersect(inner, clip));
+        arrange(surface, child, child_box, child_clip);
     }
 }
 
@@ -198,14 +242,16 @@ void rounded(cairo_t* cr, Box box, double radius) {
     cairo_close_path(cr);
 }
 
-void paint(Surface& surface, cairo_t* cr, Box damaged) {
+void paint(Surface& surface, cairo_t* cr, std::span<const Box> damage) {
     const int outlined = surface.focus_visible ? surface.focused : -1;
     for (std::size_t index = 0; index < surface.elements.size(); ++index) {
         auto& element = surface.elements[index];
         const auto box = element.box;
         const auto clip = element.clip;
-        if (clip.w <= 0 || clip.h <= 0 || clip.x >= damaged.x + damaged.w || clip.y >= damaged.y + damaged.h ||
-            clip.x + clip.w <= damaged.x || clip.y + clip.h <= damaged.y) {
+        if (clip.w <= 0 || clip.h <= 0 || std::ranges::none_of(damage, [&](Box rect) {
+            return clip.x < rect.x + rect.w && clip.y < rect.y + rect.h &&
+                clip.x + clip.w > rect.x && clip.y + clip.h > rect.y;
+        })) {
             index = static_cast<std::size_t>(element.end - 1);
             continue;
         }
@@ -240,8 +286,10 @@ void paint(Surface& surface, cairo_t* cr, Box damaged) {
         if (element.layout) {
             double x = box.x + element.padding;
             double y = box.y + element.padding;
-            if (element.kind != Kind::input && !element.wrap && !element.ellipsize && element.align)
-                x += (box.w - element.padding * 2 - element.natural_text_width) * (element.align == 1 ? 0.5 : 1);
+            if (element.kind != Kind::input && !element.wrap && !element.ellipsize && element.align) {
+                const auto width = natural_text_width(*surface.gui, element);
+                x += (box.w - element.padding * 2 - width) * (element.align == 1 ? 0.5 : 1);
+            }
             cairo_rectangle(cr, x, y, std::max(0.0, box.w - element.padding * 2), std::max(0.0, box.h - element.padding * 2));
             cairo_clip(cr);
             double offset = 0;
@@ -325,66 +373,34 @@ void invalidate_element(Surface& surface, int index, Damage change) {
     ++surface.accessible_change;
     if (index < 0 || change == accessibility_changed) return;
     auto& target = surface.elements[static_cast<std::size_t>(index)];
-    if (change == shaping_changed) target.text_dirty = true;
+    if (change == shaping_changed) {
+        target.text_dirty = true;
+        target.natural_text_width = -1;
+    }
     damage(surface, target.clip);
     if (change == paint_changed) return;
-    surface.dirty = surface.layout_dirty = true;
+    surface.dirty = true;
     for (int i = index; i >= 0; i = surface.elements[static_cast<std::size_t>(i)].parent) {
         auto& element = surface.elements[static_cast<std::size_t>(i)];
         if (change == placement_changed) element.arrange_dirty = true;
-        else element.measure_dirty = true;
+        else element.measured_width = element.intrinsic_width = -1;
     }
 }
 
 void dirty(Surface& surface) {
     ++surface.accessible_change;
     surface.waiting_buffer = false;
-    surface.dirty = surface.layout_dirty = true;
+    surface.dirty = true;
     for (auto& element : surface.elements)
-        element.measure_dirty = true;
+        element.measured_width = element.intrinsic_width = -1;
     damage(surface, {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)});
-}
-
-static void measure_intrinsic(Surface& surface, int index) {
-    auto& elements = surface.elements;
-    auto& element = elements[static_cast<std::size_t>(index)];
-    double width = 0, height = 0; int count = 0;
-    const bool horizontal = element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
-    const bool vertical = element.kind == Kind::column || (element.kind == Kind::scroll && !element.horizontal);
-    if (!element.font.empty()) {
-        if (!element.layout || element.text_dirty) {
-            text_layout(*surface.gui, element, -1);
-            pango_layout_get_pixel_size(element.layout, &element.natural_text_width, &element.natural_text_height);
-        }
-        width = element.natural_text_width; height = element.natural_text_height;
-    } else if (element.image) {
-        if (element.image->icon_size) {
-            width = height = element.image->icon_size;
-        } else if (element.image->ready() && element.image->surface) {
-            width = element.image->width / surface.scale(); height = element.image->height / surface.scale();
-        }
-    }
-    for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
-        const auto& item = elements[static_cast<std::size_t>(child)];
-        if (item.measure_dirty) measure_intrinsic(surface, child);
-        if (horizontal) width += item.intrinsic_w; else width = std::max(width, item.intrinsic_w);
-        if (vertical) height += item.intrinsic_h; else height = std::max(height, item.intrinsic_h);
-        ++count;
-    }
-    if (horizontal) width += std::max(0, count - 1) * element.gap;
-    if (vertical) height += std::max(0, count - 1) * element.gap;
-    element.intrinsic_w = element.width >= 0 ? element.width : width + element.padding * 2;
-    element.intrinsic_h = element.height >= 0 ? element.height : height + element.padding * 2;
 }
 
 void layout(Surface& surface) {
     auto& elements = surface.elements;
     if (elements.empty()) return;
-    if (surface.layout_dirty) {
-        if (elements.front().measure_dirty) {
-            measure_intrinsic(surface, 0);
-            measure(surface, 0, surface.width);
-        }
+    if (elements.front().measured_width != surface.width) measure(surface, 0, surface.width);
+    if (elements.front().arrange_dirty) {
         arrange(surface, 0, {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)},
             {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)});
         for (const int index : surface.range_elements) {
@@ -395,7 +411,6 @@ void layout(Surface& surface) {
             range.arrange_dirty = true;
             arrange(surface, index, range.box, range.clip);
         }
-        surface.layout_dirty = false;
     }
     if (surface.focused < 0) return;
     auto& editor = elements[static_cast<std::size_t>(surface.focused)];
@@ -464,26 +479,69 @@ PangoRectangle input_cursor(const Element& element) {
     return cursor;
 }
 
-static Box paint_buffer(Surface& surface, Buffer& buffer) {
+void Buffer::add_damage(Box box) {
+    const auto combined = [&](Box rect) {
+        const double x = std::min(box.x, rect.x), y = std::min(box.y, rect.y);
+        return Box{x, y, std::max(box.x + box.w, rect.x + rect.w) - x,
+            std::max(box.y + box.h, rect.y + rect.h) - y};
+    };
+    for (std::size_t i = 0; i < damage_count;) {
+        const auto& rect = damage[i];
+        if (box.x >= rect.x && box.y >= rect.y &&
+            box.x + box.w <= rect.x + rect.w && box.y + box.h <= rect.y + rect.h) return;
+        if (box.x > rect.x + rect.w || box.y > rect.y + rect.h ||
+            box.x + box.w < rect.x || box.y + box.h < rect.y) {
+            ++i;
+            continue;
+        }
+        box = combined(rect);
+        damage[i] = damage[--damage_count];
+    }
+    if (damage_count < damage.size()) {
+        damage[damage_count++] = box;
+        return;
+    }
+    auto& closest = *std::ranges::min_element(damage, {}, [&](Box rect) {
+        return combined(rect).area() - rect.area();
+    });
+    closest = combined(closest);
+}
+
+double Buffer::damaged_area() const {
+    double area = 0;
+    for (std::size_t i = 0; i < damage_count; ++i) area += damage[i].area();
+    return area;
+}
+
+static void paint_buffer(Surface& surface, Buffer& buffer) {
     assert(!buffer.busy);
     layout(surface);
+    if (!buffer.damage_count) return;
     const double sx = static_cast<double>(buffer.width) / surface.width, sy = static_cast<double>(buffer.height) / surface.height;
-    const auto pending = buffer.damage;
-    if (pending.w <= 0 || pending.h <= 0) return {};
-    const int left = std::clamp(static_cast<int>(std::floor(pending.x * sx)) - 1, 0, buffer.width);
-    const int top = std::clamp(static_cast<int>(std::floor(pending.y * sy)) - 1, 0, buffer.height);
-    const int right = std::clamp(static_cast<int>(std::ceil((pending.x + pending.w) * sx)) + 1, 0, buffer.width);
-    const int bottom = std::clamp(static_cast<int>(std::ceil((pending.y + pending.h) * sy)) + 1, 0, buffer.height);
+    auto pending = std::span(buffer.damage).first(buffer.damage_count);
     const std::unique_ptr<cairo_t, decltype(&cairo_destroy)> cr(cairo_create(buffer.cairo), cairo_destroy);
-    cairo_rectangle(cr.get(), left, top, right - left, bottom - top); cairo_clip(cr.get());
-    cairo_set_operator(cr.get(), CAIRO_OPERATOR_SOURCE); cairo_set_source_rgba(cr.get(), 0, 0, 0, surface.lock ? 1 : 0); cairo_paint(cr.get());
-    cairo_set_operator(cr.get(), CAIRO_OPERATOR_OVER);
+    for (auto& rect : pending) {
+        const int left = std::clamp(static_cast<int>(std::floor(rect.x * sx)) - 1, 0, buffer.width);
+        const int top = std::clamp(static_cast<int>(std::floor(rect.y * sy)) - 1, 0, buffer.height);
+        const int right = std::clamp(static_cast<int>(std::ceil((rect.x + rect.w) * sx)) + 1, 0, buffer.width);
+        const int bottom = std::clamp(static_cast<int>(std::ceil((rect.y + rect.h) * sy)) + 1, 0, buffer.height);
+        cairo_rectangle(cr.get(), left, top, right - left, bottom - top);
+        wl_surface_damage_buffer(surface.native, left, top, right - left, bottom - top);
+        rect = {left / sx, top / sy, (right - left) / sx, (bottom - top) / sy};
+    }
+    cairo_clip(cr.get());
+    if (surface.lock || surface.elements.empty() || surface.elements.front().radius > 0 ||
+        (surface.elements.front().background & 255) != 255) {
+        cairo_set_operator(cr.get(), CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_rgba(cr.get(), 0, 0, 0, surface.lock ? 1 : 0);
+        cairo_paint(cr.get());
+        cairo_set_operator(cr.get(), CAIRO_OPERATOR_OVER);
+    }
     cairo_scale(cr.get(), sx, sy);
-    paint(surface, cr.get(), {left / sx, top / sy, (right - left) / sx, (bottom - top) / sy});
+    paint(surface, cr.get(), pending);
     if (cairo_status(cr.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(cr.get())));
     cairo_surface_flush(buffer.cairo);
-    buffer.damage = {};
-    return {static_cast<double>(left), static_cast<double>(top), static_cast<double>(right - left), static_cast<double>(bottom - top)};
+    buffer.damage_count = 0;
 }
 
 wl_buffer* create_shm_buffer(wl_shm* shm, int width, int height, std::uint32_t format, void*& mapping) {
@@ -529,8 +587,7 @@ void render(Surface& surface) {
     for (auto& item : gui.buffers) {
         if (item->surface != surface.id) continue;
         ++count;
-        if (!item->busy &&
-            (!buffer || item->damage.w * item->damage.h < buffer->damage.w * buffer->damage.h)) buffer = item.get();
+        if (!item->busy && (!buffer || item->damaged_area() < buffer->damaged_area())) buffer = item.get();
     }
     if (!buffer) {
         if (count >= 3) { surface.waiting_buffer = true; return; }
@@ -541,7 +598,7 @@ void render(Surface& surface) {
         auto replacement = std::make_unique<Buffer>();
         replacement->gui = &gui; replacement->surface = surface.id;
         replacement->width = width; replacement->height = height;
-        replacement->damage = {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)};
+        replacement->add_damage({0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)});
         replacement->native = create_shm_buffer(gui.shm, width, height, WL_SHM_FORMAT_ARGB8888, replacement->mapping);
         replacement->bytes = bytes; gui.buffer_bytes += bytes;
         wl_buffer_add_listener(replacement->native, &buffer_listener, replacement.get());
@@ -549,14 +606,11 @@ void render(Surface& surface) {
         if (cairo_surface_status(replacement->cairo) != CAIRO_STATUS_SUCCESS) throw std::runtime_error("cannot create Cairo buffer");
         buffer = replacement.get(); gui.buffers.push_back(std::move(replacement));
     }
-    const auto repaired = paint_buffer(surface, *buffer);
+    paint_buffer(surface, *buffer);
     wl_surface_set_buffer_scale(surface.native, 1);
     wp_viewport_set_destination(surface.viewport, surface.width, surface.height);
     if (surface.xdg) xdg_surface_set_window_geometry(surface.xdg, 0, 0, surface.width, surface.height);
     wl_surface_attach(surface.native, buffer->native, 0, 0);
-    if (repaired.w > 0 && repaired.h > 0)
-        wl_surface_damage_buffer(surface.native, static_cast<int>(repaired.x), static_cast<int>(repaired.y),
-            static_cast<int>(repaired.w), static_cast<int>(repaired.h));
     buffer->busy = true; surface.dirty = false;
     commit_frame(surface);
     surface.mapped = true;

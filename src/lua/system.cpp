@@ -28,6 +28,21 @@ int cancel_print(lua_State* lua) {
 
 }
 
+void push_record(lua_State* lua, const ProcessEntry& entry) {
+    lua_createtable(lua, 0, 11);
+    string_field(lua, "kind", "process");
+    lua_pushinteger(lua, entry.pid); lua_setfield(lua, -2, "pid");
+    lua_pushinteger(lua, entry.ppid); lua_setfield(lua, -2, "ppid");
+    string_field(lua, "name", entry.name);
+    lua_pushlstring(lua, &entry.state, 1); lua_setfield(lua, -2, "state");
+    lua_pushinteger(lua, entry.user); lua_setfield(lua, -2, "user");
+    lua_pushinteger(lua, entry.system); lua_setfield(lua, -2, "system");
+    lua_pushinteger(lua, entry.threads); lua_setfield(lua, -2, "threads");
+    lua_pushinteger(lua, entry.start); lua_setfield(lua, -2, "start");
+    lua_pushinteger(lua, entry.virtual_bytes); lua_setfield(lua, -2, "virtual_bytes");
+    lua_pushinteger(lua, entry.resident_bytes); lua_setfield(lua, -2, "resident_bytes");
+}
+
 void register_system(lua_State* lua) {
     const luaL_Reg monitor[] = {
         {"sample", operation_call<query<system::sample>>}, {"processes", operation_call<query<system::processes>>}, {nullptr, nullptr}};

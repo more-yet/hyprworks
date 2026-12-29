@@ -93,7 +93,7 @@ int audio_set_volume(lua_State* lua) {
         lua_pop(lua, 1);
     }
     auto& binding = audio_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an audio result awaits delivery"); return 2; }
+    if (binding.result) return operation_error(lua, "an audio result awaits delivery");
     return request_result(lua, binding.connection.set_volume(direction, id, {volumes.data(), count}));
 }
 
@@ -103,7 +103,7 @@ int audio_set_mute(lua_State* lua) {
     luaL_checktype(lua, 4, LUA_TBOOLEAN);
     const bool mute = lua_toboolean(lua, 4);
     auto& binding = audio_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an audio result awaits delivery"); return 2; }
+    if (binding.result) return operation_error(lua, "an audio result awaits delivery");
     return request_result(lua, binding.connection.set_mute(direction, id, mute));
 }
 
@@ -111,12 +111,12 @@ int audio_set_default(lua_State* lua) {
     const auto direction = audio_direction(lua);
     const auto id = check_uint64(lua, 3, 1);
     auto& binding = audio_handle(lua);
-    if (binding.result) { lua_pushnil(lua); lua_pushliteral(lua, "an audio result awaits delivery"); return 2; }
+    if (binding.result) return operation_error(lua, "an audio result awaits delivery");
     return request_result(lua, binding.connection.set_default(direction, id));
 }
 
 int audio_close(lua_State* lua) {
-    return close_action_observer(lua, audio_handle(lua, true), push_action_result);
+    return close_action_observer(lua, audio_handle(lua, true));
 }
 
 }

@@ -48,11 +48,28 @@ void move_fd_above_stdio(int& fd) {
     fd = replacement;
 }
 
+constexpr unsigned read_limit = 4;
+constexpr std::size_t chunk_limit = 65536;
+
+ssize_t read_chunk(int fd, std::string& chunk) {
+    const auto used = chunk.size();
+    ssize_t count;
+    int error = 0;
+    chunk.resize_and_overwrite(chunk_limit, [&](char* data, std::size_t) noexcept {
+        count = ::read(fd, data + used, chunk_limit - used);
+        if (count < 0) error = errno;
+        return used + static_cast<std::size_t>(std::max<ssize_t>(0, count));
+    });
+    if (error) errno = error;
+    return count;
+}
+
 std::vector<char*> argv_for(std::span<const std::string> arguments, const std::string& directory) {
     if (arguments.empty() || arguments.size() > 256 || arguments[0].empty() || directory.size() > 16384 || directory.contains('\0'))
         throw std::runtime_error("invalid process arguments or directory");
     std::size_t bytes = 0;
     std::vector<char*> argv;
+    argv.reserve(arguments.size() + 1);
     for (const auto& argument : arguments) {
         if (argument.contains('\0') || argument.size() > 65536 || (bytes += argument.size() + 1) > 1024 * 1024)
             throw std::runtime_error("process arguments exceed 64 KiB per argument or 1 MiB total");
@@ -176,7 +193,6 @@ std::expected<void, std::string> Timer::start(std::chrono::milliseconds delay, b
 }
 
 void Timer::stop() noexcept { deadline_.reset(); }
-std::optional<Clock::time_point> Timer::deadline() const noexcept { return deadline_; }
 
 std::uint64_t Timer::dispatch(Clock::time_point now) noexcept {
     if (!deadline_ || now < *deadline_) return 0;
@@ -213,6 +229,7 @@ struct Process::State {
     void capture(unsigned stream, std::string_view bytes) {
         auto& text = stream == 0 ? pending.stdout_text : pending.stderr_text;
         received[stream] += bytes.size();
+        if (!limit) return;
         if (bytes.size() >= limit) {
             text.assign(bytes.substr(bytes.size() - limit));
             return;
@@ -407,6 +424,8 @@ std::uint64_t Process::output_offset(bool stderr_stream) const noexcept {
     return state_->received[stderr_stream ? 1 : 0] - output(stderr_stream).size();
 }
 
+std::array<std::uint64_t, 2> Process::output_counts() const noexcept { return state_->received; }
+
 std::string_view Process::error() const noexcept {
     return state_->result ? state_->result->error : state_->pending.error;
 }
@@ -494,9 +513,11 @@ bool Process::dispatch(const ProcessWait& ready, std::array<std::string, 2>* chu
         for (unsigned stream = 0; stream < 2; ++stream) {
             int& fd = stream == 0 ? state.output : state.error;
             if (!(ready.fds[stream].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) || fd < 0) continue;
-            for (unsigned reads = 0; reads < 4; ++reads) {
-                char buffer[16384];
-                const auto size = ::read(fd, buffer, sizeof(buffer));
+            auto* chunk = chunks ? &(*chunks)[stream] : nullptr;
+            const bool direct = chunk && chunk->capacity() >= chunk_limit;
+            for (unsigned reads = 0; reads < read_limit; ++reads) {
+                char buffer[chunk_limit / read_limit];
+                const auto size = direct ? read_chunk(fd, *chunk) : ::read(fd, buffer, sizeof(buffer));
                 if (size == 0 || (size < 0 && state.terminal && errno == EIO)) {
                     if (state.terminal && !state.terminate_on_io_error && !state.exited) {
                         state.io_failed = true;
@@ -513,8 +534,12 @@ bool Process::dispatch(const ProcessWait& ready, std::array<std::string, 2>* chu
                     check(-1, "read process output");
                 }
                 const auto count = static_cast<std::size_t>(size);
-                if (chunks) (*chunks)[stream].append(buffer, count);
-                state.capture(stream, {buffer, count});
+                if (direct) state.capture(stream, std::string_view(*chunk).substr(chunk->size() - count));
+                else {
+                    if (chunk) chunk->append(buffer, count);
+                    state.capture(stream, {buffer, count});
+                }
+                if (chunk && chunk->size() == chunk_limit) break;
             }
         }
         if (ready.fds[2].revents) state.exited = true;

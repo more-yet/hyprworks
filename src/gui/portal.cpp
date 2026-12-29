@@ -1272,8 +1272,7 @@ int dispatch_portal(Portal& portal) {
     }
     if (!std::exchange(portal.changed, false)) return 0;
     auto handle = portal.handle;
-    return dispatch_callback(portal.gui.owner.lua, *handle, handle->on_change, handle->generation,
-        [](lua_State*) { return 0; });
+    return dispatch_callback(portal.gui.owner.lua, *handle, handle->on_change, handle->generation);
 }
 
 }

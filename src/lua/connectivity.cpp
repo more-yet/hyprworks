@@ -142,11 +142,8 @@ int snapshot(lua_State* lua) {
         return 1;
     }, 1);
 }
-void push_result(lua_State* lua, const connectivity::Result& result) {
-    push_action_result(lua, result); string_field(lua, "path", result.path);
-}
 int close(lua_State* lua) {
-    return close_queued_observer(lua, handle(lua, true), push_result);
+    return close_queued_observer(lua, handle(lua, true));
 }
 int restart(lua_State* lua) {
     return restart_queued_observer(lua, handle(lua, true), "connectivity results await delivery");
@@ -158,43 +155,42 @@ int agent(lua_State* lua) {
     luaL_checktype(lua, 3, LUA_TBOOLEAN);
     return operation_result(lua, handle(lua).connection.agent(service, lua_toboolean(lua, 3)));
 }
-template<class Submit>
-int action(lua_State* lua, Submit submit) {
-    auto& binding = handle(lua);
-    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("connectivity results await delivery")));
-    return request_result(lua, submit(binding.connection));
-}
 template<auto method>
 int object_action(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
-    return action(lua, [&](auto& connection) { return (connection.*method)(id); });
+    auto& binding = handle(lua);
+    if (!binding.results.empty()) return operation_error(lua, "connectivity results await delivery");
+    return request_result(lua, (binding.connection.*method)(id));
 }
 template<auto method>
 int set_enabled(lua_State* lua) {
     luaL_checktype(lua, 2, LUA_TBOOLEAN);
     const bool enabled = lua_toboolean(lua, 2);
-    return action(lua, [&](auto& connection) { return (connection.*method)(enabled); });
+    auto& binding = handle(lua);
+    if (!binding.results.empty()) return operation_error(lua, "connectivity results await delivery");
+    return request_result(lua, (binding.connection.*method)(enabled));
 }
 template<auto method>
 int set_property(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
     luaL_checktype(lua, 3, LUA_TBOOLEAN);
     const bool enabled = lua_toboolean(lua, 3);
-    return action(lua, [&](auto& connection) { return (connection.*method)(id, enabled); });
+    auto& binding = handle(lua);
+    if (!binding.results.empty()) return operation_error(lua, "connectivity results await delivery");
+    return request_result(lua, (binding.connection.*method)(id, enabled));
 }
 int activate(lua_State* lua) {
     const auto device = check_uint64(lua, 2, 1), profile = check_uint64(lua, 3, 1);
     const auto ap = lua_isnoneornil(lua, 4) ? 0 : check_uint64(lua, 4, 1);
-    return action(lua, [&](auto& connection) { return connection.activate(device, profile, ap); });
+    auto& binding = handle(lua);
+    if (!binding.results.empty()) return operation_error(lua, "connectivity results await delivery");
+    return request_result(lua, binding.connection.activate(device, profile, ap));
 }
 int profile_settings(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
     const auto settings = handle(lua).connection.profile_settings(id);
+    if (!settings) return operation_error(lua, settings.error());
     return protected_call(lua, [&](lua_State* lua) {
-        if (!settings) {
-            lua_pushnil(lua); lua_pushlstring(lua, settings.error().data(), settings.error().size());
-            return 2;
-        }
         push_bus_value(lua, *settings);
         return 1;
     }, 2);
@@ -202,11 +198,8 @@ int profile_settings(lua_State* lua) {
 int request_settings(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
     const auto settings = handle(lua).connection.request_settings(id);
+    if (!settings) return operation_error(lua, settings.error());
     return protected_call(lua, [&](lua_State* lua) {
-        if (!settings) {
-            lua_pushnil(lua); lua_pushlstring(lua, settings.error().data(), settings.error().size());
-            return 2;
-        }
         push_bus_value(lua, *settings);
         return 1;
     }, 2);
@@ -217,7 +210,7 @@ int add_and_activate(lua_State* lua) {
     luaL_checktype(lua, 3, LUA_TTABLE);
     luaL_checktype(lua, 4, LUA_TTABLE);
     const auto ap = lua_isnoneornil(lua, 5) ? 0 : check_uint64(lua, 5, 1);
-    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("connectivity results await delivery")));
+    if (!binding.results.empty()) return operation_error(lua, "connectivity results await delivery");
     dbus::Value settings, options;
     lua_pushvalue(lua, 3); lua_pushvalue(lua, 4);
     if (protected_call(lua, [&](lua_State* lua) {
@@ -234,7 +227,7 @@ int update_profile(lua_State* lua) {
     luaL_checktype(lua, 3, LUA_TTABLE);
     const auto flags = check_integer(lua, 4);
     if (flags < 0 || static_cast<std::uint64_t>(flags) > UINT32_MAX) return luaL_argerror(lua, 4, "uint32 flags expected");
-    if (!binding.results.empty()) return request_result(lua, std::unexpected(std::string("connectivity results await delivery")));
+    if (!binding.results.empty()) return operation_error(lua, "connectivity results await delivery");
     dbus::Value settings;
     lua_pushvalue(lua, 3);
     if (protected_call(lua, [&](lua_State* lua) {
@@ -280,8 +273,9 @@ int respond(lua_State* lua) {
 
 }
 
-int dispatch_connectivity(lua_State* lua, ConnectivityBinding& binding) {
-    return deliver_results(lua, binding, push_result);
+void push_action_result(lua_State* lua, const connectivity::Result& result) {
+    push_action_result(lua, static_cast<const ActionResult&>(result));
+    string_field(lua, "path", result.path);
 }
 
 void register_connectivity(lua_State* lua) {

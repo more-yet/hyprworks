@@ -15,6 +15,8 @@
 
 namespace hyprworks::lua {
 
+void push_bytes(lua_State* lua, std::string&& bytes);
+
 inline std::string error_message(lua_State* lua) {
     std::size_t size;
     const char* text = lua_type(lua, -1) == LUA_TSTRING ? lua_tolstring(lua, -1, &size) : nullptr;
@@ -269,11 +271,26 @@ inline int call_no_args(lua_State* lua, int reference) {
     return 0;
 }
 
-inline int operation_result(lua_State* lua, const std::expected<void, std::string>& result) {
+inline int operation_error(lua_State* lua, std::string_view error) {
     return protected_call(lua, [&](lua_State* lua) {
-        if (result) { lua_pushboolean(lua, true); return 1; }
         lua_pushnil(lua);
-        lua_pushlstring(lua, result.error().data(), result.error().size());
+        lua_pushlstring(lua, error.data(), error.size());
+        return 2;
+    }, 2);
+}
+
+inline int operation_result(lua_State* lua, const std::expected<void, std::string>& result) {
+    if (!result) return operation_error(lua, result.error());
+    lua_pushboolean(lua, true);
+    lua_pushnil(lua);
+    return 2;
+}
+
+inline int request_result(lua_State* lua, const std::expected<std::uint64_t, std::string>& result) {
+    if (!result) return operation_error(lua, result.error());
+    return protected_call(lua, [&](lua_State* lua) {
+        identifier(lua, *result);
+        lua_pushnil(lua);
         return 2;
     }, 2);
 }
@@ -286,15 +303,6 @@ inline int connection_status(lua_State* lua, const char* phase, std::string erro
         if (!error.empty()) string_field(lua, "error", error);
         return 1;
     }, 1);
-}
-
-inline int request_result(lua_State* lua, const std::expected<std::uint64_t, std::string>& result) {
-    return protected_call(lua, [&](lua_State* lua) {
-        if (result) { identifier(lua, *result); return 1; }
-        lua_pushnil(lua);
-        lua_pushlstring(lua, result.error().data(), result.error().size());
-        return 2;
-    }, 2);
 }
 
 }

@@ -80,7 +80,7 @@ void close_idle(Gui& gui) {
 }
 int dispatch_idle(Gui& gui) {
     for (auto binding : std::span(gui.idle_notifications)) if (binding && std::exchange(binding->pending, false)) {
-        if (dispatch_callback(gui.owner.lua, *binding, binding->on_change, binding->generation, [](lua_State*) { return 0; }) < 0) return -1;
+        if (dispatch_callback(gui.owner.lua, *binding, binding->on_change, binding->generation) < 0) return -1;
     }
     return 0;
 }

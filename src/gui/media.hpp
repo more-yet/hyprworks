@@ -8,6 +8,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <lua.hpp>
 #include <hyprworks/dbus.hpp>
 
@@ -51,7 +52,14 @@ struct MediaJob {
         std::array<std::string, 2> sources = {});
     ~MediaJob();
     bool submit(std::shared_ptr<Image> image);
-    void finish(std::string warning = {});
+    void finish(std::string reason = {}) {
+        std::lock_guard lock(mutex);
+        if (finishing || done) return;
+        warning = std::move(reason);
+        finish_timestamp = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
+        finishing = true;
+        changed.notify_one();
+    }
     void cancel();
 };
 

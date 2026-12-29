@@ -1,24 +1,18 @@
 #include "../lua/dispatch.hpp"
 #include "../lua/dbus_value.hpp"
+#include "../native/helper.hpp"
 #include "gui.hpp"
-#include "media.hpp"
-#include "record_audio.hpp"
+#include "media_output.hpp"
 #include "image_lua.hpp"
 #include "screenshots.hpp"
-#include <hyprworks/host.hpp>
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstring>
 #include <cerrno>
+#include <span>
 #include <unistd.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
-#include <libswscale/swscale.h>
-}
+#include <dlfcn.h>
 
 namespace hyprworks::lua {
 namespace {
@@ -26,55 +20,14 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr char media_type[] = "hyprworks.media";
 constexpr char load_type[] = "hyprworks.image_load";
-constexpr char source_disconnected[] = "recording source disconnected";
-constexpr std::uint64_t png_limit = 128 * 1024 * 1024, video_limit = UINT64_C(8) * 1024 * 1024 * 1024;
-
-struct Output {
-    MediaJob& job;
-    std::optional<host::AtomicFileWriter> writer;
-    int fd = -1;
-    explicit Output(MediaJob& job) : job(job) {
-        if (job.kind == MediaJob::Kind::encoded_png) {
-            fd = memfd_create("hyprworks-image", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-            if (fd < 0) throw std::system_error(errno, std::generic_category(), "create encoded image");
-        } else writer.emplace(job.path);
-    }
-    ~Output() { if (fd >= 0) close(fd); }
-    void write(std::string_view data) {
-        if (job.cancelled) throw std::runtime_error("media operation cancelled");
-        const auto limit = job.kind == MediaJob::Kind::recording ? video_limit : png_limit;
-        if (data.size() > limit - job.bytes.load(std::memory_order_relaxed))
-            throw std::runtime_error("media file size limit reached");
-        const auto size = data.size();
-        if (writer) writer->append(data);
-        else while (!data.empty()) {
-            const auto count = ::write(fd, data.data(), data.size());
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) throw std::system_error(count < 0 ? errno : EIO, std::generic_category(), "write encoded image");
-            data.remove_prefix(static_cast<std::size_t>(count));
-        }
-        job.bytes.fetch_add(size, std::memory_order_relaxed);
-    }
-    void commit() {
-        if (job.cancelled) throw std::runtime_error("media operation cancelled");
-        if (writer) writer->commit(false);
-        else {
-            if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
-                throw std::system_error(errno, std::generic_category(), "seal encoded image");
-            auto descriptor = dbus::FileDescriptor::duplicate(fd);
-            if (!descriptor) throw std::runtime_error(descriptor.error());
-            job.encoded = std::move(*descriptor);
-        }
-    }
-};
 
 void save_png(MediaJob& job, const MediaJob::Frame& frame) {
-    Output output(job);
+    MediaOutput output(job);
     std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> image(
         cairo_image_surface_create_for_data(frame.pixels, CAIRO_FORMAT_ARGB32, frame.image->width, frame.image->height, frame.stride),
         cairo_surface_destroy);
     const auto result = cairo_surface_write_to_png_stream(image.get(), [](void* data, const unsigned char* bytes, unsigned int size) {
-        auto& output = *static_cast<Output*>(data);
+        auto& output = *static_cast<MediaOutput*>(data);
         try { output.write({reinterpret_cast<const char*>(bytes), size}); return CAIRO_STATUS_SUCCESS; }
         catch (const std::exception& error) {
             try { output.job.error = error.what(); } catch (...) {}
@@ -85,176 +38,16 @@ void save_png(MediaJob& job, const MediaJob::Frame& frame) {
     output.commit(); job.frames = 1;
 }
 
-void video_check(int result) {
-    if (result >= 0) return;
-    std::array<char, AV_ERROR_MAX_STRING_SIZE> text{};
-    av_strerror(result, text.data(), text.size());
-    throw std::runtime_error(text.data());
-}
-
-struct Video {
-    Output output;
-    AVFormatContext* format = nullptr;
-    AVCodecContext* codec = nullptr;
-    AVIOContext* io = nullptr;
-    AVFrame* frame = nullptr;
-    AVPacket* packet = nullptr;
-    SwsContext* scaler = nullptr;
-    AVStream* stream = nullptr;
-    AVStream* audio = nullptr;
-    std::optional<AudioMix> mix;
-    std::int64_t last_timestamp = -1;
-    explicit Video(MediaJob& job) : output(job) {}
-    ~Video() {
-        sws_freeContext(scaler);
-        av_packet_free(&packet); av_frame_free(&frame);
-        avcodec_free_context(&codec);
-        avformat_free_context(format);
-        if (io) { av_freep(&io->buffer); avio_context_free(&io); }
-    }
-    void open_video(const Image& image, int fps) {
-        const auto* encoder = avcodec_find_encoder_by_name("libx264");
-        if (!encoder) throw std::runtime_error("FFmpeg H.264 encoder is unavailable");
-        codec = avcodec_alloc_context3(encoder);
-        if (!codec) throw std::bad_alloc();
-        codec->log_level_offset = AV_LOG_INFO - AV_LOG_WARNING;
-        codec->width = (image.width + 1) & ~1; codec->height = (image.height + 1) & ~1;
-        codec->pix_fmt = AV_PIX_FMT_YUV420P; codec->time_base = {1, 1000000}; codec->framerate = {fps, 1};
-        codec->gop_size = fps * 2; codec->max_b_frames = 0; codec->thread_count = 2;
-        if (format->oformat->flags & AVFMT_GLOBALHEADER) codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-        AVDictionary* options = nullptr;
-        av_dict_set(&options, "preset", "veryfast", 0); av_dict_set(&options, "crf", "23", 0);
-        const auto opened = avcodec_open2(codec, encoder, &options);
-        av_dict_free(&options); video_check(opened);
-        stream = avformat_new_stream(format, nullptr);
-        if (!stream) throw std::bad_alloc();
-        stream->time_base = codec->time_base;
-        video_check(avcodec_parameters_from_context(stream->codecpar, codec));
-        frame = av_frame_alloc();
-        if (!frame) throw std::bad_alloc();
-        frame->width = codec->width; frame->height = codec->height; frame->format = codec->pix_fmt;
-        video_check(av_frame_get_buffer(frame, 32));
-    }
-    void open(const Image* image, int fps, const std::array<std::string, 2>& sources) {
-        video_check(avformat_alloc_output_context2(&format, nullptr, "matroska", nullptr));
-        if (image) open_video(*image, fps);
-        if (!sources[0].empty() || !sources[1].empty()) {
-            mix.emplace(output.job.started).connect(sources);
-            audio = avformat_new_stream(format, nullptr);
-            if (!audio) throw std::bad_alloc();
-            audio->time_base = {1, AudioMix::rate};
-            auto* params = audio->codecpar;
-            params->codec_type = AVMEDIA_TYPE_AUDIO;
-            params->codec_id = AV_CODEC_ID_PCM_S16LE;
-            params->sample_rate = AudioMix::rate;
-            params->bits_per_coded_sample = 16;
-            params->block_align = 4;
-            av_channel_layout_default(&params->ch_layout, 2);
-        }
-        auto* buffer = static_cast<unsigned char*>(av_malloc(65536));
-        if (!buffer) throw std::bad_alloc();
-        io = avio_alloc_context(buffer, 65536, 1, &output, nullptr, [](void* data, const std::uint8_t* bytes, int size) -> int {
-            auto& output = *static_cast<Output*>(data);
-            try { output.write({reinterpret_cast<const char*>(bytes), static_cast<std::size_t>(size)}); return size; }
-            catch (const std::exception& error) {
-                try { output.job.error = error.what(); } catch (...) {}
-                return AVERROR(EIO);
-            }
-        }, nullptr);
-        if (!io) { av_free(buffer); throw std::bad_alloc(); }
-        format->pb = io; format->flags |= AVFMT_FLAG_CUSTOM_IO;
-        video_check(avformat_write_header(format, nullptr));
-        packet = av_packet_alloc();
-        if (!packet) throw std::bad_alloc();
-    }
-    void append_audio(std::int64_t until) {
-        const auto end = until * AudioMix::rate / 1000000;
-        while (mix->position < end) {
-            const auto frames = static_cast<int>(std::min<std::int64_t>(960, end - mix->position));
-            video_check(av_new_packet(packet, frames * 4));
-            packet->pts = packet->dts = mix->position;
-            packet->duration = frames;
-            packet->stream_index = audio->index;
-            packet->flags |= AV_PKT_FLAG_KEY;
-            mix->read(packet->data, frames);
-            av_packet_rescale_ts(packet, {1, AudioMix::rate}, audio->time_base);
-            video_check(av_interleaved_write_frame(format, packet));
-            av_packet_unref(packet);
-        }
-    }
-    void drain() {
-        for (;;) {
-            const auto result = avcodec_receive_packet(codec, packet);
-            if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) break;
-            video_check(result);
-            av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
-            packet->stream_index = stream->index;
-            const auto written = av_interleaved_write_frame(format, packet);
-            av_packet_unref(packet); video_check(written);
-        }
-    }
-    void append(const MediaJob::Frame& input) {
-        if (output.job.cancelled) throw std::runtime_error("recording cancelled");
-        video_check(av_frame_make_writable(frame));
-        const auto& image = *input.image;
-        scaler = sws_getCachedContext(scaler, image.width, image.height, AV_PIX_FMT_BGRA,
-            codec->width, codec->height, codec->pix_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!scaler) throw std::runtime_error("cannot convert recording pixels");
-        const std::uint8_t* pixels[]{input.pixels};
-        const int stride[]{input.stride};
-        if (sws_scale(scaler, pixels, stride, 0, image.height, frame->data, frame->linesize) != codec->height)
-            throw std::runtime_error("incomplete recording frame");
-        frame->pts = std::max(last_timestamp + 1, input.timestamp); last_timestamp = frame->pts;
-        video_check(avcodec_send_frame(codec, frame)); drain();
-        output.job.frames.fetch_add(1, std::memory_order_relaxed);
-    }
-    void finish() {
-        if (codec) { video_check(avcodec_send_frame(codec, nullptr)); drain(); }
-        video_check(av_write_trailer(format)); avio_flush(io); video_check(io->error);
-        output.commit();
-    }
-};
-
 void record(MediaJob& job, int fps, const std::array<std::string, 2>& sources) {
-    Video video(job);
-    if (!fps) video.open(nullptr, 0, sources);
-    MediaJob::Frame latest;
-    std::int64_t finish_timestamp = 0;
-    bool disconnected = false;
-    for (;;) {
-        MediaJob::Frame frame;
-        bool last;
-        {
-            std::unique_lock lock(job.mutex);
-            const auto ready = [&] { return job.cancelled || job.finishing || !job.queue.empty(); };
-            if (video.audio) job.changed.wait_for(lock, std::chrono::milliseconds(10), ready);
-            else job.changed.wait(lock, ready);
-            if (job.cancelled) throw std::runtime_error("recording cancelled");
-            if (!job.queue.empty()) { frame = std::move(job.queue.front()); job.queue.pop_front(); }
-            last = job.finishing && job.queue.empty();
-            if (last) finish_timestamp = job.finish_timestamp;
-        }
-        if (frame.image) {
-            if (!video.format) video.open(frame.image.get(), fps, sources);
-            video.append(frame);
-            latest = std::move(frame);
-        }
-        if (video.audio && !disconnected && !video.mix->collect()) {
-            disconnected = true;
-            job.finish(source_disconnected);
-        }
-        if (last) break;
-        if (video.audio && !disconnected) {
-            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - job.started).count();
-            video.append_audio(elapsed - 120000);
-        }
-    }
-    if (!video.format) throw std::runtime_error("recording ended before a frame arrived");
-    if (video.audio) video.append_audio(finish_timestamp);
-    if (video.codec && finish_timestamp > latest.timestamp) {
-        latest.timestamp = finish_timestamp; video.append(latest);
-    }
-    video.finish();
+    static const auto module = [] {
+        const auto path = native::helper_path("hyprworks-record-" HYPRWORKS_VERSION ".so");
+        auto* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!handle) throw std::runtime_error(dlerror());
+        return std::unique_ptr<void, int(*)(void*)>(handle, dlclose);
+    }();
+    const auto run = reinterpret_cast<decltype(&hyprworks_record)>(dlsym(module.get(), "hyprworks_record"));
+    if (!run) throw std::runtime_error(dlerror());
+    run(job, fps, sources);
 }
 
 const std::shared_ptr<Image>& checked_image(lua_State* lua, int index) {
@@ -284,13 +77,9 @@ int image_load(lua_State* lua) {
     }, 0, 0, 1) < 0) return -1;
     auto binding = std::make_shared<ImageLoadBinding>(gui, image);
     auto& slot = vacant_slot(gui.image_loads);
-    const auto result = open_active(lua, slot, binding, load_type, &binding->callback);
-    if (result < 0) return result;
-    if (!gui.images.submit(image)) {
-        binding->close();
+    if (!gui.images.submit(image, gui.owner.wake_fd))
         throw std::runtime_error("image decode queue is full");
-    }
-    return result;
+    return open_active(lua, slot, binding, load_type, &binding->callback);
 }
 
 const std::shared_ptr<MediaFileBinding>& media_handle(lua_State* lua) {
@@ -371,6 +160,10 @@ int image_crop(lua_State* lua) {
     const auto width = check_integer(lua, 4), height = check_integer(lua, 5);
     if (x < 0 || y < 0 || width < 1 || height < 1 || width > source->width - x || height > source->height - y)
         throw std::runtime_error("crop is outside the image");
+    if (width == source->width && height == source->height) {
+        const auto image = source;
+        return protected_call(lua, [&](lua_State* lua) { return push_image_reference(lua, image); }, 1);
+    }
     collect_images(lua, source->images, static_cast<std::size_t>(width * height) * 4);
     auto image = std::make_shared<Image>(source->images);
     image->width = static_cast<int>(width);
@@ -384,7 +177,7 @@ int image_crop(lua_State* lua) {
         std::memcpy(target + row * target_stride, data + (row + y) * stride + x * 4, static_cast<std::size_t>(width) * 4);
     cairo_surface_mark_dirty(image->surface);
     image->publish();
-    return protected_call(lua, [&](lua_State* lua) { return push_image(lua, image); }, 1);
+    return protected_call(lua, [&](lua_State* lua) { return push_new_image(lua, image); }, 1);
 }
 
 int image_pixel(lua_State* lua) {
@@ -404,12 +197,13 @@ int compose_images(lua_State* lua) {
     const auto height = static_cast<int>(integer_field(lua, 1, "height", std::nullopt, 1, 8192));
     luaL_argcheck(lua, std::uint64_t(width) * std::uint64_t(height) <= 16 * 1024 * 1024, 1, "composed image exceeds 64 MiB");
     struct Layer { std::shared_ptr<Image> image; int x, y, width, height; };
-    std::vector<Layer> layers;
+    std::array<Layer, 8> layers;
+    std::size_t count = 0;
     lua_pushvalue(lua, 1);
     if (protected_call(lua, [&](lua_State* lua) {
         field(lua, 2, "layers"); luaL_checktype(lua, -1, LUA_TTABLE);
-        const auto count = lua_rawlen(lua, -1);
-        luaL_argcheck(lua, count > 0 && count <= 8, 1, "composition requires 1..8 layers");
+        count = lua_rawlen(lua, -1);
+        luaL_argcheck(lua, count > 0 && count <= layers.size(), 1, "composition requires 1..8 layers");
         for (std::size_t i = 0; i < count; ++i) {
             lua_rawgeti(lua, -1, static_cast<lua_Integer>(i + 1)); luaL_checktype(lua, -1, LUA_TTABLE);
             field(lua, -1, "source");
@@ -418,7 +212,7 @@ int compose_images(lua_State* lua) {
             const auto y = static_cast<int>(integer_field(lua, -2, "y", 0, -8192, 8192));
             const auto width = static_cast<int>(integer_field(lua, -2, "width", image->width, 1, 8192));
             const auto height = static_cast<int>(integer_field(lua, -2, "height", image->height, 1, 8192));
-            layers.push_back({image, x, y, width, height});
+            layers[i] = {image, x, y, width, height};
             lua_pop(lua, 2);
         }
         return 0;
@@ -428,7 +222,7 @@ int compose_images(lua_State* lua) {
     image->width = width; image->height = height; image->allocate();
     std::unique_ptr<cairo_t, decltype(&cairo_destroy)> painter(cairo_create(image->surface), cairo_destroy);
     cairo_set_source_rgb(painter.get(), 0, 0, 0); cairo_paint(painter.get());
-    for (const auto& layer : layers) {
+    for (const auto& layer : std::span(layers).first(count)) {
         cairo_save(painter.get());
         cairo_rectangle(painter.get(), layer.x, layer.y, layer.width, layer.height); cairo_clip(painter.get());
         cairo_translate(painter.get(), layer.x, layer.y);
@@ -438,7 +232,7 @@ int compose_images(lua_State* lua) {
     }
     if (cairo_status(painter.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(painter.get())));
     image->publish();
-    return protected_call(lua, [&](lua_State* lua) { return push_image(lua, image); }, 1);
+    return protected_call(lua, [&](lua_State* lua) { return push_new_image(lua, image); }, 1);
 }
 
 int recording_open(lua_State* lua) {
@@ -549,13 +343,6 @@ bool MediaJob::submit(std::shared_ptr<Image> image) {
     queue.push_back({std::move(image), timestamp, pixels, stride}); changed.notify_one();
     return true;
 }
-void MediaJob::finish(std::string reason) {
-    std::lock_guard lock(mutex);
-    if (finishing || done) return;
-    warning = std::move(reason);
-    finish_timestamp = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
-    finishing = true; changed.notify_one();
-}
 void MediaJob::cancel() { std::lock_guard lock(mutex); cancelled = true; changed.notify_one(); }
 
 MediaFileBinding::MediaFileBinding(Gui& gui, MediaJob::Kind kind, std::string path, int fps, std::shared_ptr<Image> image,
@@ -634,7 +421,7 @@ int dispatch_media(Gui& gui) {
             lua_pushboolean(lua, image->surface != nullptr); lua_setfield(lua, -2, "success");
             string_field(lua, "error", image->error);
             if (image->surface) {
-                push_image(lua, image); lua_setfield(lua, -2, "source");
+                push_new_image(lua, image); lua_setfield(lua, -2, "source");
                 lua_pushinteger(lua, image->width); lua_setfield(lua, -2, "width");
                 lua_pushinteger(lua, image->height); lua_setfield(lua, -2, "height");
             }
@@ -662,7 +449,6 @@ void close_media(Gui& gui) {
 
 void register_media(lua_State* lua) {
     lua_newtable(lua);
-    if (!avcodec_find_encoder_by_name("libx264")) throw std::runtime_error("FFmpeg libx264 encoding is required");
     luaL_newmetatable(lua, image_type);
     const luaL_Reg image_methods[] = {{"crop", guarded<image_crop>}, {"pixel", guarded<image_pixel>},
         {"save", guarded<image_save>}, {"encode", guarded<image_encode>}, {nullptr, nullptr}};
