@@ -61,7 +61,7 @@ int reload(lua_State* lua) {
     if (reload_blocked(state))
         return luaL_error(lua, "cannot reload an active session locker or pinentry connection");
     state.requests.fetch_or(SignalSource::reload, std::memory_order_release);
-    wake(state);
+    signal_event(state.wake_fd);
     return 0;
 }
 

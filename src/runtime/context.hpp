@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../native/eventfd.hpp"
 #include <hyprworks/host.hpp>
 #include <hyprworks/lua.hpp>
 #include <lua.hpp>
@@ -24,7 +25,6 @@ inline RuntimeContext& context(lua_State* lua) noexcept {
     return **static_cast<RuntimeContext**>(lua_getextraspace(lua));
 }
 
-void wake(RuntimeContext& state) noexcept;
 int read_signals(RuntimeContext& state) noexcept;
 
 }

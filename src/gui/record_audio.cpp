@@ -19,7 +19,7 @@ AudioMix::~AudioMix() {
     if (loop) pa_mainloop_free(loop);
 }
 
-void AudioMix::connect(const std::array<std::string, 2>& sources) {
+void AudioMix::connect(const std::array<std::string, 2>& sources, const std::atomic<bool>& cancelled) {
     loop = pa_mainloop_new();
     if (!loop) throw std::bad_alloc();
     context = pa_context_new(pa_mainloop_get_api(loop), "Hyprworks recording");
@@ -27,6 +27,7 @@ void AudioMix::connect(const std::array<std::string, 2>& sources) {
         throw std::runtime_error("cannot connect to audio server");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     const auto wait = [&] {
+        if (cancelled) throw std::runtime_error("recording cancelled");
         if (std::chrono::steady_clock::now() >= deadline)
             throw std::runtime_error("audio setup timed out");
         if (pa_mainloop_prepare(loop, 10000) < 0 || pa_mainloop_poll(loop) < 0 || pa_mainloop_dispatch(loop) < 0)

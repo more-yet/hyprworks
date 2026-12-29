@@ -12,7 +12,7 @@ constexpr char shortcut_metatable[] = "hyprworks.hyprland.shortcuts";
 std::expected<void, std::string> start_shortcuts(InvocationState& state) {
     auto& binding = *state.shortcuts;
     if (state.gui)
-        return binding.connection.attach(state.gui->display, binding.app_id, binding.shortcuts, [&state]() noexcept { wake(state); });
+        return binding.connection.attach(state.gui->display, binding.app_id, binding.shortcuts, [fd = state.wake_fd]() noexcept { signal_event(fd); });
     return binding.connection.start(binding.app_id, binding.shortcuts, binding.display);
 }
 

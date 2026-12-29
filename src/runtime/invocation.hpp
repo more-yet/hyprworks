@@ -32,6 +32,16 @@ struct StorageBinding;
 struct BrightnessBinding;
 struct BusBinding;
 
+struct FileWatches {
+    std::vector<std::shared_ptr<WatchBinding>> slots;
+    int fd = -1;
+    std::size_t offset = 0;
+
+    void start(WatchBinding& binding, std::string_view path, bool directory);
+    void release(int descriptor) noexcept;
+    void read(int queued = 0);
+};
+
 struct Reload {
     host::FileWatch watch;
     std::string directory;
@@ -56,11 +66,12 @@ struct InvocationState : RuntimeContext {
     host::FileWatch timezone_watch;
     WaitSet wait;
     std::size_t external_string_bytes = 0;
+    std::size_t string_gc_limit = 0;
     std::array<std::shared_ptr<OperationBinding>, 8> operations;
     std::vector<std::shared_ptr<WorkspaceBinding>> workspaces;
     std::vector<std::shared_ptr<TimerBinding>> timers;
     std::vector<std::shared_ptr<ProcessBinding>> processes;
-    std::vector<std::shared_ptr<WatchBinding>> watches;
+    FileWatches watches;
     std::vector<std::shared_ptr<BusBinding>> buses;
     std::unique_ptr<DesktopBinding> desktop;
     std::unique_ptr<SettingsWatches> settings;

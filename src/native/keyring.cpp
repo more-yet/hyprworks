@@ -1,4 +1,5 @@
 #include <hyprworks/keyring.hpp>
+#include "eventfd.hpp"
 #include <libsecret/secret.h>
 #include <atomic>
 #include <cerrno>
@@ -236,9 +237,7 @@ struct Connection::State {
     }
 
     void notify() noexcept {
-        if (stopping) return;
-        const std::uint64_t value = 1;
-        while (::write(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+        if (!stopping) signal_event(fd);
     }
 
     bool cancel_operation(ActionOutcome outcome, const char* error) {
@@ -614,8 +613,7 @@ Update Connection::dispatch(const WaitSet& ready) {
         status_.phase == Phase::stopped) return {};
     ++generation_;
     std::lock_guard lock(state_->mutex);
-    std::uint64_t value;
-    while (::read(state_->fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+    clear_event(state_->fd);
     Update update;
     update.status_changed = status_ != state_->status;
     status_ = state_->status;

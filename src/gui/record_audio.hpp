@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -25,7 +26,7 @@ struct AudioMix {
     explicit AudioMix(std::chrono::steady_clock::time_point start);
     ~AudioMix();
     AudioMix(const AudioMix&) = delete;
-    void connect(const std::array<std::string, 2>& sources);
+    void connect(const std::array<std::string, 2>& sources, const std::atomic<bool>& cancelled);
     bool collect();
     void read(std::uint8_t* output, int frames);
 };

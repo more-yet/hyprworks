@@ -1,4 +1,5 @@
 #include <hyprworks/authentication.hpp>
+#include "eventfd.hpp"
 #include <security/pam_appl.h>
 #include <atomic>
 #include <cerrno>
@@ -51,10 +52,6 @@ struct Session::State {
         for (auto& response : responses) explicit_bzero(response.data(), response.size());
         responses.clear();
     }
-    void notify() {
-        const std::uint64_t one = 1;
-        while (::write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
-    }
     static int conversation(int count, const pam_message** messages, pam_response** output, void* data) noexcept {
         auto& state = *static_cast<State*>(data);
         if (!messages || count < 1 || count > 16) return PAM_CONV_ERR;
@@ -80,7 +77,7 @@ struct Session::State {
             }
             state.prompt = std::move(prompt);
             state.delivered = false;
-            state.notify();
+            signal_event(state.fd);
             state.changed.wait(lock, [&] { return state.cancelled || !state.responses.empty(); });
             if (state.cancelled) return PAM_CONV_ERR;
             if (!output) {
@@ -160,7 +157,7 @@ std::expected<void, std::string> Session::start(std::string_view service) {
             if (!state->cancelled) state->result = std::move(result);
             state->done = true;
             active_sessions.fetch_sub(1);
-            state->notify();
+            signal_event(state->fd);
         }).detach();
         state_ = std::move(state);
         ++generation_;
@@ -199,7 +196,7 @@ void Session::cancel() noexcept {
     state_->wipe();
     state_->result = Result{Outcome::cancelled, {}};
     state_->changed.notify_one();
-    state_->notify();
+    signal_event(state_->fd);
 }
 
 bool Session::busy() const noexcept {
@@ -221,8 +218,7 @@ Update Session::dispatch(const WaitSet& wait) {
     if (!state_ || wait.generation != generation_ || wait.fd.fd != state_->fd) return {};
     ++generation_;
     std::lock_guard lock(state_->mutex);
-    std::uint64_t value;
-    while (::read(state_->fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+    clear_event(state_->fd);
     Update update;
     if (state_->prompt && !state_->delivered) {
         update.prompt = state_->prompt;

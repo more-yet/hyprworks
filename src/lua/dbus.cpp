@@ -13,6 +13,7 @@ namespace {
 constexpr char metatable[] = "hyprworks.dbus";
 constexpr char fd_metatable[] = "hyprworks.dbus.fd";
 constexpr std::size_t sealed_limit = 8 * 1024 * 1024;
+char sealed_reads;
 
 }
 
@@ -37,17 +38,8 @@ int fd_gc(lua_State* lua) {
     std::destroy_at(&fd); return 0;
 }
 int fd_number(lua_State* lua) { lua_pushinteger(lua, read_descriptor(lua, 1).get()); return 1; }
-int fd_read(lua_State* lua) {
-    const int fd = read_descriptor(lua, 1).get();
-    const auto limit = check_integer(lua, 2);
-    if (limit < 0 || static_cast<std::uint64_t>(limit) > sealed_limit) throw std::runtime_error("descriptor read limit exceeds 8 MiB");
-    struct stat status{};
-    constexpr int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
-    const int actual = fcntl(fd, F_GET_SEALS);
-    if (fstat(fd, &status) < 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
-        status.st_size > limit || actual < 0 || (actual & seals) != seals)
-        throw std::runtime_error("expected bounded sealed bytes");
-    const auto size = static_cast<std::size_t>(status.st_size);
+
+int read_sealed(lua_State* lua, int fd, std::size_t size) {
     std::string bytes;
     bytes.resize_and_overwrite(size, [&](char* data, std::size_t) noexcept {
         std::size_t offset = 0;
@@ -62,6 +54,36 @@ int fd_read(lua_State* lua) {
     if (bytes.size() != size) throw std::runtime_error("cannot read sealed bytes");
     return protected_call(lua, [&](lua_State* lua) { push_bytes(lua, std::move(bytes)); return 1; }, 1);
 }
+
+int fd_read(lua_State* lua) {
+    const int fd = read_descriptor(lua, 1).get();
+    const auto limit = check_integer(lua, 2);
+    if (limit < 0 || static_cast<std::uint64_t>(limit) > sealed_limit) throw std::runtime_error("descriptor read limit exceeds 8 MiB");
+    struct stat status{};
+    constexpr int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
+    const int actual = fcntl(fd, F_GET_SEALS);
+    if (fstat(fd, &status) < 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
+        status.st_size > limit || actual < 0 || (actual & seals) != seals)
+        throw std::runtime_error("expected bounded sealed bytes");
+    const auto size = static_cast<std::size_t>(status.st_size);
+    if (size <= LUAL_BUFFERSIZE) return read_sealed(lua, fd, size);
+
+    lua_rawgetp(lua, LUA_REGISTRYINDEX, &sealed_reads);
+    const int cache = lua_gettop(lua);
+    lua_pushvalue(lua, 1);
+    if (lua_rawget(lua, cache) == LUA_TTABLE) {
+        lua_rawgeti(lua, -1, 1);
+        return 1;
+    }
+    lua_pop(lua, 1);
+    if (read_sealed(lua, fd, size) < 0) return -1;
+    lua_pushvalue(lua, 1);
+    lua_createtable(lua, 1, 0);
+    lua_pushvalue(lua, -3); lua_rawseti(lua, -2, 1);
+    lua_rawset(lua, cache);
+    return 1;
+}
+
 int sealed_bytes(lua_State* lua) {
     const auto bytes = check_view(lua, 1);
     if (bytes.size() > sealed_limit) throw std::runtime_error("sealed bytes exceed 8 MiB");
@@ -508,6 +530,11 @@ void read_bus_value(lua_State* lua, int index, std::string_view signature, dbus:
 
 void register_dbus(lua_State* lua) {
     lua_pushcfunction(lua, guarded<sealed_bytes>); lua_setfield(lua, -2, "sealed_bytes");
+    lua_newtable(lua);
+    lua_createtable(lua, 0, 1);
+    lua_pushliteral(lua, "kv"); lua_setfield(lua, -2, "__mode");
+    lua_setmetatable(lua, -2);
+    lua_rawsetp(lua, LUA_REGISTRYINDEX, &sealed_reads);
     luaL_newmetatable(lua, fd_metatable);
     const luaL_Reg fd_methods[] = {{"close", guarded<fd_close>}, {"fileno", guarded<fd_number>},
         {"read", guarded<fd_read>}, {nullptr, nullptr}};

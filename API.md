@@ -38,9 +38,10 @@ queue. It delivers up to 32 events per operation per turn. The slot is free
 before the `complete` or `error` callback runs. A cancelled worker occupies
 its slot until it finishes.
 
-Directory and process listings can wait for up to 32 entries or the end of
-the scan before waking an idle event loop. This can delay the first result,
-especially on slow filesystems. Each entry gets its own callback in scan order.
+Directory, archive and process listings can wait for up to 32 entries or the
+end of the scan before waking an idle event loop. This can delay the first
+result, especially on slow filesystems. Each entry gets its own callback in
+scan order.
 
 ### Files, trash and archives
 
@@ -403,7 +404,8 @@ existing handle. `on_event` receives `(handle, event)` with `id`, `pressed`,
 `on_status(callback)`, `restart()` and `close()`. `snapshot()` returns `nil`
 until the catalog is ready. Snapshots contain `revision` and
 `windows`. Each window has `id`, `address`, `capture_id`, `class`, `title`, `width`,
-`height`, `mapped` and `focused`.
+`height`, `mapped` and `focused`. If a tight layout makes Hyprland report a
+negative width or height, Hyprworks reports zero for that dimension.
 
 The optional `workspace = {address, type, name, number}` identifies its workspace;
 `address` and `type` join the workspace observer's records. `output` is the
@@ -1072,6 +1074,7 @@ source per selection or up to four when `multiple` is enabled. Snapshots
 publish up to 512 sources within a 2 MiB metadata budget.
 
 Closing, caller departure, source loss and shutdown release sessions and streams.
+The portal disconnects from PipeWire when its last stream closes.
 If PipeWire disconnects, sessions using it close and appear in `failures`.
 A new selection can reconnect after PipeWire returns.
 
@@ -1438,8 +1441,11 @@ read fails or the file exceeds `limit` (0–16 MiB).
 
 `hw.fs.watch(path, callback [, directory])` returns a watch or `nil, error`.
 It watches a file by name or, with `directory = true`, a directory's immediate
-children. The callback receives `(watch, event)`. On `event.overflow`, reread
-the source. On `event.invalidated`, restart once the directory exists again.
+children. The callback receives `(watch, event)`. File watches in one
+invocation share an inotify queue. If it overflows, all active watches
+receive `event.overflow` and should reread their sources. If the watched
+directory is lost or cannot be verified after overflow, `event.invalidated`
+is also set. Restart an invalidated watch once its directory exists again.
 `watch:start(path [, directory])` returns `true` or `nil, error`. Failure
 preserves the current watch and pending changes. `watch:on_change(callback)`
 replaces the callback; `watch:close()` clears it and releases one of 64 slots.
@@ -1454,12 +1460,15 @@ For a longer session, `local lock <close> = assert(hw.fs.lock(lock_path))`
 holds the lock until scope exit or `lock:close()`. All participants must use
 the same lock path; leave the lock file in place between acquisitions.
 
-`hw.fs.read`, the input to `hw.fs.update` and sealed `fd:read` can reuse
-large native buffers as Lua strings. Lua releases these buffers with the
-strings, but `collectgarbage("count")` excludes their contents. At 48 MiB
-of external storage, Hyprworks can request a full collection if the
-collector is running. Further reads use ordinary Lua strings while the
-invocation remains above that threshold. The read limits stay the same.
+`hw.fs.read`, the input to `hw.fs.update`, sealed `fd:read` and in-memory
+clipboard and drag reads can reuse large native buffers as Lua strings.
+Lua releases these buffers with the strings. `collectgarbage("count")`
+excludes their contents. At 48 MiB of external storage, Hyprworks can
+request a full collection if the collector is running. Further reads use
+ordinary Lua strings while the invocation remains at or above that threshold.
+Under sustained pressure, Hyprworks uses the current Lua heap size, external
+storage and incoming buffer size to decide when to request another full
+collection. Full collections can delay callbacks. Read limits stay the same.
 
 ### GnuPG pinentry
 
@@ -1609,6 +1618,9 @@ unfinished work. Delivered sources retain their own pixels.
 An invocation admits 16 loads through the shared 32-entry decode queue.
 Encoded input is bounded to 8 MiB; raster images to 8192 per axis and 16 million
 pixels. Inputs, decoded pixels and resize buffers share the 128 MiB image budget.
+If a decoder reservation would exceed that budget, the decoder waits for
+the invocation thread to collect unreachable images and retries once. A full
+collection can delay callbacks. A stopped Lua collector stays stopped.
 JPEG and WebP decoding can reduce dimensions before allocating output pixels.
 
 ### Screenshots and recording
@@ -1627,7 +1639,9 @@ Delivered sources are immutable and provide:
 `hw.media.save_png(fd, path, callback)` retains the descriptor and asynchronously
 publishes a new file. `hw.sealed_bytes(bytes)` creates an immutable descriptor;
 `fd:read(limit)` reads a sealed payload of at most `limit` bytes (up to
-8 MiB) into a Lua string. The string remains valid after `fd:close()`.
+8 MiB) into a Lua string. Repeated reads of the same sealed descriptor can
+reuse a large result until collection. Each read checks the descriptor and
+the caller's limit. The string remains valid after `fd:close()`.
 Large reads share the external string storage policy described for `hw.fs.read`.
 
 `hw.media.compose_images{width = ..., height = ..., layers = {
@@ -1683,7 +1697,7 @@ failure reports that the file was published but durability is uncertain.
 
 ## Embedding
 
-Use `find_package(hyprworks 1.1.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
+Use `find_package(hyprworks 1.2.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
 The shared libraries use full-version SONAMEs. Rebuild native clients for each

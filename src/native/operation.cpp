@@ -1,8 +1,7 @@
 #include "operation.hpp"
-#include <cerrno>
+#include "eventfd.hpp"
 #include <stdexcept>
 #include <utility>
-#include <unistd.h>
 
 namespace hyprworks {
 
@@ -36,13 +35,8 @@ void Operation::start(Work work) {
             std::lock_guard lock(mutex_);
             result_ = std::move(result);
         }
-        notify();
+        signal_event(wake_);
     });
-}
-
-void Operation::notify() const {
-    const std::uint64_t one = 1;
-    while (write(wake_, &one, sizeof(one)) < 0 && errno == EINTR) {}
 }
 
 void Operation::check() const {
@@ -76,7 +70,7 @@ void Operation::send(Record record) {
     if (!waiting_) return;
     waiting_ = false;
     lock.unlock();
-    notify();
+    signal_event(wake_);
 }
 
 template<class T>
@@ -87,10 +81,11 @@ void Operation::send_entry(T entry) {
     if (!waiting_ || batch.size() < batch_size) return;
     waiting_ = false;
     lock.unlock();
-    notify();
+    signal_event(wake_);
 }
 
 template void Operation::send_entry(FileEntry);
+template void Operation::send_entry(ArchiveEntry);
 template void Operation::send_entry(ProcessEntry);
 
 bool Operation::ready_or_arm() {

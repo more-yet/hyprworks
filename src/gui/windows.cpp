@@ -113,6 +113,7 @@ const ext_foreign_toplevel_handle_v1_listener target_listener{
                 capture_error(*capture, "window is no longer mapped", true);
         ext_foreign_toplevel_handle_v1_destroy(native);
         std::erase_if(catalog.targets, [data](const auto& entry) { return entry.get() == data; });
+        catalog.targets_changed = true;
         invalidate(catalog);
     },
     .done = [](void* data, auto*) { invalidate(*static_cast<CaptureTarget*>(data)->catalog); },
@@ -123,6 +124,7 @@ const ext_foreign_toplevel_handle_v1_listener target_listener{
         try {
             if (std::strlen(id) > 256) throw std::runtime_error("capture identity exceeds limit");
             target.id = id;
+            target.catalog->targets_changed = true;
         } catch (...) { target.catalog->protocol_error = "cannot retain capture identity"; }
     },
 };
@@ -757,6 +759,7 @@ void close_windows(WindowCatalog& catalog) noexcept {
         if (capture && capture->catalog == &catalog) capture_error(*capture, "window catalog closed", true);
     for (auto& target : catalog.targets) ext_foreign_toplevel_handle_v1_destroy(target->native);
     catalog.targets.clear();
+    catalog.targets_changed = true;
     if (catalog.capture_list) ext_foreign_toplevel_list_v1_destroy(std::exchange(catalog.capture_list, nullptr));
     if (catalog.capture_sources) ext_foreign_toplevel_image_capture_source_manager_v1_destroy(std::exchange(catalog.capture_sources, nullptr));
     close_query(catalog);

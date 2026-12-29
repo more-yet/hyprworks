@@ -37,6 +37,14 @@ void push_record(lua_State* lua, const FileEntry& entry) {
     identifier(lua, info.st_ino); lua_setfield(lua, -2, "inode");
 }
 
+void push_record(lua_State* lua, const ArchiveEntry& entry) {
+    lua_createtable(lua, 0, 4);
+    string_field(lua, "kind", "entry");
+    string_field(lua, "path", entry.path);
+    string_field(lua, "type", entry.type);
+    lua_pushinteger(lua, entry.size); lua_setfield(lua, -2, "size");
+}
+
 void register_filesystem(lua_State* lua) {
     lua_getfield(lua, -1, "fs");
     const luaL_Reg files[] = {

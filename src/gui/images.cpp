@@ -1,5 +1,6 @@
 #include "images.hpp"
 #include "icons.hpp"
+#include "../native/eventfd.hpp"
 #include <hyprworks/host.hpp>
 #include <librsvg/rsvg.h>
 #include <png.h>
@@ -12,7 +13,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <utility>
-#include <unistd.h>
 #ifdef __SSE2__
 #include <emmintrin.h>
 #endif
@@ -30,12 +30,28 @@ void check_cancelled(const Image& image) {
     if (image.cancelled || image.images.stopping) throw std::runtime_error("image load cancelled");
 }
 
-void reserve(Image& image, std::size_t bytes) {
+bool try_reserve(Image& image, std::size_t bytes) {
     auto used = image.images.bytes.load(std::memory_order_relaxed);
     do {
-        if (bytes > Images::limit - used) throw std::runtime_error("image memory limit reached (128 MiB)");
+        if (bytes > Images::limit - used) return false;
     } while (!image.images.bytes.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
     image.bytes += bytes;
+    return true;
+}
+
+void reserve(Image& image, std::size_t bytes) {
+    if (try_reserve(image, bytes)) return;
+    if (image.state == Image::State::decoding) {
+        auto& images = image.images;
+        std::unique_lock lock(images.mutex);
+        check_cancelled(image);
+        images.collection_request = bytes;
+        signal_event(images.wake_fd);
+        images.changed.wait(lock, [&] { return images.stopping || !images.collection_request; });
+        check_cancelled(image);
+        if (try_reserve(image, bytes)) return;
+    }
+    throw std::runtime_error("image memory limit reached (128 MiB)");
 }
 
 void release_input(Image& image) {
@@ -212,6 +228,7 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
     if (image.width > image.max_width || image.height > image.max_height) {
         release_input(image);
         Image scaled(image.images);
+        scaled.state = Image::State::decoding;
         const double ratio = std::min(double(image.max_width) / image.width, double(image.max_height) / image.height);
         scaled.width = std::max(1, static_cast<int>(image.width * ratio));
         scaled.height = std::max(1, static_cast<int>(image.height * ratio));
@@ -262,7 +279,7 @@ void Image::publish() {
     state.store(State::ready, std::memory_order_release);
 }
 
-bool Images::submit(const std::shared_ptr<Image>& image, int wake) {
+bool Images::submit(const std::shared_ptr<Image>& image) {
     assert(&image->images == this);
     if (image->state.load(std::memory_order_acquire) != Image::State::pending) return true;
     assert(!image->surface && image->bytes == image->encoded.size());
@@ -270,7 +287,7 @@ bool Images::submit(const std::shared_ptr<Image>& image, int wake) {
     std::erase_if(queue, [](const auto& job) { return job.use_count() == 1 || job->cancelled; });
     if (stopping || queue.size() >= 32) return false;
     if (!decode_thread.joinable()) {
-        decode_thread = std::thread(&Images::run, this, wake);
+        decode_thread = std::thread(&Images::run, this);
         stopped = false;
     }
     queue.push_back(image);
@@ -279,9 +296,8 @@ bool Images::submit(const std::shared_ptr<Image>& image, int wake) {
     return true;
 }
 
-void Images::run(int wake) {
+void Images::run() {
     std::optional<IconTheme> icon_cache;
-    const std::uint64_t value = 1;
     for (;;) {
         std::shared_ptr<Image> image;
         {
@@ -297,11 +313,10 @@ void Images::run(int wake) {
             image->publish();
         }
         image.reset();
-        if (!wake_pending.exchange(true, std::memory_order_release))
-            while (::write(wake, &value, sizeof(value)) < 0 && errno == EINTR) {}
+        if (!wake_pending.exchange(true, std::memory_order_release)) signal_event(wake_fd);
     }
     stopped.store(true, std::memory_order_release);
-    while (::write(wake, &value, sizeof(value)) < 0 && errno == EINTR) {}
+    signal_event(wake_fd);
 }
 
 void Images::request_stop() {

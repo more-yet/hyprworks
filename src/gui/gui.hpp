@@ -9,6 +9,7 @@
 #include <array>
 #include <chrono>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -151,7 +152,7 @@ struct Surface {
     bool closed = false, configured = false, dirty = true, waiting_buffer = false;
     bool images_pending = false;
     bool configure_pending = false, close_pending = false, grab_pending = false;
-    bool mapped = false, refresh_scale = false, popup_reposition_pending = false;
+    bool mapped = false, commit_pending = false, popup_reposition_pending = false;
     bool dismiss_focus_loss = false, dismiss_escape = false, dismiss_grab_cleared = false, focus_seen = false;
     const char* close_reason = nullptr;
     int on_configure = -2, on_frame = -2, on_close = -2, on_grab_cleared = -2, on_input = -2, on_focus_change = -2;
@@ -341,7 +342,8 @@ struct Gui {
     xkb_context* xkb = nullptr;
     xkb_compose_table* compose = nullptr;
     PangoContext* text_context = nullptr;
-    std::array<std::unique_ptr<Surface>, regular_surface_limit + lock_surface_limit> surfaces;
+    std::array<std::unique_ptr<Surface>, regular_surface_limit + lock_surface_limit> surface_slots;
+    std::span<std::unique_ptr<Surface>> surfaces;
     std::unique_ptr<WindowCatalog> windows;
     std::unique_ptr<struct Portal> portal;
     std::unique_ptr<struct SessionLock> session_lock;
@@ -391,7 +393,7 @@ bool start_gui(RuntimeContext& state);
 void open_gui(lua_State* lua);
 void prepare_gui(Gui& gui, WaitSet& wait);
 void read_gui(Gui& gui, const WaitSet& wait);
-int dispatch_gui(Gui& gui);
+int dispatch_gui(Gui& gui, const WaitSet& wait);
 void close_gui(Gui& gui) noexcept;
 void begin_gui_shutdown(Gui& gui);
 bool advance_gui_shutdown(Gui& gui);

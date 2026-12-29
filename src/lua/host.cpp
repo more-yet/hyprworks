@@ -1,7 +1,9 @@
 #include "host.hpp"
+#include "../native/file_watch.hpp"
 #include "../native/system.hpp"
 #include "callback.hpp"
 
+#include <algorithm>
 #include <utility>
 #include <cerrno>
 #include <csignal>
@@ -9,6 +11,7 @@
 #include <filesystem>
 #include <limits>
 #include <system_error>
+#include <sys/ioctl.h>
 #include <sys/timerfd.h>
 #include <systemd/sd-daemon.h>
 #include <unistd.h>
@@ -16,16 +19,39 @@
 namespace hyprworks::lua {
 
 constexpr int max_file_bytes = 16 * 1024 * 1024;
+constexpr std::size_t string_pressure = 3 * max_file_bytes;
+
+namespace {
+
+void collect_strings(lua_State* lua, InvocationState& state, std::size_t incoming) {
+    if (lua_gc(lua, LUA_GCISRUNNING) <= 0) return;
+    const auto& used = state.external_string_bytes;
+    if (used + incoming < string_pressure) {
+        lua_gc(lua, LUA_GCSTEP, incoming);
+        return;
+    }
+
+    auto& limit = state.string_gc_limit;
+    auto heap = static_cast<std::size_t>(lua_gc(lua, LUA_GCCOUNT)) * 1024;
+    const bool collect = used + heap + incoming >= limit;
+    if (collect) {
+        lua_gc(lua, LUA_GCCOLLECT);
+        heap = static_cast<std::size_t>(lua_gc(lua, LUA_GCCOUNT)) * 1024;
+    }
+    const auto growth = std::min(2 * heap, string_pressure + incoming);
+    const auto next = used + std::max<std::size_t>(max_file_bytes, heap + incoming + growth);
+    limit = collect ? next : std::min(limit, next);
+    if (!collect && used < string_pressure) lua_gc(lua, LUA_GCSTEP, incoming);
+}
+
+}
 
 void push_bytes(lua_State* lua, std::string&& bytes) {
-    constexpr std::size_t pressure = 3 * max_file_bytes;
-    auto& used = invocation(lua).external_string_bytes;
+    auto& state = invocation(lua);
+    auto& used = state.external_string_bytes;
     const bool large = bytes.size() > LUAL_BUFFERSIZE && bytes.capacity() <= max_file_bytes;
-    if (large && used < pressure && lua_gc(lua, LUA_GCISRUNNING) > 0) {
-        if (used + bytes.capacity() >= pressure) lua_gc(lua, LUA_GCCOLLECT);
-        else lua_gc(lua, LUA_GCSTEP, bytes.capacity());
-    }
-    if (!large || used >= pressure) {
+    if (large) collect_strings(lua, state, bytes.capacity());
+    if (!large || used >= string_pressure) {
         lua_pushlstring(lua, bytes.data(), bytes.size());
         return;
     }
@@ -450,22 +476,89 @@ int update_file(lua_State* lua) {
     }
     lua_pushboolean(lua, changed); return 1;
 }
+}
+
+void FileWatches::read(int queued) {
+    const bool overflow = host::read_file_events(fd, [&](int descriptor, std::string_view name, bool invalidated) {
+        for (const auto& watch : slots) {
+            if (!watch || watch->descriptor != descriptor) continue;
+            if (invalidated) {
+                watch->detach();
+                watch->pending.invalidated = watch->pending.changed = true;
+            } else if (watch->name.empty() || watch->name == name) watch->pending.changed = true;
+        }
+        if (invalidated) inotify_rm_watch(fd, descriptor);
+    }, queued);
+    if (overflow) for (const auto& watch : slots) {
+        if (!watch || watch->descriptor < 0) continue;
+        watch->pending.overflow = watch->pending.changed = true;
+        const int current = inotify_add_watch(fd, watch->parent.c_str(), host::directory_events);
+        if (current == watch->descriptor) continue;
+        release(current);
+        release(watch->detach());
+        watch->pending.invalidated = true;
+    }
+    if (fd >= 0 && std::ranges::none_of(slots, [](const auto& watch) { return watch && watch->descriptor >= 0; }))
+        close(std::exchange(fd, -1));
+}
+
+void FileWatches::release(int descriptor) noexcept {
+    if (descriptor < 0) return;
+    bool active = false;
+    for (const auto& watch : slots) if (watch && watch->descriptor >= 0) {
+        if (watch->descriptor == descriptor) return;
+        active = true;
+    }
+    if (active) inotify_rm_watch(fd, descriptor);
+    else close(std::exchange(fd, -1));
+}
+
+void FileWatches::start(WatchBinding& binding, std::string_view path, bool directory) {
+    if (path.empty() || path.contains('\0')) throw std::runtime_error("invalid file path");
+    const auto target = std::filesystem::absolute(path);
+    auto parent = directory ? target.string() : target.parent_path().string();
+    auto name = directory ? std::string{} : target.filename().string();
+    if (fd >= 0) {
+        int queued = 0;
+        if (ioctl(fd, FIONREAD, &queued) < 0) throw std::system_error(errno, std::generic_category(), "inspect file watch");
+        if (queued > 0) read(queued);
+    }
+    const int descriptor = host::watch_directory(fd, parent.c_str());
+    release(std::exchange(binding.descriptor, descriptor));
+    binding.parent = std::move(parent);
+    binding.name = std::move(name);
+    binding.pending = {};
+    ++binding.generation;
+}
+
+namespace {
+
 int watch_open(lua_State* lua) {
     auto& state = invocation(lua);
     const auto path = file_path(lua, 1);
     luaL_checktype(lua, 2, LUA_TFUNCTION);
     if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TBOOLEAN);
     const bool directory = lua_toboolean(lua, 3);
-    auto& slot = vacant_slot(state.watches);
+    auto& slot = vacant_slot(state.watches.slots);
     auto watch = std::make_shared<WatchBinding>();
-    const auto result = watch->watch.start(std::string(path), directory);
-    if (!result) return operation_result(lua, result);
-    return open_active(lua, slot, watch, watch_metatable, &watch->callback);
+    if (open_active(lua, slot, watch, watch_metatable, &watch->callback) < 0) return -1;
+    try {
+        state.watches.start(*watch, path, directory);
+    } catch (...) {
+        untrack(lua, state.watches.slots, *watch);
+        unref(lua, watch->callback);
+        throw;
+    }
+    return 1;
 }
 
 int watch_close(lua_State* lua) {
     auto& binding = watch_handle(lua);
-    untrack(lua, invocation(lua).watches, binding); binding.watch.stop(); binding.pending = {}; ++binding.generation;
+    auto& watches = invocation(lua).watches;
+    untrack(lua, watches.slots, binding);
+    watches.release(binding.detach());
+    binding.pending = {};
+    ++binding.generation;
     unref(lua, binding.callback); return 0;
 }
 
@@ -474,13 +567,15 @@ int watch_start(lua_State* lua) {
     const auto path = file_path(lua, 2);
     if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TBOOLEAN);
     const bool closed = binding.closed;
-    if (resume_handle(lua, invocation(lua).watches, binding) < 0) return -1;
-    const auto result = binding.watch.start(std::string(path), lua_toboolean(lua, 3));
-    if (result) {
-        binding.pending = {};
-        ++binding.generation;
-    } else if (closed) untrack(lua, invocation(lua).watches, binding);
-    return operation_result(lua, result);
+    auto& watches = invocation(lua).watches;
+    if (resume_handle(lua, watches.slots, binding) < 0) return -1;
+    try {
+        watches.start(binding, path, lua_toboolean(lua, 3));
+    } catch (...) {
+        if (closed) untrack(lua, watches.slots, binding);
+        throw;
+    }
+    return operation_result(lua, {});
 }
 
 int watch_callback(lua_State* lua) {
@@ -562,7 +657,7 @@ int dispatch_utilities(InvocationState& state, host::Clock::time_point now) {
             return 1;
         }) < 0) return -1;
     }
-    for (const auto& slot : std::span(state.watches)) {
+    for (const auto& slot : std::span(state.watches.slots)) {
         if (!slot || !slot->pending.changed) continue;
         if (state.requests.load(std::memory_order_relaxed)) return 0;
         const auto watch = slot;

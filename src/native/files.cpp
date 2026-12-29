@@ -1,4 +1,5 @@
 #include <hyprworks/host.hpp>
+#include "file_watch.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -10,7 +11,6 @@
 #include <utility>
 #include <fcntl.h>
 #include <sys/file.h>
-#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/random.h>
 #include <unistd.h>
@@ -158,6 +158,21 @@ std::expected<void, std::string> FileLock::acquire(const std::string& path) {
 FileWatch::~FileWatch() { stop(); }
 void FileWatch::stop() noexcept { close_fd(fd_); targets_.clear(); }
 
+int watch_directory(int& fd, const char* path) {
+    const bool opening = fd < 0;
+    if (opening) {
+        fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+        check(fd, "create file watch");
+    }
+    const int descriptor = inotify_add_watch(fd, path, directory_events);
+    if (descriptor < 0) {
+        const int error = errno;
+        if (opening) close_fd(fd);
+        throw std::system_error(error, std::generic_category(), "watch directory");
+    }
+    return descriptor;
+}
+
 std::expected<void, std::string> FileWatch::start(const std::string& path, bool directory) {
     FileWatch next;
     if (auto result = next.add(path, directory); !result) return result;
@@ -179,45 +194,26 @@ std::expected<void, std::string> FileWatch::add(const std::string& path, bool di
             throw std::runtime_error("file watch target limit reached (" + std::to_string(max_targets) + ")");
         if (targets_.size() == targets_.capacity())
             targets_.reserve(std::min(max_targets, std::max<std::size_t>(4, targets_.size() * 2)));
-        if (fd_ < 0) {
-            fd_ = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-            check(fd_, "create file watch");
-        }
-        added.descriptor = inotify_add_watch(fd_, parent.c_str(),
-            IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR);
-        check(added.descriptor, "watch directory");
+        added.descriptor = watch_directory(fd_, parent.c_str());
         targets_.push_back(std::move(added));
         return {};
-    } catch (const std::exception& error) {
-        if (targets_.empty()) close_fd(fd_);
-        return std::unexpected(error.what());
-    }
+    } catch (const std::exception& error) { return std::unexpected(error.what()); }
 }
 
 FileUpdate FileWatch::dispatch() {
     FileUpdate update;
     if (fd_ < 0) return update;
-    for (unsigned count = 0; count < 4; ++count) {
-        alignas(inotify_event) char buffer[16384];
-        const auto size = ::read(fd_, buffer, sizeof(buffer));
-        if (size < 0 && errno == EINTR) continue;
-        if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        check(static_cast<int>(size), "read file watch");
-        if (!size) break;
-        for (std::size_t offset = 0; offset < static_cast<std::size_t>(size);) {
-            const auto* event = reinterpret_cast<const inotify_event*>(buffer + offset);
-            if (event->mask & IN_Q_OVERFLOW) update.overflow = update.changed = true;
-            if (event->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) update.invalidated = update.changed = true;
-            if (!update.changed && event->len)
-                for (const auto& target : targets_)
-                    if (target.descriptor == event->wd && (target.name_offset == target.path.size() ||
-                        std::string_view(target.path).substr(target.name_offset) == event->name)) {
-                        update.changed = true;
-                        break;
-                    }
-            offset += sizeof(inotify_event) + event->len;
-        }
-    }
+    update.overflow = read_file_events(fd_, [&](int descriptor, std::string_view name, bool invalidated) {
+        if (invalidated) update.invalidated = update.changed = true;
+        if (update.changed) return;
+        for (const auto& target : targets_)
+            if (target.descriptor == descriptor && (target.name_offset == target.path.size() ||
+                std::string_view(target.path).substr(target.name_offset) == name)) {
+                update.changed = true;
+                break;
+            }
+    });
+    update.changed |= update.overflow;
     if (update.invalidated) stop();
     return update;
 }

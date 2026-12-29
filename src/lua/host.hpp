@@ -3,6 +3,7 @@
 #include <hyprworks/host.hpp>
 #include <lua.hpp>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <stdexcept>
 
@@ -32,12 +33,18 @@ struct ProcessBinding {
 
 struct WatchBinding {
     static constexpr std::size_t limit = 64;
-    host::FileWatch watch;
-    std::size_t offset = 0;
+    int descriptor = -1;
+    std::string parent, name;
     int handle = LUA_NOREF, callback = LUA_NOREF;
     host::FileUpdate pending;
     std::uint64_t generation = 0;
     bool closed = false;
+
+    int detach() noexcept {
+        parent = std::string{};
+        name = std::string{};
+        return std::exchange(descriptor, -1);
+    }
 };
 
 }

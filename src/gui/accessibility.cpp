@@ -1,9 +1,9 @@
 #include "accessibility.hpp"
-#include "gui.hpp"
 #include "../lua/binding.hpp"
 #include <atspi/atspi-constants.h>
 #include <atspi/atspi-misc.h>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <clocale>
 
@@ -23,10 +23,13 @@ constexpr char value_interface[] = "org.a11y.atspi.Value";
 constexpr char null_path[] = "/org/a11y/atspi/null";
 
 struct Node { Surface* surface = nullptr; int index = -1; };
+std::string path(std::uint64_t surface, std::uint64_t revision, int index) {
+    return std::string(prefix) + "s" + std::to_string(surface) + "_" +
+        std::to_string(revision) + "_" + std::to_string(index + 1);
+}
 std::string path(Node node) {
     if (!node.surface) return root;
-    return std::string(prefix) + "s" + std::to_string(node.surface->id) + "_" +
-        std::to_string(node.surface->revision) + "_" + std::to_string(node.index + 1);
+    return path(node.surface->id, node.surface->revision, node.index);
 }
 bool visible(const Surface& surface, int index) {
     for (int i = index; i >= 0; i = surface.elements[static_cast<std::size_t>(i)].parent)
@@ -128,7 +131,8 @@ bool queue(Accessibility& state, Node node, Accessibility::Action::Kind kind, do
     int begin = 0, int end = 0, std::string text = {}) {
     const auto* item = element(node);
     if (!item || !item->enabled || state.actions.size() == 64) return false;
-    state.actions.push_back({kind, path(node), std::move(text), value, begin, end, item->edit_revision});
+    const Handle target{node.surface->id, node.surface->revision, node.index};
+    state.actions.push_back({kind, target, std::move(text), value, begin, end, item->edit_revision});
     return true;
 }
 dbus::Message reply(sd_bus_message* request) {
@@ -405,7 +409,7 @@ int registry_changed(sd_bus_message* message, void* data, sd_bus_error*) noexcep
         if (*before) {
             state.query = sd_bus_slot_unref(state.query);
             state.embedded = false;
-            state.registry.clear(); state.registry_path.clear(); state.notices = {};
+            state.registry.clear(); state.registry_path.clear(); state.notices.clear();
         }
     } catch (...) { state.failure = std::current_exception(); }
     return 0;
@@ -456,7 +460,7 @@ void event(Accessibility& state, const std::string& path, const char* member, co
 }
 
 Accessibility::Accessibility(Gui& gui) : gui(gui) {
-    actions.reserve(64); exports.reserve(7); retry = dbus::Clock::now();
+    exports.reserve(7);
 }
 Accessibility::~Accessibility() { stop(); }
 void Accessibility::stop() {
@@ -466,7 +470,7 @@ void Accessibility::stop() {
     for (auto* slot : exports) sd_bus_slot_unref(slot);
     exports.clear();
     bus = sd_bus_close_unref(bus); session = sd_bus_close_unref(session);
-    actions.clear(); notices = {}; embedded = more = false;
+    actions.clear(); notices.clear(); embedded = more = false;
     registry.clear(); registry_path.clear(); failure = {};
 }
 void Accessibility::connect() {
@@ -476,34 +480,47 @@ void Accessibility::connect() {
         address_changed, nullptr, this));
     auto message = dbus::method(session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress");
     check(sd_bus_call_async(session, &query, message.get(), address_reply, this, UINT64_MAX));
-    retry.reset();
 }
 void Accessibility::prepare(WaitSet& wait) {
-    wait.include_deadline(retry);
+    if (!session) {
+        wait.include_deadline(deadline);
+        return;
+    }
     if (more || !actions.empty()) wait.include_deadline(dbus::Clock::time_point::min());
+    offset = wait.fds.size();
+    deadline.reset();
     try {
         for (auto* connection : {session, bus}) if (connection) {
             pollfd fd{};
-            std::optional<dbus::Clock::time_point> deadline;
             dbus::prepare(connection, fd, deadline);
-            wait.append(fd); wait.include_deadline(deadline);
+            wait.append(fd);
         }
+        wait.include_deadline(deadline);
     } catch (...) { failure = std::current_exception(); wait.include_deadline(dbus::Clock::time_point::min()); }
 }
-int Accessibility::dispatch() {
+int Accessibility::dispatch(const WaitSet& wait) {
     try {
         if (failure) std::rethrow_exception(std::exchange(failure, {}));
-        if (retry && dbus::Clock::now() >= *retry) connect();
-        more = false;
-        for (auto* connection : {session, bus}) if (connection) more |= dbus::process(connection, failure);
+        bool ready = more || (deadline && dbus::Clock::now() >= *deadline);
+        if (session) {
+            ready |= wait.fds[offset].revents || (bus && wait.fds[offset + 1].revents);
+        } else {
+            if (!ready) return 0;
+            connect();
+        }
+        if (ready) {
+            more = false;
+            for (auto* connection : {session, bus}) if (connection) more |= dbus::process(connection, failure);
+        }
         if (bus && !embedded && !query && sd_bus_is_ready(bus) > 0) {
             auto message = dbus::method(bus, "org.a11y.atspi.Registry", root, "org.a11y.atspi.Socket", "Embed");
             reference(message.get(), *this, {});
             check(sd_bus_call_async(bus, &query, message.get(), ::hyprworks::lua::embedded, this, UINT64_MAX));
         }
         for (const auto& command : std::exchange(actions, {})) {
-            Node node;
-            try { node = resolve(*this, command.path); } catch (...) { continue; }
+            const auto& target = command.target;
+            const Node node{find_surface(gui, target.surface), target.element};
+            if (!node.surface || node.surface->revision != target.revision || !visible(*node.surface, node.index)) continue;
             auto& item = *element(node);
             if (!item.enabled) continue;
             const char* notification = nullptr;
@@ -529,22 +546,28 @@ int Accessibility::dispatch() {
             if (gui.owner.requests.load(std::memory_order_relaxed)) return 0;
         }
         if (!embedded) return 0;
+        notices.resize(gui.surfaces.size());
         int child_index = 0;
         for (std::size_t i = 0; i < gui.surfaces.size(); ++i) {
             const auto& surface = gui.surfaces[i];
             auto& notice = notices[i];
-            const auto current = surface && visible(*surface, -1) ? path({surface.get(), -1}) : std::string{};
-            if (notice.path != current) {
-                if (!notice.path.empty()) event(*this, root, "ChildrenChanged", "remove", child_index, 0, notice.path.c_str(), true);
-                notice = {}; notice.path = current;
-                if (!current.empty()) event(*this, root, "ChildrenChanged", "add", child_index, 0, current.c_str(), true);
+            const bool shown = surface && visible(*surface, -1);
+            if (notice.surface && (!shown || notice.surface != surface->id || notice.revision != surface->revision)) {
+                const auto previous = path(notice.surface, notice.revision, -1);
+                event(*this, root, "ChildrenChanged", "remove", child_index, 0, previous.c_str(), true);
+                notice = {};
             }
-            if (current.empty()) continue;
+            if (!shown) continue;
+            if (!notice.surface) {
+                notice.surface = surface->id;
+                notice.revision = surface->revision;
+                event(*this, root, "ChildrenChanged", "add", child_index, 0, path({surface.get(), -1}).c_str(), true);
+            }
             ++child_index;
             if (notice.change != surface->accessible_change) {
                 if (!surface->range_elements.empty()) layout(*surface);
                 notice.change = surface->accessible_change;
-                event(*this, current, "VisibleDataChanged", "");
+                event(*this, path({surface.get(), -1}), "VisibleDataChanged", "");
                 for (std::size_t n = 0; n < surface->elements.size(); ++n) {
                     const auto& item = surface->elements[n];
                     if (n >= notice.controls.size()) notice.controls.push_back({item.value, item.enabled});
@@ -561,17 +584,20 @@ int Accessibility::dispatch() {
                     previous = {item.value, item.enabled};
                 }
             }
-            const auto focused = surface->focused >= 0 && visible(*surface, surface->focused) && surface_focus(*surface).focused ?
-                path({surface.get(), surface->focused}) : std::string{};
-            if (focused != notice.focus) {
-                if (!notice.focus.empty()) event(*this, notice.focus, "StateChanged", "focused");
-                notice.focus = focused; notice.text.clear(); notice.cursor = notice.anchor = -1;
-                if (!focused.empty()) event(*this, focused, "StateChanged", "focused", 1);
+            const int focus = surface->focused >= 0 && visible(*surface, surface->focused) && surface_focus(*surface).focused ?
+                surface->focused : -1;
+            if (focus != notice.focus) {
+                if (notice.focus >= 0) event(*this, path({surface.get(), notice.focus}), "StateChanged", "focused");
+                notice.focus = focus; notice.text.clear(); notice.cursor = notice.anchor = -1;
+                if (focus >= 0) event(*this, path({surface.get(), focus}), "StateChanged", "focused", 1);
             }
-            if (focused.empty()) continue;
-            const auto& item = surface->elements[static_cast<std::size_t>(surface->focused)];
-            if (!has_text({surface.get(), surface->focused})) { notice.text.clear(); notice.cursor = notice.anchor = -1; continue; }
-            if (notice.text != item.text) {
+            if (focus < 0) continue;
+            const auto& item = surface->elements[static_cast<std::size_t>(focus)];
+            if (!has_text({surface.get(), focus})) { notice.text.clear(); notice.cursor = notice.anchor = -1; continue; }
+            const bool text_changed = notice.text != item.text;
+            if (!text_changed && notice.cursor == item.cursor && notice.anchor == item.anchor) continue;
+            const auto focused = path({surface.get(), focus});
+            if (text_changed) {
                 if (!notice.text.empty()) event(*this, focused, "TextChanged", "delete", 0,
                     static_cast<int>(g_utf8_strlen(notice.text.c_str(), -1)), notice.text.c_str());
                 notice.text = item.text;
@@ -586,7 +612,7 @@ int Accessibility::dispatch() {
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Accessibility: %s\n", error.what());
-        stop(); retry = dbus::Clock::now() + std::chrono::seconds(delay); delay = std::min(30U, delay * 2);
+        stop(); deadline = dbus::Clock::now() + std::chrono::seconds(delay); delay = std::min(30U, delay * 2);
     }
     return 0;
 }

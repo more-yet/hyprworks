@@ -2,23 +2,25 @@
 
 #include "../native/operation.hpp"
 #include "binding.hpp"
+#include <memory>
 
 namespace hyprworks::lua {
 
 struct InvocationState;
 
 struct OperationBinding {
-    Operation job;
+    std::unique_ptr<Operation> job;
     int handle = LUA_NOREF, callback = LUA_NOREF;
     std::uint64_t generation = 0;
     bool closed = false;
-    explicit OperationBinding(int wake) : job(wake) {}
+    explicit OperationBinding(int wake) : job(std::make_unique<Operation>(wake)) {}
     void close(lua_State* lua);
 };
 
 int run_operation(lua_State* lua, int callback, Operation::Work work);
 void push_field(lua_State* lua, const Field& value);
 void push_record(lua_State* lua, const FileEntry& entry);
+void push_record(lua_State* lua, const ArchiveEntry& entry);
 void push_record(lua_State* lua, const ProcessEntry& entry);
 int dispatch_operations(InvocationState& state);
 void register_operations(lua_State* lua);

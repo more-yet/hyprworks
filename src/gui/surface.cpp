@@ -14,6 +14,7 @@
 namespace hyprworks::lua {
 
 Surface* find_surface(Gui& gui, std::uint64_t id) {
+    if (!id) return nullptr;
     for (auto& surface : gui.surfaces)
         if (surface && surface->id == id && !surface->closed) return surface.get();
     return nullptr;
@@ -128,6 +129,7 @@ void retire_surface(std::unique_ptr<Surface>& slot) {
     if (slot->grab) hyprland_focus_grab_v1_destroy(std::exchange(slot->grab, nullptr));
     for (auto& child : slot->gui->surfaces)
         if (child && child->parent == slot->id) retire_surface(child);
+    std::erase_if(slot->gui->buffers, [&](const auto& buffer) { return !buffer->busy && buffer->surface == slot->id; });
     slot.reset();
 }
 
@@ -262,7 +264,13 @@ void set_configure(Surface& surface, std::int64_t width, std::int64_t height) {
             hyprland_focus_grab_v1_commit(root.grab);
         }
     }
-    dirty(surface);
+    if (initial || resized) {
+        wp_viewport_set_destination(surface.viewport, surface.width, surface.height);
+        if (surface.xdg) xdg_surface_set_window_geometry(surface.xdg, 0, 0, surface.width, surface.height);
+        dirty(surface);
+    } else {
+        surface.commit_pending = true;
+    }
 }
 
 const xdg_surface_listener xdg_listener{
@@ -508,6 +516,7 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
                     image.width = static_cast<int>(integer_field(lua, -2, "width", std::nullopt, 1, 4096));
                     image.height = static_cast<int>(integer_field(lua, -2, "height", std::nullopt, 1, 4096));
                 } else image.pixels = static_cast<int>(integer_field(lua, -2, "pixels", 0, 0, 4096));
+                collect_images(lua, gui.images, bytes.size());
                 image.set_data(bytes);
                 lua_pop(lua, 1);
             }
@@ -838,7 +847,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
     }
     if (whole_tree) dirty(surface);
     else invalidate_element(surface, begin - 1, geometry_changed);
-    wake(gui.owner);
+    signal_event(gui.owner.wake_fd);
 }
 
 int set_content(lua_State* lua) {
@@ -925,7 +934,7 @@ int set_element(lua_State* lua) {
     invalidate_element(live, identity.element, damage);
     if (element.image && !element.image_notified) {
         live.images_pending = true;
-        wake(gui.owner);
+        signal_event(gui.owner.wake_fd);
     }
     lua_pushboolean(lua, true); return 1;
 }
@@ -1111,8 +1120,8 @@ int create_surface(lua_State* lua) {
         return 0;
     }, 0, 0, 1) < 0) return -1;
     if (gui.owner.closing) throw std::runtime_error("runtime is stopping");
-    auto slots = std::span(gui.surfaces).first(regular_surface_limit);
-    auto slot = std::ranges::find_if(slots, [](const auto& item) { return !item; });
+    auto slots = std::span(gui.surface_slots).first(regular_surface_limit);
+    const auto slot = std::ranges::find(slots, nullptr);
     if (slot == slots.end()) throw std::runtime_error("surface limit reached (32); closed surfaces retire at the next loop turn");
     Surface* parent = nullptr;
     if constexpr (role == SurfaceRole::popup) {
@@ -1188,6 +1197,8 @@ int create_surface(lua_State* lua) {
     if constexpr (role == SurfaceRole::popup) initialize_popup(*surface);
     else wl_surface_commit(surface->native);
     *slot = std::move(surface);
+    const auto count = static_cast<std::size_t>(slot - slots.begin()) + 1;
+    if (count > gui.surfaces.size()) gui.surfaces = slots.first(count);
     if (protected_call(lua, [&](lua_State* lua) { push_handle(lua, {id, 0, -1}, surface_type); return 1; }, 1) < 0) {
         close_surface(**slot); return -1;
     }
@@ -1402,7 +1413,7 @@ int input_region(lua_State* lua) {
     for (const auto& box : rectangles) wl_region_add(region, box[0], box[1], box[2], box[3]);
     wl_surface_set_input_region(surface.native, region);
     if (region) wl_region_destroy(region);
-    surface.dirty = true; lua_pushboolean(lua, true); return 1;
+    surface.commit_pending = true; lua_pushboolean(lua, true); return 1;
 }
 
 }
@@ -1492,8 +1503,9 @@ int notify_element(Surface& surface, int index, const char* kind, std::shared_pt
 }
 
 Surface& create_lock_surface(Gui& gui, ext_session_lock_v1* lock, Output& output) {
-    auto slots = std::span(gui.surfaces).subspan(regular_surface_limit);
-    const auto slot = std::ranges::find_if(slots, [](const auto& item) { return !item; });
+    gui.surfaces = gui.surface_slots;
+    auto slots = gui.surfaces.subspan(regular_surface_limit);
+    const auto slot = std::ranges::find(slots, nullptr);
     if (slot == slots.end()) throw std::runtime_error("lock surface limit reached (128)");
     auto surface = std::make_unique<Surface>(gui);
     surface->output = output.id;

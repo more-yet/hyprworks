@@ -103,8 +103,8 @@ std::vector<WindowRecord> parse_windows(std::string_view reply, const std::strin
             auto* dimension = json_object_array_get_idx(size, axis);
             if (!json_object_is_type(dimension, json_type_int)) throw std::runtime_error("invalid window dimension");
             const auto pixels = json_object_get_int64(dimension);
-            if (pixels < 0 || pixels > 1048576) throw std::runtime_error("window dimension out of range");
-            *dimensions[axis] = static_cast<int>(pixels);
+            if (pixels < -1048576 || pixels > 1048576) throw std::runtime_error("window dimension out of range");
+            *dimensions[axis] = std::max(0, static_cast<int>(pixels));
         }
         records.push_back(std::move(record));
     }

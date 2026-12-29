@@ -39,7 +39,10 @@ void unpack(Operation& job, const std::string& path, const Path& directory) {
         if (!name || std::string_view(name).size() > 4096 || count >= 100000)
             throw std::runtime_error("archive entry limit exceeded");
         const auto type = archive_entry_filetype(entry);
-        if (!directory.empty()) {
+        const auto* kind = type == AE_IFDIR ? "directory" : type == AE_IFREG ? "file" : "other";
+        if (directory.empty()) {
+            job.send_entry(ArchiveEntry{name, archive_entry_size(entry), kind});
+        } else {
             const Path relative(name);
             if (relative.empty() || relative.is_absolute() || std::ranges::find(relative, "..") != relative.end() ||
                 archive_entry_hardlink(entry) || archive_entry_symlink(entry) || (type != AE_IFDIR && type != AE_IFREG))
@@ -62,9 +65,8 @@ void unpack(Operation& job, const std::string& path, const Path& directory) {
                 }
                 writer.commit(false, 0600 | (archive_entry_perm(entry) & 0100));
             }
+            job.send({{"kind", "entry"}, {"path", name}, {"size", archive_entry_size(entry)}, {"type", kind}});
         }
-        job.send({{"kind", "entry"}, {"path", name}, {"size", archive_entry_size(entry)},
-            {"type", type == AE_IFDIR ? "directory" : type == AE_IFREG ? "file" : "other"}});
     }
     checked(input, archive_read_close(input));
 }

@@ -35,18 +35,21 @@ struct Image {
 struct Images {
     static constexpr std::size_t limit = 128 * 1024 * 1024;
     static constexpr std::size_t input_limit = 8 * 1024 * 1024;
+    int wake_fd;
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<std::shared_ptr<Image>> queue;
     std::atomic<std::size_t> bytes{0};
+    std::atomic<std::size_t> collection_request{0};
     std::thread decode_thread;
     std::atomic<bool> stopping{false};
     std::atomic<bool> stopped{true};
     std::atomic<bool> wake_pending{false};
-    void run(int wake);
+    explicit Images(int wake_fd) : wake_fd(wake_fd) {}
+    void run();
     void request_stop();
     void stop();
-    bool submit(const std::shared_ptr<Image>& image, int wake);
+    bool submit(const std::shared_ptr<Image>& image);
     ~Images();
 };
 

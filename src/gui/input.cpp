@@ -37,6 +37,7 @@ void enqueue(Seat& seat, Input event) {
         return;
     }
     event.seat = seat.id;
+    if (event.type == Input::Type::focus || event.type == Input::Type::blur) gui.focus_pending = true;
     event.keyboard_generation = seat.keyboard_generation;
     if (const auto* surface = find_surface(gui, event.surface)) event.generation = surface->input_generation;
     gui.events[gui.event_count++] = std::move(event);
@@ -1413,7 +1414,7 @@ int dispatch_clipboard(Gui& gui) {
                 lua_rawgeti(lua, LUA_REGISTRYINDEX, transfer.callback);
                 if (!transfer.error.empty()) lua_pushnil(lua);
                 else if (transfer.destination) lua_pushinteger(lua, static_cast<lua_Integer>(transfer.offset));
-                else lua_pushlstring(lua, transfer.data.data(), transfer.data.size());
+                else push_bytes(lua, std::move(transfer.data));
                 if (transfer.error.empty()) lua_pushnil(lua); else lua_pushlstring(lua, transfer.error.data(), transfer.error.size());
                 if (!state.closing && !state.requests.load(std::memory_order_relaxed)) lua_call(lua, 2, 0);
                 return 0;

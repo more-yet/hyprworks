@@ -347,8 +347,12 @@ void paint(Surface& surface, cairo_t* cr, std::span<const Box> damage) {
 
 const wl_buffer_listener buffer_listener{
     .release = [](void* data, wl_buffer*) {
-        auto& buffer = *static_cast<Buffer*>(data); buffer.busy = false;
-        for (auto& surface : buffer.gui->surfaces) if (surface) surface->waiting_buffer = false;
+        auto& buffer = *static_cast<Buffer*>(data);
+        auto& gui = *buffer.gui;
+        buffer.busy = false;
+        for (auto& surface : gui.surfaces) if (surface) surface->waiting_buffer = false;
+        if (!find_surface(gui, buffer.surface))
+            std::erase_if(gui.buffers, [&](const auto& item) { return item.get() == data; });
     }
 };
 const wl_callback_listener frame_listener{
@@ -363,7 +367,7 @@ void commit_frame(Surface& surface) {
     if (!surface.frame) throw std::runtime_error("cannot create frame callback");
     wl_callback_add_listener(surface.frame, &frame_listener, &surface);
     wl_surface_commit(surface.native);
-    surface.refresh_scale = false;
+    surface.commit_pending = false;
 }
 
 }
@@ -570,7 +574,7 @@ wl_buffer* create_shm_buffer(wl_shm* shm, int width, int height, std::uint32_t f
 void render(Surface& surface) {
     if (!surface.frame_ready()) return;
     if (!surface.dirty) {
-        if (surface.refresh_scale || surface.on_frame >= 0) commit_frame(surface);
+        if (surface.commit_pending || surface.on_frame >= 0) commit_frame(surface);
         return;
     }
     auto& gui = *surface.gui;
@@ -607,9 +611,6 @@ void render(Surface& surface) {
         buffer = replacement.get(); gui.buffers.push_back(std::move(replacement));
     }
     paint_buffer(surface, *buffer);
-    wl_surface_set_buffer_scale(surface.native, 1);
-    wp_viewport_set_destination(surface.viewport, surface.width, surface.height);
-    if (surface.xdg) xdg_surface_set_window_geometry(surface.xdg, 0, 0, surface.width, surface.height);
     wl_surface_attach(surface.native, buffer->native, 0, 0);
     buffer->busy = true; surface.dirty = false;
     commit_frame(surface);

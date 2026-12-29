@@ -23,6 +23,12 @@ struct FileEntry {
     struct stat info;
 };
 
+struct ArchiveEntry {
+    std::string path;
+    std::int64_t size;
+    const char* type;
+};
+
 struct ProcessEntry {
     std::int64_t pid, ppid;
     std::string name;
@@ -33,7 +39,7 @@ struct ProcessEntry {
 class Operation {
 public:
     using Work = std::move_only_function<void(Operation&)>;
-    using Batch = std::variant<std::vector<Record>, std::vector<FileEntry>, std::vector<ProcessEntry>>;
+    using Batch = std::variant<std::vector<Record>, std::vector<FileEntry>, std::vector<ArchiveEntry>, std::vector<ProcessEntry>>;
     static constexpr std::size_t batch_size = 32;
 
     explicit Operation(int wake) : wake_(wake) {}
@@ -53,7 +59,6 @@ public:
 
 private:
     template<class T> std::vector<T>& writable_batch(std::unique_lock<std::mutex>& lock);
-    void notify() const;
     int wake_;
     std::mutex mutex_;
     std::condition_variable writable_;

@@ -5,10 +5,10 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <deque>
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <vector>
 #include <lua.hpp>
 #include <hyprworks/dbus.hpp>
 
@@ -44,7 +44,7 @@ struct MediaJob {
     std::atomic<std::uint64_t> bytes{0}, frames{0};
     std::mutex mutex;
     std::condition_variable changed;
-    std::deque<Frame> queue;
+    std::vector<Frame> queue;
     std::thread thread;
     std::chrono::steady_clock::time_point started;
     std::int64_t finish_timestamp = 0;

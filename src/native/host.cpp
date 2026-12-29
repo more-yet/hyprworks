@@ -1,5 +1,6 @@
 #include <hyprworks/host.hpp>
 #include "reaper.hpp"
+#include "eventfd.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -117,8 +118,7 @@ struct Reaper {
             assert(child.reserved && child.pidfd < 0);
             child = {true, pidfd, output, error};
         }
-        const std::uint64_t one = 1;
-        while (write(wake, &one, sizeof(one)) < 0 && errno == EINTR) {}
+        signal_event(wake);
     }
     void run() noexcept {
         std::array<pollfd, 1 + 3 * 256> fds{};
@@ -149,10 +149,7 @@ struct Reaper {
                 }
             }
             const int result = poll(fds.data(), count, -1);
-            if (result > 0 && fds[0].revents) {
-                std::uint64_t value;
-                while (read(wake, &value, sizeof(value)) < 0 && errno == EINTR) {}
-            }
+            if (result > 0 && fds[0].revents) clear_event(wake);
         }
     }
 };

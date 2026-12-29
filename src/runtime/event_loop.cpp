@@ -87,7 +87,7 @@ int dispatch_callbacks(InvocationState& state, host::Clock::time_point now) {
     if (state.polkit && dispatch_polkit(lua, *state.polkit) < 0) return -1;
     if (state.pinentry && deliver_observer(lua, *state.pinentry) < 0) return -1;
     if (dispatch_utilities(state, now) < 0) return -1;
-    if (state.gui && !state.requests.load(std::memory_order_relaxed)) return dispatch_gui(*state.gui);
+    if (state.gui && !state.requests.load(std::memory_order_relaxed)) return dispatch_gui(*state.gui, state.wait);
     return 0;
 }
 
@@ -114,7 +114,7 @@ void Invocation::close() noexcept {
     auto& state = *state_;
     if (state.closing) return;
     state.closing = true;
-    wake(state);
+    signal_event(state.wake_fd);
     state.reload.reset();
     if (state.clock_fd >= 0) ::close(std::exchange(state.clock_fd, -1));
     state.timezone_watch.stop();
@@ -125,14 +125,14 @@ void Invocation::close() noexcept {
     for (auto& process : state.processes) if (process) {
         try { (void)process->child->cancel(); } catch (...) {}
     }
-    for (auto& watch : state.watches) if (watch) watch->watch.stop();
+    if (state.watches.fd >= 0) ::close(std::exchange(state.watches.fd, -1));
     for (auto& binding : state.mime_jobs) if (binding) close_mime(state.lua, *binding);
     for (auto& binding : state.operations) if (binding) binding->close(state.lua);
     if (state.gui) begin_gui_shutdown(*state.gui);
     for (;;) {
         bool drained = !state.gui || advance_gui_shutdown(*state.gui);
         for (auto& binding : state.operations) if (binding) {
-            if (binding->job.join_if_finished()) binding.reset();
+            if (binding->job->join_if_finished()) binding.reset();
             else drained = false;
         }
         for (auto& binding : state.mime_jobs) if (binding) drained &= binding->job.done();
@@ -151,10 +151,7 @@ void Invocation::close() noexcept {
             state.exit_code = 1;
             break;
         }
-        if (fds[0].revents) {
-            std::uint64_t value;
-            while (read(state.wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
-        }
+        if (fds[0].revents) clear_event(state.wake_fd);
         for (auto& binding : state.processes) if (binding && binding->child->running()) {
             for (std::size_t i = 0; i < binding->wait.fds.size(); ++i)
                 binding->wait.fds[i].revents = fds[binding->offset + i].revents;
@@ -170,7 +167,7 @@ void Invocation::close() noexcept {
     state.workspaces.clear();
     state.polkit.reset();
     state.buses.clear();
-    state.timers.clear(); state.processes.clear(); state.watches.clear();
+    state.timers.clear(); state.processes.clear(); state.watches.slots.clear();
     state.desktop.reset();
     state.settings.reset();
     state.shortcuts.reset();
@@ -240,10 +237,9 @@ void Invocation::prepare_wait() {
         if (process->child->running()) append_wait(*process, *process->child);
         if (process->pending()) wait.include_deadline(WaitSet::Clock::time_point::min());
     }
-    for (const auto& watch : state.watches) if (watch) {
-        if (watch->watch.running()) watch->offset = wait.append(watch->watch.prepare_wait());
-        if (watch->pending.changed) wait.include_deadline(WaitSet::Clock::time_point::min());
-    }
+    if (state.watches.fd >= 0) state.watches.offset = wait.append({state.watches.fd, POLLIN, 0});
+    for (const auto& watch : state.watches.slots)
+        if (watch && watch->pending.changed) wait.include_deadline(WaitSet::Clock::time_point::min());
     if (state.clock_fd >= 0) state.clock_offset = wait.append({state.clock_fd, POLLIN, 0});
     if (state.timezone_watch.running()) state.timezone_offset = wait.append(state.timezone_watch.prepare_wait());
     if (state.clock_pending) wait.include_deadline(WaitSet::Clock::time_point::min());
@@ -252,7 +248,7 @@ void Invocation::prepare_wait() {
         wait.include_deadline(reload->deadline);
     }
     for (const auto& binding : state.operations)
-        if (binding && binding->job.ready_or_arm()) wait.include_deadline(WaitSet::Clock::time_point::min());
+        if (binding && binding->job->ready_or_arm()) wait.include_deadline(WaitSet::Clock::time_point::min());
     for (const auto& binding : state.mime_jobs)
         if (binding && binding->job.done()) wait.include_deadline(WaitSet::Clock::time_point::min());
     if (state.gui) prepare_gui(*state.gui, wait);
@@ -262,10 +258,7 @@ void Invocation::dispatch() {
     auto& state = *state_;
     const auto& ready = state.wait;
     if (state.gui) read_gui(*state.gui, ready);
-    if (ready.fds[0].revents) {
-        std::uint64_t wake;
-        while (::read(state.wake_fd, &wake, sizeof(wake)) < 0 && errno == EINTR) {}
-    }
+    if (ready.fds[0].revents) clear_event(state.wake_fd);
     if (state.signals && ready.fds[1].revents) {
         if (const int error = read_signals(state))
             throw std::system_error(error, std::generic_category(), "read runtime signals");
@@ -299,12 +292,7 @@ void Invocation::dispatch() {
             process->exit_pending |= process->child->dispatch(process->wait, process->on_output >= 0 ? &process->chunks : nullptr);
             process->drain_pending |= queued && !process->child->queued();
         }
-    for (auto& watch : state.watches) {
-        if (watch && watch->watch.running() && ready.fds[watch->offset].revents) {
-            const auto update = watch->watch.dispatch();
-            watch->pending.changed |= update.changed; watch->pending.overflow |= update.overflow; watch->pending.invalidated |= update.invalidated;
-        }
-    }
+    if (state.watches.fd >= 0 && ready.fds[state.watches.offset].revents) state.watches.read();
     if (state.clock_fd >= 0 && ready.fds[state.clock_offset].revents) read_clock_change(state);
     if (state.timezone_watch.running() && ready.fds[state.timezone_offset].revents) {
         const auto update = state.timezone_watch.dispatch();

@@ -64,7 +64,7 @@ struct Video {
         video_check(avformat_alloc_output_context2(&format, nullptr, "matroska", nullptr));
         if (image) open_video(*image, fps);
         if (!sources[0].empty() || !sources[1].empty()) {
-            mix.emplace(output.job.started).connect(sources);
+            mix.emplace(output.job.started).connect(sources, output.job.cancelled);
             audio = avformat_new_stream(format, nullptr);
             if (!audio) throw std::bad_alloc();
             audio->time_base = {1, AudioMix::rate};
@@ -159,7 +159,10 @@ void hyprworks_record(MediaJob& job, int fps, const std::array<std::string, 2>& 
             if (video.audio) job.changed.wait_for(lock, std::chrono::milliseconds(10), ready);
             else job.changed.wait(lock, ready);
             if (job.cancelled) throw std::runtime_error("recording cancelled");
-            if (!job.queue.empty()) { frame = std::move(job.queue.front()); job.queue.pop_front(); }
+            if (!job.queue.empty()) {
+                frame = std::move(job.queue.front());
+                job.queue.erase(job.queue.begin());
+            }
             last = job.finishing && job.queue.empty();
             if (last) finish_timestamp = job.finish_timestamp;
         }

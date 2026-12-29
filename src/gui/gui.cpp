@@ -12,7 +12,6 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
-#include <unistd.h>
 
 namespace hyprworks::lua {
 
@@ -56,7 +55,7 @@ const wl_output_listener output_listener{
             for (const auto& surface : output.gui->surfaces) {
                 if (!surface || !surface->layer) continue;
                 if (surface->output == output.id || std::ranges::contains(surface->outputs, output.id))
-                    surface->refresh_scale = true;
+                    surface->commit_pending = true;
             }
         });
     },
@@ -262,10 +261,7 @@ bool synchronize(Gui& gui) {
             gui.read_prepared = false;
             if (result < 0 && errno != EINTR) throw std::runtime_error("poll Wayland initialization failed");
             if (fds[0].revents & POLLNVAL) throw std::runtime_error("Wayland initialization descriptor closed");
-            if (fds[1].revents) {
-                std::uint64_t value;
-                while (read(gui.owner.wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
-            }
+            if (fds[1].revents) clear_event(gui.owner.wake_fd);
             check_display(gui);
         }
     } catch (...) {
@@ -320,7 +316,7 @@ int on_outputs(lua_State* lua) {
 
 }
 
-Gui::Gui(RuntimeContext& state) : owner(state), displays(std::make_unique<Displays>(*this)) {}
+Gui::Gui(RuntimeContext& state) : owner(state), displays(std::make_unique<Displays>(*this)), images(state.wake_fd) {}
 
 bool start_gui(RuntimeContext& state) {
     state.gui = std::make_unique<Gui>(state);
@@ -441,7 +437,7 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
             wait.include_deadline(Clock::time_point::min());
         if (surface->closed || surface->close_pending || (surface->configured && surface->configure_pending) || surface->grab_pending ||
             (surface->mapped && surface->popup_reposition_pending) ||
-            ((surface->dirty || surface->refresh_scale || surface->on_frame >= 0) && surface->frame_ready()))
+            ((surface->dirty || surface->commit_pending || surface->on_frame >= 0) && surface->frame_ready()))
             wait.include_deadline(Clock::time_point::min());
     }
     if (gui.windows) prepare_windows(*gui.windows, wait);
@@ -481,7 +477,7 @@ void read_gui(Gui& gui, const WaitSet& wait) {
     if (gui.session_lock && !gui.session_lock->closed) read_session_lock(*gui.session_lock, wait);
 }
 
-int dispatch_gui(Gui& gui) {
+int dispatch_gui(Gui& gui, const WaitSet& wait) {
     auto& state = gui.owner;
     check_display(gui);
     if (gui.session_lock && !gui.session_lock->closed && dispatch_session_lock(*gui.session_lock) < 0) return -1;
@@ -512,7 +508,7 @@ int dispatch_gui(Gui& gui) {
         call_no_args(state.lua, gui.on_outputs) < 0) return -1;
     if (dispatch_input(gui) < 0) return -1;
     if (dispatch_clipboard(gui) < 0) return -1;
-    if (gui.accessibility && gui.accessibility->dispatch() < 0) return -1;
+    if (gui.accessibility && gui.accessibility->dispatch(wait) < 0) return -1;
     for (auto& surface : gui.surfaces)
         if (surface && surface->close_pending && dispatch_close(*surface) < 0) return -1;
     for (auto& surface : gui.surfaces) {
@@ -539,7 +535,7 @@ int dispatch_gui(Gui& gui) {
                 }
             }
             if (element.image_notified) continue;
-            if (can_submit) can_submit = gui.images.submit(element.image, state.wake_fd);
+            if (can_submit) can_submit = gui.images.submit(element.image);
             if (!element.image->ready()) {
                 surface->images_pending = true;
                 continue;
@@ -549,17 +545,17 @@ int dispatch_gui(Gui& gui) {
         }
     }
     for (auto& surface : gui.surfaces)
-        if (surface && !surface->closed && dispatch_scroll(*surface) < 0) return -1;
-    gui.focus_pending = false;
-    for (auto& surface : gui.surfaces) {
-        if (!surface || surface->closed || surface->close_pending) continue;
-        const auto current = surface_focus(*surface);
-        if (current != std::exchange(surface->reported_focus, current) &&
-            notify_surface(*surface, surface->on_focus_change) < 0) return -1;
+        if (surface && !surface->scroll_elements.empty() && dispatch_scroll(*surface) < 0) return -1;
+    if (std::exchange(gui.focus_pending, false)) {
+        for (auto& surface : gui.surfaces) {
+            if (!surface || surface->closed || surface->close_pending) continue;
+            const auto current = surface_focus(*surface);
+            if (current != std::exchange(surface->reported_focus, current) &&
+                notify_surface(*surface, surface->on_focus_change) < 0) return -1;
+        }
     }
     for (auto& seat : gui.seats) update_ime(*seat);
     for (auto& surface : gui.surfaces) if (surface && surface->closed) retire_surface(surface);
-    std::erase_if(gui.buffers, [&](const auto& buffer) { return !buffer->busy && !find_surface(gui, buffer->surface); });
     for (auto& surface : gui.surfaces)
         if (surface && !state.requests.load(std::memory_order_relaxed)) render(*surface);
     for (auto& surface : gui.surfaces)

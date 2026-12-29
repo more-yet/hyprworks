@@ -6,12 +6,12 @@ namespace hyprworks::lua {
 
 void Invocation::request_quit() noexcept {
     state_->requests.fetch_or(SignalSource::quit, std::memory_order_release);
-    wake(*state_);
+    signal_event(state_->wake_fd);
 }
 
 void Invocation::request_reload() noexcept {
     state_->requests.fetch_or(SignalSource::reload, std::memory_order_release);
-    wake(*state_);
+    signal_event(state_->wake_fd);
 }
 
 int read_signals(RuntimeContext& state) noexcept {
@@ -29,13 +29,6 @@ int read_signals(RuntimeContext& state) noexcept {
     auto pending = state.signals->pending.exchange(0, std::memory_order_relaxed);
     state.requests.fetch_or(pending, std::memory_order_release);
     return 0;
-}
-
-void wake(RuntimeContext& state) noexcept {
-    const int saved_errno = errno;
-    const std::uint64_t value = 1;
-    while (::write(state.wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
-    errno = saved_errno;
 }
 
 }

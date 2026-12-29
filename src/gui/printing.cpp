@@ -1,4 +1,5 @@
 #include "printing.hpp"
+#include "../native/eventfd.hpp"
 #include "../native/printing.hpp"
 #include <hyprworks/host.hpp>
 #include <algorithm>
@@ -56,8 +57,7 @@ PrintJob::PrintJob(std::uint64_t token, int wake, Options options) : token(token
             error = failure.what();
         }
         done.store(true, std::memory_order_release);
-        const std::uint64_t one = 1;
-        while (write(wake, &one, sizeof(one)) < 0 && errno == EINTR) {}
+        signal_event(wake);
     });
 }
 

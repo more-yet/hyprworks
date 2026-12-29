@@ -1,4 +1,5 @@
 #include "screenshots.hpp"
+#include "../native/eventfd.hpp"
 #include <hyprworks/host.hpp>
 #include <glib.h>
 #include <algorithm>
@@ -91,8 +92,7 @@ ScreenshotStore::Job::Job(std::uint64_t token, std::uint64_t bytes, std::string 
             writer.commit(true);
         } catch (const std::exception& failure) { error = failure.what(); }
         done.store(true, std::memory_order_release);
-        const std::uint64_t one = 1;
-        while (write(wake, &one, sizeof(one)) < 0 && errno == EINTR) {}
+        signal_event(wake);
     }); } catch (...) { unlink(this->path.c_str()); throw; }
 }
 

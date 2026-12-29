@@ -675,8 +675,7 @@ std::shared_ptr<PortalAccount> PortalAccount::start(int wake) {
             }
         } catch (...) { job->failed = true; }
         job->done.store(true, std::memory_order_release);
-        const std::uint64_t one = 1;
-        while (write(job->wake_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+        signal_event(job->wake_fd);
     }).detach();
     return job;
 }

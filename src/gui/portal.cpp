@@ -242,6 +242,7 @@ void Portal::stop() {
     ++handle->generation;
     unref(gui.owner.lua, handle->on_change); unref(gui.owner.lua, handle->handle);
     while (!sessions.empty()) close_session(0, 1);
+    pipewire.reset();
     while (!dialogs.empty()) (void)close_dialog(0, 1);
     while (!inhibitors.empty()) close_inhibitor(0);
     for (auto& item : emails) close_email(*item);
@@ -316,6 +317,11 @@ void Portal::refresh_sources() {
         require(bus.set_property(path, remote_desktop, "AvailableDeviceTypes", number(devices)));
         available_devices = devices;
     }
+    const bool outputs = gui.capture_manager && gui.output_capture_manager;
+    const bool windows = gui.capture_manager && gui.windows->capture_sources;
+    const auto available = (outputs ? 1U : 0U) | (windows ? 2U : 0U);
+    if (available == types && !gui.outputs_pending && !gui.windows->change_pending && !gui.windows->targets_changed) return;
+    gui.windows->targets_changed = false;
     std::vector<PortalSource> next;
     std::size_t text_bytes = 0;
     const auto add = [&](PortalSource source) {
@@ -324,16 +330,13 @@ void Portal::refresh_sources() {
         text_bytes += bytes;
         next.push_back(std::move(source));
     };
-    std::uint32_t available = 0;
-    if (gui.capture_manager && gui.output_capture_manager) {
-        available |= 1;
+    if (outputs) {
         for (const auto& output : gui.outputs) if (output->ready)
             add({"output:" + std::to_string(output->id), output->state.description.empty() ? output->state.name : output->state.description,
                 {}, {}, 1, output->id, output->state.x, output->state.y, output->state.width, output->state.height});
     }
-    if (gui.capture_manager && gui.windows->capture_sources) {
-        available |= 2;
-        if (gui.windows->records) for (const auto& window : *gui.windows->records) {
+    if (windows && gui.windows->records) {
+        for (const auto& window : *gui.windows->records) {
             if (next.size() == 512) break;
             if (!window.mapped) continue;
             if (std::ranges::none_of(gui.windows->targets, [&](const auto& target) { return target->id == window.capture_id; })) continue;
@@ -896,7 +899,7 @@ void Portal::shortcuts_method(const dbus::Event& event) {
     if (!request_path.starts_with("/org/freedesktop/portal/desktop/request/"))
         throw std::runtime_error("invalid portal request identity");
     auto parent = dialog_text(args[3], bytes, 4096);
-    require(shortcuts->connection.attach(gui.display, session.app, shortcuts->bindings, [&state = gui.owner]() noexcept { wake(state); }));
+    require(shortcuts->connection.attach(gui.display, session.app, shortcuts->bindings, [fd = gui.owner.wake_fd]() noexcept { signal_event(fd); }));
     require(bus.export_interface(request_path, request_interface, {{"Close", "", ""}}, {}, {}));
     session.request_path = request_path; session.parent = std::move(parent); session.request = event.id;
     session.shortcuts = std::move(shortcuts); session.phase = PortalSession::Phase::starting;
@@ -1031,7 +1034,7 @@ void prepare_portal(Portal& portal, WaitSet& wait) {
     portal.login_wait = portal.login.prepare_wait();
     portal.login_offset = wait.append(portal.login_wait.fd);
     wait.include_deadline(portal.login_wait.deadline);
-    if (portal.pipewire) wait.append({pw_loop_get_fd(portal.pipewire->loop), POLLIN, 0});
+    bool has_streams = false;
     for (auto& session : portal.sessions) {
         if (session.clipboard) session.clipboard->prepare(wait);
         if (session.remote) session.remote->prepare(wait);
@@ -1039,9 +1042,12 @@ void prepare_portal(Portal& portal, WaitSet& wait) {
             session.shortcuts->wait = session.shortcuts->connection.prepare_wait();
             wait.include_deadline(session.shortcuts->wait.deadline);
         }
+        has_streams |= !session.streams.empty();
         for (const auto& stream : session.streams) wait.include_deadline(stream->next_process);
     }
-    if (portal.changed) wait.include_deadline(Clock::time_point::min());
+    if (has_streams) wait.append({pw_loop_get_fd(portal.pipewire->loop), POLLIN, 0});
+    else portal.pipewire.reset();
+    if (portal.changed || portal.gui.windows->targets_changed) wait.include_deadline(Clock::time_point::min());
 }
 
 void read_portal(Portal& portal, const WaitSet& wait) {
@@ -1102,7 +1108,7 @@ void read_portal(Portal& portal, const WaitSet& wait) {
     if (portal.bus.status().phase == dbus::Phase::failed) throw std::runtime_error(portal.bus.status().error);
     if (portal.pipewire && pw_loop_iterate(portal.pipewire->loop, 0) < 0) portal.pipewire->failed = true;
     portal.refresh_sources();
-    portal.refresh_zones();
+    if (portal.gui.outputs_pending || portal.zones.empty()) portal.refresh_zones();
     for (std::size_t i = portal.sessions.size(); i-- > 0;) {
         auto& session = portal.sessions[i];
         if (!session.shortcuts) continue;

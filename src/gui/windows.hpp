@@ -93,7 +93,7 @@ struct WindowCatalog {
     std::uint64_t generation = 0, revision = 0, invalidation = 0, queried_invalidation = 0;
     bool closed = false, registered = false;
     bool event_connecting = false, events_drained = false, subscribed = false, marking = false;
-    bool change_pending = false, status_pending = false;
+    bool change_pending = false, status_pending = false, targets_changed = false;
     std::optional<std::chrono::steady_clock::time_point> refresh_at;
     unsigned marker_attempts = 0;
     std::size_t wait_offset = 0, event_offset = 0;

@@ -15,7 +15,7 @@ int run_operation(lua_State* lua, int callback, Operation::Work work) {
     const int result = open_active(lua, *slot, binding, operation_type, &binding->callback, callback);
     if (result < 0) return result;
     try {
-        binding->job.start(std::move(work));
+        binding->job->start(std::move(work));
     } catch (...) {
         binding->close(lua);
         slot->reset();
@@ -28,7 +28,7 @@ void OperationBinding::close(lua_State* lua) {
     if (closed) return;
     closed = true;
     ++generation;
-    job.cancel();
+    if (job) job->cancel();
     unref(lua, callback);
     unref(lua, handle);
 }
@@ -74,19 +74,21 @@ int dispatch_operations(InvocationState& state) {
                 return 1;
             });
         };
-        const int status = std::visit([&](const auto& batch) {
+        const int count = std::visit([&](const auto& batch) {
             for (const auto& event : batch) {
                 if (binding->closed || state.requests.load()) break;
                 if (deliver(event) < 0) return -1;
             }
-            if (batch.size() == Operation::batch_size || state.requests.load()) return 0;
-            auto result = binding->job.join_if_finished();
-            if (!result) return 0;
-            slot.reset();
-            const int delivered = deliver(*result);
-            binding->close(state.lua);
-            return delivered;
-        }, binding->job.take());
+            return static_cast<int>(batch.size());
+        }, binding->job->take());
+        if (count < 0) return -1;
+        if (count == Operation::batch_size || state.requests.load()) continue;
+        auto result = binding->job->join_if_finished();
+        if (!result) continue;
+        binding->job.reset();
+        slot.reset();
+        const int status = deliver(*result);
+        binding->close(state.lua);
         if (status < 0) return -1;
     }
     return 0;

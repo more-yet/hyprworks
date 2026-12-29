@@ -1,4 +1,5 @@
 #include <hyprworks/desktop.hpp>
+#include "eventfd.hpp"
 #include <gio/gio.h>
 #include <array>
 #include <cassert>
@@ -20,7 +21,7 @@ void detect(ContentType& result) {
     if (fstat(fd, &info) < 0) throw std::system_error(errno, std::generic_category(), "stat MIME source");
     if (S_ISDIR(info.st_mode)) { result.mime = "inode/directory"; return; }
     if (!S_ISREG(info.st_mode)) throw std::runtime_error("MIME source must be a regular file or directory");
-    std::array<guchar, 16384> prefix{};
+    std::array<guchar, 16384> prefix;
     std::size_t used = 0;
     for (unsigned attempt = 0; used < prefix.size() && attempt < 16; ++attempt) {
         const auto count = pread(fd, prefix.data() + used, prefix.size() - used, static_cast<off_t>(used));
@@ -28,6 +29,7 @@ void detect(ContentType& result) {
         if (count < 0) throw std::system_error(errno, std::generic_category(), "read MIME source");
         if (!count) break;
         used += static_cast<std::size_t>(count);
+        if (static_cast<off_t>(used) == info.st_size) break;
     }
     gboolean uncertain = false;
     const std::unique_ptr<char, decltype(&g_free)> type(
@@ -54,8 +56,7 @@ MimeJob::MimeJob(std::span<const std::string_view> paths, int wake) {
             catch (const std::exception& error) { result.error = error.what(); }
         }
         done_.store(true, std::memory_order_release);
-        const std::uint64_t one = 1;
-        while (write(wake, &one, sizeof(one)) < 0 && errno == EINTR) {}
+        signal_event(wake);
     });
 }
 

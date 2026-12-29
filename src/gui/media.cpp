@@ -71,13 +71,15 @@ int image_load(lua_State* lua) {
         image->pixels = static_cast<int>(integer_field(lua, 2, "pixels", 0, 0, 4096));
         if (!text_field(lua, 2, "path", image->path, 4096)) {
             field(lua, 2, "data");
-            image->set_data(check_view(lua, -1));
+            const auto data = check_view(lua, -1);
+            collect_images(lua, gui.images, data.size());
+            image->set_data(data);
         }
         return 0;
     }, 0, 0, 1) < 0) return -1;
     auto binding = std::make_shared<ImageLoadBinding>(gui, image);
     auto& slot = vacant_slot(gui.image_loads);
-    if (!gui.images.submit(image, gui.owner.wake_fd))
+    if (!gui.images.submit(image))
         throw std::runtime_error("image decode queue is full");
     return open_active(lua, slot, binding, load_type, &binding->callback);
 }
@@ -295,6 +297,7 @@ MediaJob::MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_p
     std::array<std::string, 2> sources)
     : kind(kind), path(std::move(path)), started(Clock::now()) {
     assert(kind == Kind::recording || kind == Kind::copied_png || image);
+    if (kind == Kind::recording && fps) queue.reserve(2);
     Frame initial;
     if (image) {
         initial.pixels = cairo_image_surface_get_data(image->surface);
@@ -325,12 +328,10 @@ MediaJob::MediaJob(Kind kind, std::string path, int wake, int fps, std::shared_p
         } catch (const std::exception& failure) { if (error.empty()) error = failure.what(); }
         {
             std::lock_guard lock(mutex);
-            queue.clear();
+            std::vector<Frame>{}.swap(queue);
             done.store(true, std::memory_order_release);
         }
-        const std::uint64_t one = 1;
-        ssize_t written;
-        do { written = write(wake, &one, sizeof(one)); } while (written < 0 && errno == EINTR);
+        signal_event(wake);
     });
 }
 MediaJob::~MediaJob() { cancel(); if (thread.joinable()) thread.join(); }
@@ -366,6 +367,7 @@ void MediaFileBinding::close() {
 }
 
 void prepare_media(Gui& gui, WaitSet& wait) {
+    if (gui.images.collection_request) wait.include_deadline(Clock::time_point::min());
     for (const auto& binding : gui.image_loads)
         if (binding && binding->image->ready()) wait.include_deadline(Clock::time_point::min());
     for (const auto& binding : gui.media) if (binding) {
@@ -415,7 +417,6 @@ int dispatch_media(Gui& gui) {
         if (!binding || !binding->image->ready()) continue;
         const auto image = binding->image;
         slot.reset();
-        if (image->surface) collect_images(gui.owner.lua, gui.images, image->bytes + Images::input_limit);
         if (dispatch_callback(gui.owner.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
             lua_createtable(lua, 0, 5);
             lua_pushboolean(lua, image->surface != nullptr); lua_setfield(lua, -2, "success");
@@ -428,6 +429,12 @@ int dispatch_media(Gui& gui) {
             return 1;
         }) < 0) return -1;
         binding->close();
+    }
+    if (const auto bytes = gui.images.collection_request.load()) {
+        collect_images(gui.owner.lua, gui.images, bytes);
+        std::lock_guard lock(gui.images.mutex);
+        gui.images.collection_request = 0;
+        gui.images.changed.notify_one();
     }
     return 0;
 }
