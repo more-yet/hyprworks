@@ -147,14 +147,6 @@ int menu_on_activation(lua_State* lua) {
     return 0;
 }
 
-int tray_refresh(lua_State* lua) {
-    return operation_result(lua, tray_handle(lua).connection.refresh());
-}
-
-int menu_refresh(lua_State* lua) {
-    return operation_result(lua, menu_handle(lua).connection.refresh());
-}
-
 int tray_restart(lua_State* lua) {
     auto& binding = tray_handle(lua, true);
     return operation_result(lua, restart_observer(binding, binding.own_watcher));
@@ -256,14 +248,14 @@ void register_tray(lua_State* lua) {
         {"snapshot", guarded<tray_snapshot>}, {"status", guarded<tray_status>},
         {"on_status", guarded<observe_status<tray_handle>>}, {"on_change", guarded<observe_change<tray_handle>>},
         {"on_result", guarded<observe_result<tray_handle>>},
-        {"refresh", guarded<tray_refresh>}, {"restart", guarded<tray_restart>}, {"close", guarded<tray_close>},
+        {"refresh", guarded<refresh_observer<tray_handle>>}, {"restart", guarded<tray_restart>}, {"close", guarded<tray_close>},
         {"action", guarded<tray_action>}, {"scroll", guarded<tray_scroll>}, {nullptr, nullptr}
     };
     const luaL_Reg menu_methods[] = {
         {"snapshot", guarded<menu_snapshot>}, {"status", guarded<menu_status>},
         {"on_status", guarded<observe_status<menu_handle>>}, {"on_change", guarded<observe_change<menu_handle>>},
         {"on_result", guarded<observe_result<menu_handle>>},
-        {"on_activation", guarded<menu_on_activation>}, {"refresh", guarded<menu_refresh>},
+        {"on_activation", guarded<menu_on_activation>}, {"refresh", guarded<refresh_observer<menu_handle>>},
         {"restart", operation_call<menu_restart>}, {"close", guarded<menu_close>},
         {"about_to_show", guarded<menu_about_to_show>}, {"event", guarded<menu_event>}, {nullptr, nullptr}
     };

@@ -148,7 +148,6 @@ int close(lua_State* lua) {
 int restart(lua_State* lua) {
     return restart_queued_observer(lua, handle(lua, true), "connectivity results await delivery");
 }
-int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 int agent(lua_State* lua) {
     static const char* services[] = {"network", "bluetooth", nullptr};
     const auto service = static_cast<Service>(check_option(lua, 2, services));
@@ -285,7 +284,7 @@ void register_connectivity(lua_State* lua) {
         {"snapshot", guarded<snapshot>}, {"status", guarded<queued_status<handle>>},
         {"on_change", guarded<observe_change<handle>>}, {"on_status", guarded<observe_status<handle>>},
         {"on_result", guarded<observe_result<handle>>},
-        {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
+        {"refresh", guarded<refresh_observer<handle>>}, {"restart", guarded<restart>}, {"close", guarded<close>},
         {"agent", guarded<agent>}, {"respond", guarded<respond>}, {"cancel", guarded<cancel>},
         {"request_settings", guarded<request_settings>},
         {"set_networking", guarded<set_enabled<&Connection::set_networking>>},

@@ -34,7 +34,6 @@ int close(lua_State* lua) {
 int restart(lua_State* lua) {
     return restart_queued_observer(lua, handle(lua, true), "power profiles results await delivery");
 }
-int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 int set_profile(lua_State* lua) {
     const auto value = check_view(lua, 2);
     auto& binding = handle(lua);
@@ -54,7 +53,7 @@ void register_power_profiles(lua_State* lua) {
         {"snapshot", guarded<snapshot>}, {"status", guarded<queued_status<handle>>},
         {"on_change", guarded<observe_change<handle>>}, {"on_status", guarded<observe_status<handle>>},
         {"on_result", guarded<observe_result<handle>>},
-        {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
+        {"refresh", guarded<refresh_observer<handle>>}, {"restart", guarded<restart>}, {"close", guarded<close>},
         {"set_profile", guarded<set_profile>}, {"cancel", guarded<cancel>}, {nullptr, nullptr},
     };
     userdata_methods(lua, methods);

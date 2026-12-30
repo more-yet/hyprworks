@@ -72,7 +72,7 @@ public:
     std::vector<Result> stop() noexcept;
     const dbus::Status& status() const noexcept;
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
-    void refresh();
+    std::expected<void, std::string> refresh();
     WaitSet prepare_wait();
     Update dispatch(const WaitSet& ready);
     std::expected<std::uint64_t, std::string> mount(std::uint64_t block, const MountOptions& options = {});

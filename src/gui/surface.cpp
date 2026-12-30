@@ -25,11 +25,15 @@ SurfaceFocus surface_focus(const Surface& surface) {
     if (surface.closed || surface.close_pending) return result;
     auto& gui = *surface.gui;
     for (const auto& seat : gui.seats) {
-        result.focused |= seat->keyboard_surface == surface.id;
-        result.within |= seat->keyboard_surface == surface.id ||
-            std::ranges::find(seat->keyboard_tree, surface.id) != seat->keyboard_tree.end();
+        result.focused |= seat->keyboard_surface() == surface.id;
+        result.within |= std::ranges::contains(seat->keyboard_tree, surface.id);
     }
     return result;
+}
+
+static void reset_composition(Surface& surface) {
+    for (auto& seat : surface.gui->seats)
+        if (seat->keyboard_surface() == surface.id && seat->compose) xkb_compose_state_reset(seat->compose);
 }
 
 void focus(Surface& surface, int index) {
@@ -46,8 +50,7 @@ void focus(Surface& surface, int index) {
     }
     surface.focused = index;
     if (index >= 0) ++surface.elements[static_cast<std::size_t>(index)].edit_revision;
-    for (auto& seat : surface.gui->seats)
-        if (seat->keyboard_surface == surface.id && seat->compose) xkb_compose_state_reset(seat->compose);
+    reset_composition(surface);
     invalidate_element(surface, index);
 }
 
@@ -73,12 +76,7 @@ xdg_positioner* popup_positioner(const Surface& parent, const PopupPlacement& pl
 
 Surface& root_surface(Surface& surface) {
     auto* root = &surface;
-    while (root->parent) {
-        const auto parent = std::ranges::find_if(surface.gui->surfaces,
-            [&](const auto& candidate) { return candidate && candidate->id == root->parent; });
-        assert(parent != surface.gui->surfaces.end());
-        root = parent->get();
-    }
+    while (root->parent) root = root->parent;
     return *root;
 }
 
@@ -99,9 +97,10 @@ ActivationRequest::~ActivationRequest() {
 }
 
 Surface::~Surface() {
-    if (native && parent) {
+    if (parent) {
+        parent->child = nullptr;
         auto& root = root_surface(*this);
-        if (root.grab) {
+        if (native && root.grab) {
             hyprland_focus_grab_v1_remove_surface(root.grab, native);
             hyprland_focus_grab_v1_commit(root.grab);
         }
@@ -127,8 +126,10 @@ Surface::~Surface() {
 
 void retire_surface(std::unique_ptr<Surface>& slot) {
     if (slot->grab) hyprland_focus_grab_v1_destroy(std::exchange(slot->grab, nullptr));
-    for (auto& child : slot->gui->surfaces)
-        if (child && child->parent == slot->id) retire_surface(child);
+    if (slot->child) {
+        auto child = std::ranges::find(slot->gui->surfaces, slot->child, &std::unique_ptr<Surface>::get);
+        retire_surface(*child);
+    }
     std::erase_if(slot->gui->buffers, [&](const auto& buffer) { return !buffer->busy && buffer->surface == slot->id; });
     slot.reset();
 }
@@ -144,8 +145,7 @@ void close_surface(Surface& surface) {
     surface.gui->focus_pending = true;
     if (surface.grab) hyprland_focus_grab_v1_destroy(std::exchange(surface.grab, nullptr));
     surface.grab_pending = false;
-    for (auto& child : surface.gui->surfaces)
-        if (child && child->parent == surface.id) close_surface(*child);
+    if (surface.child) close_surface(*surface.child);
 }
 
 void cancel_surface_input(Surface& surface, bool descendants) {
@@ -157,29 +157,31 @@ void cancel_surface_input(Surface& surface, bool descendants) {
         element.preedit.clear(); ++element.edit_revision;
         invalidate_element(surface, static_cast<int>(&element - surface.elements.data()), composing ? shaping_changed : paint_changed);
     }
-    for (auto& seat : surface.gui->seats) if (seat->keyboard_surface == surface.id) {
+    for (auto& seat : surface.gui->seats) if (seat->keyboard_surface() == surface.id) {
         seat->repeat_at.reset();
         if (seat->compose) xkb_compose_state_reset(seat->compose);
     }
-    if (descendants) for (auto& child : surface.gui->surfaces)
-        if (child && child->parent == surface.id && !child->closed) cancel_surface_input(*child, true);
+    if (descendants && surface.child && !surface.child->closed) cancel_surface_input(*surface.child, true);
 }
 
-int dispatch_close(Surface& surface) {
-    if (surface.closed) return 0;
-    auto& gui = *surface.gui;
-    for (auto& child : gui.surfaces)
-        if (child && child->parent == surface.id && child->close_pending && dispatch_close(*child) < 0) return -1;
+static int dispatch_close(Surface& surface) {
+    if (!surface.close_pending || surface.closed) return 0;
+    if (surface.child && dispatch_close(*surface.child) < 0) return -1;
     if (notify_surface(surface, surface.on_close) < 0) return -1;
     close_surface(surface);
     return 0;
 }
 
+int dispatch_closes(Gui& gui) {
+    for (auto& surface : gui.surfaces)
+        if (surface && dispatch_close(*surface) < 0) return -1;
+    return 0;
+}
+
 void reposition_popup(Surface& surface) {
     if (!surface.popup_reposition_pending || !surface.mapped || surface.closed || surface.close_pending) return;
-    auto* parent = find_surface(*surface.gui, surface.parent);
-    assert(parent && surface.popup);
-    auto* position = popup_positioner(*parent, surface.popup_placement);
+    assert(surface.parent && surface.popup);
+    auto* position = popup_positioner(*surface.parent, surface.popup_placement);
     xdg_popup_reposition(surface.popup, position, 0);
     xdg_positioner_destroy(position);
     surface.popup_reposition_pending = false;
@@ -215,8 +217,7 @@ void request_surface_close(Surface& surface, const char* reason) {
     if (surface.close_pending) return;
     cancel_surface_input(surface);
     surface.close_pending = true;
-    for (auto& child : surface.gui->surfaces)
-        if (child && child->parent == surface.id) request_surface_close(*child, "parent_closed");
+    if (surface.child) request_surface_close(*surface.child, "parent_closed");
 }
 
 namespace {
@@ -224,14 +225,13 @@ namespace {
 void cancel_pointer_input(Surface& surface) {
     surface.pressed = -1;
     auto& gui = *surface.gui;
-    for (auto& event : std::span(gui.events).first(gui.event_count)) {
+    for (auto& event : gui.events) {
         if (event.surface != surface.id) continue;
         if (event.type == Input::Type::motion || event.type == Input::Type::button ||
             event.type == Input::Type::axis || event.type >= Input::Type::drag_enter)
             event.surface = 0;
     }
-    for (auto& child : gui.surfaces)
-        if (child && child->parent == surface.id && !child->closed) cancel_pointer_input(*child);
+    if (surface.child && !surface.child->closed) cancel_pointer_input(*surface.child);
 }
 
 void set_configure(Surface& surface, std::int64_t width, std::int64_t height) {
@@ -253,9 +253,7 @@ void set_configure(Surface& surface, std::int64_t width, std::int64_t height) {
     }
     if (resized) {
         if (surface.frame) wl_callback_destroy(std::exchange(surface.frame, nullptr));
-        for (auto& child : surface.gui->surfaces)
-            if (child && child->parent == surface.id && !child->closed && !child->close_pending)
-                child->popup_reposition_pending = true;
+        if (surface.child) surface.child->popup_reposition_pending = true;
     }
     if (initial && surface.parent) {
         auto& root = root_surface(surface);
@@ -334,7 +332,11 @@ const wp_fractional_scale_v1_listener scale_listener{
         if (!scale || scale > 8 * 120) { surface.gui->error = "unsupported surface scale"; return; }
         if (surface.scale_120 == static_cast<int>(scale)) return;
         surface.scale_120 = static_cast<int>(scale);
-        surface.images_pending = !surface.image_elements.empty();
+        if (!surface.image_elements.empty()) {
+            surface.image_work = Surface::ImageWork::changed;
+            for (auto& element : surface.elements)
+                element.measured_width = element.intrinsic_width = -1;
+        }
         dirty(surface); surface.configure_pending = true;
         if (surface.frame) wl_callback_destroy(std::exchange(surface.frame, nullptr));
     }
@@ -355,11 +357,11 @@ struct ElementPatch {
     std::vector<Property<std::string>> strings;
     std::shared_ptr<Image> image;
     int callback = LUA_NOREF;
-    unsigned specified = 0;
+    std::uint8_t specified = 0;
     explicit ElementPatch(lua_State* state) : lua(state) {}
     ~ElementPatch() { unref(lua, callback); }
 };
-constexpr unsigned text_specified = 1, value_specified = 2, scroll_specified = 4;
+constexpr std::uint8_t text_specified = 1, value_specified = 2, scroll_specified = 4;
 
 void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, Kind kind,
                      bool creating, std::size_t remaining) {
@@ -387,10 +389,10 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
         lua_pop(lua, 1); return true;
     };
     const auto flag = [&](int index, const char* name, bool Element::*member, Damage damage) {
-        if (!present(index, name)) return false;
+        if (!present(index, name)) return;
         luaL_checktype(lua, -1, LUA_TBOOLEAN);
         patch.flags.push_back({member, lua_toboolean(lua, -1) != 0, damage});
-        lua_pop(lua, 1); return true;
+        lua_pop(lua, 1);
     };
     const auto color = [&](const char* name, std::uint32_t Element::*member) {
         if (!present(table, name)) return;
@@ -447,12 +449,11 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
     color("border_color", &Element::border_color);
     color("background", &Element::background);
     flag(table, "enabled", &Element::enabled, paint_changed);
-    const bool control = kind == Kind::button || kind == Kind::input || kind == Kind::toggle || kind == Kind::slider;
-    if (control) {
+    if (is_control(kind)) {
         color("focus_color", &Element::focus_color);
         number("focus_width", &Element::focus_width, 0, 1024, paint_changed);
     }
-    if (kind == Kind::text || (control && kind != Kind::slider)) {
+    if (kind == Kind::text || (is_control(kind) && kind != Kind::slider)) {
         if (string(table, "text", &Element::text, max_text, shaping_changed)) patch.specified |= text_specified;
         if (string(table, "font", &Element::font, 256, shaping_changed)) {
             auto* font = pango_font_description_from_string(patch.strings.back().value.c_str());
@@ -486,12 +487,10 @@ void read_properties(lua_State* lua, int table, ElementPatch& patch, Gui& gui, K
         number("step", &Element::step, 0, 1, unchanged);
         flag(table, "jump", &Element::jump, unchanged);
     }
-    if (kind == Kind::slider || kind == Kind::scroll) {
-        const bool supplied = flag(table, "horizontal", &Element::horizontal, geometry_changed);
-        if (creating && !supplied) luaL_error(lua, "horizontal is required");
-    }
+    if (kind == Kind::slider || kind == Kind::scroll)
+        flag(table, "horizontal", &Element::horizontal, geometry_changed);
     if (kind == Kind::scroll && number("scroll", &Element::scroll, 0, 33554432, placement_changed)) patch.specified |= scroll_specified;
-    if (control || kind == Kind::image || kind == Kind::scroll)
+    if (is_control(kind) || kind == Kind::image || kind == Kind::scroll)
         callback_field(lua, table, kind == Kind::button ? "on_activate" : kind == Kind::image ? "on_loaded" : "on_change", patch.callback);
     if (kind == Kind::image) {
         field(lua, table, "source");
@@ -579,7 +578,11 @@ Damage apply_properties(Element& element, ElementPatch& patch, std::size_t& byte
     if (edit) element.cursor = element.anchor = static_cast<int>(element.text.size());
     if (patch.specified & scroll_specified) element.scroll_origin.reset();
     if (patch.callback >= 0) { unref(patch.lua, element.callback); element.callback = std::exchange(patch.callback, LUA_NOREF); }
-    if (patch.image) { element.image = std::move(patch.image); element.image_notified = false; damage = std::max(damage, geometry_changed); }
+    if (patch.image) {
+        element.image = std::move(patch.image);
+        element.image_notified = false;
+        damage = std::max(damage, element.width >= 0 && element.height >= 0 ? paint_changed : geometry_changed);
+    }
     if (!reshape) return damage;
     if (damage < placement_changed) return shaping_changed;
     element.invalidate_text();
@@ -589,7 +592,7 @@ Damage apply_properties(Element& element, ElementPatch& patch, std::size_t& byte
 struct ParsedTree {
     lua_State* lua;
     std::vector<Element> elements;
-    std::vector<unsigned> specified;
+    std::vector<std::uint8_t> specified;
     ElementPatch patch{lua};
     std::size_t bytes = 0;
     ~ParsedTree() { release_elements(lua, elements); }
@@ -652,6 +655,14 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
     const int delta = static_cast<int>(parsed.elements.size()) - (end - begin);
     const int count = static_cast<int>(old.size()) + delta;
     if (count > 2048) throw std::runtime_error("tree exceeds 2048 elements");
+    std::shared_ptr<Image> last_encoded;
+    for (auto& element : parsed.elements) {
+        auto& image = element.image;
+        if (!image || image->channels || image->encoded.empty()) continue;
+        if (last_encoded && last_encoded->pixels == image->pixels && last_encoded->encoded == image->encoded)
+            image = last_encoded;
+        else last_encoded = image;
+    }
     std::vector<int> remap(old.size(), -1);
     std::size_t bytes = parsed.bytes;
     for (int i = 0; i < static_cast<int>(old.size()); ++i) {
@@ -725,8 +736,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
             if (links.empty()) links.resize(static_cast<std::size_t>(count), {-1, -1});
             ranges.push_back(i);
         }
-        if (element.kind == Kind::scroll || element.kind == Kind::button || element.kind == Kind::toggle ||
-            element.kind == Kind::slider || element.kind == Kind::input)
+        if (element.kind == Kind::scroll || is_control(element.kind))
             for (int parent = next_parent(i); parent >= 0; parent = next_parent(parent))
                 if (next_element(parent).kind == Kind::slider)
                     throw std::runtime_error("slider children must be drawing or layout elements");
@@ -781,29 +791,27 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
     const int next_drag = remap_drag(surface.pressed);
 
     if (next_focus < 0) focus(surface, -1);
-    else if (!same_editor) {
-        for (auto& seat : gui.seats)
-            if (seat->keyboard_surface == surface.id && seat->compose) xkb_compose_state_reset(seat->compose);
-    }
+    else if (!same_editor) reset_composition(surface);
     for (int i = begin; i < end; ++i) {
-        const int mapped = remap[static_cast<std::size_t>(i)];
-        if (mapped < 0) continue;
         auto& previous = old[static_cast<std::size_t>(i)];
+        if (!previous.layout) continue;
+        const int mapped = previous.id.empty() ? i : remap[static_cast<std::size_t>(i)];
+        if (mapped < begin || mapped >= end + delta) continue;
         auto& next = parsed.elements[static_cast<std::size_t>(mapped - begin)];
-        if (previous.layout && next.font == previous.font) {
-            next.layout = std::exchange(previous.layout, nullptr);
-            if (same_text_layout(next, previous)) {
-                next.text_dirty = previous.text_dirty;
-                next.natural_text_width = previous.natural_text_width;
-            }
+        if (next.id != previous.id || next.kind != previous.kind || next.font != previous.font) continue;
+        next.layout = std::exchange(previous.layout, nullptr);
+        if (same_text_layout(next, previous)) {
+            next.text_dirty = previous.text_dirty;
+            next.natural_text_width = previous.natural_text_width;
         }
     }
     release_elements(parsed.lua, {old.begin() + begin, old.begin() + end});
     if (whole_tree) {
+        surface.pending_text.clear();
         old = std::move(parsed.elements);
     } else {
-        std::erase_if(surface.pending_text_heights, [&](int index) { return index >= begin && index < end; });
-        for (int& index : surface.pending_text_heights) if (index >= end) index += delta;
+        std::erase_if(surface.pending_text, [&](int index) { return index >= begin && index < end; });
+        for (int& index : surface.pending_text) if (index >= end) index += delta;
         for (auto& element : parsed.elements) {
             element.parent = element.parent < 0 ? begin - 1 : element.parent + begin;
             element.end += begin;
@@ -826,7 +834,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
     }
     surface.named_elements = std::move(named);
     surface.image_elements = std::move(images);
-    surface.images_pending = !surface.image_elements.empty();
+    surface.image_work = surface.image_elements.empty() ? Surface::ImageWork::idle : Surface::ImageWork::changed;
     surface.scroll_elements = std::move(scrolls);
     surface.range_elements = std::move(ranges);
     for (const int index : surface.range_elements) {
@@ -840,7 +848,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
     const bool activation_target = next_focus >= 0 &&
         (surface.elements[static_cast<std::size_t>(next_focus)].kind == Kind::button ||
          surface.elements[static_cast<std::size_t>(next_focus)].kind == Kind::toggle);
-    for (auto& event : std::span(gui.events).first(gui.event_count)) {
+    for (auto& event : gui.events) {
         if (event.surface != surface.id) continue;
         const bool drag_release = next_drag >= 0 && !event.pressed && event.key == BTN_LEFT &&
             event.seat == surface.press_seat && event.touch == surface.press_touch;
@@ -864,7 +872,6 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
     }
     if (whole_tree) dirty(surface);
     else invalidate_element(surface, begin - 1, geometry_changed);
-    signal_event(gui.owner.wake_fd);
 }
 
 int set_content(lua_State* lua) {
@@ -894,6 +901,40 @@ int find_element(lua_State* lua) {
         push_handle(lua, {surface.id, surface.revision, *found}, element_type); return 1;
     }
     lua_pushnil(lua); lua_pushliteral(lua, "element id not found"); return 2;
+}
+
+int push_element_id(lua_State* lua, const Surface& surface, int index) {
+    const std::string_view id = index < 0 ? std::string_view{} : surface.elements[static_cast<std::size_t>(index)].id;
+    if (id.empty()) lua_pushnil(lua);
+    else lua_pushlstring(lua, id.data(), id.size());
+    return 1;
+}
+
+int focused_id(lua_State* lua) {
+    const auto& surface = live_surface(gui_state(lua), handle(lua, 1, surface_type));
+    return push_element_id(lua, surface, surface.focused);
+}
+
+std::pair<double, double> coordinates(lua_State* lua) {
+    const double x = check_number(lua, 2), y = check_number(lua, 3);
+    if (!std::isfinite(x) || !std::isfinite(y)) luaL_error(lua, "coordinates must be finite");
+    return {x, y};
+}
+
+int hit_id(lua_State* lua) {
+    auto& surface = live_surface(gui_state(lua), handle(lua, 1, surface_type));
+    const auto [x, y] = coordinates(lua);
+    layout(surface);
+    return push_element_id(lua, surface, control_at(surface, x, y));
+}
+
+int element_contains(lua_State* lua) {
+    const auto identity = handle(lua, 1, element_type);
+    auto& surface = live_surface(gui_state(lua), identity);
+    const auto [x, y] = coordinates(lua);
+    layout(surface);
+    lua_pushboolean(lua, surface.elements[static_cast<std::size_t>(identity.element)].clip.contains(x, y));
+    return 1;
 }
 
 int replace_children(lua_State* lua) {
@@ -942,6 +983,7 @@ int set_element(lua_State* lua) {
     auto& live = live_surface(gui, identity);
     auto& element = live.elements[static_cast<std::size_t>(identity.element)];
     const bool horizontal = element.horizontal;
+    const bool new_image = bool(patch.image);
     const auto damage = apply_properties(element, patch, live.content_bytes);
     if (!element.enabled && live.focused == identity.element) focus(live, -1);
     if (live.pressed >= 0 && (!element.enabled || horizontal != element.horizontal)) {
@@ -949,10 +991,7 @@ int set_element(lua_State* lua) {
         if (live.pressed == identity.element || pressed.target_index == identity.element) live.pressed = -1;
     }
     invalidate_element(live, identity.element, damage);
-    if (element.image && !element.image_notified) {
-        live.images_pending = true;
-        signal_event(gui.owner.wake_fd);
-    }
+    if (new_image) live.image_work = Surface::ImageWork::changed;
     lua_pushboolean(lua, true); return 1;
 }
 
@@ -987,28 +1026,29 @@ int element_state(lua_State* lua) {
     auto& gui = gui_state(lua); const auto identity = handle(lua, 1, element_type);
     auto& surface = live_surface(gui, identity); layout(surface);
     const auto& element = surface.elements[static_cast<std::size_t>(identity.element)];
-    const auto text = element.text; const auto box = element.box; const auto value = element.value;
+    const auto box = element.box; const auto value = element.value;
     const auto scroll = element.scroll, limit = element.scroll_limit;
     const bool input = element.kind == Kind::input;
     const int anchor = element.anchor, cursor = element.cursor;
     const bool pressed = surface.pressed == identity.element, focused = surface.focused == identity.element;
-    return protected_call(lua, [&](lua_State* lua) {
-        lua_createtable(lua, 0, input ? 12 : 10); string_field(lua, "text", text);
-        if (input) {
-            lua_pushinteger(lua, anchor); lua_setfield(lua, -2, "anchor");
-            lua_pushinteger(lua, cursor); lua_setfield(lua, -2, "cursor");
-        }
-        lua_pushnumber(lua, value); lua_setfield(lua, -2, "value");
-        lua_pushnumber(lua, box.x); lua_setfield(lua, -2, "x");
-        lua_pushnumber(lua, box.y); lua_setfield(lua, -2, "y");
-        lua_pushnumber(lua, box.w); lua_setfield(lua, -2, "width");
-        lua_pushnumber(lua, box.h); lua_setfield(lua, -2, "height");
-        lua_pushnumber(lua, scroll); lua_setfield(lua, -2, "scroll");
-        lua_pushnumber(lua, limit); lua_setfield(lua, -2, "scroll_limit");
-        lua_pushboolean(lua, pressed); lua_setfield(lua, -2, "pressed");
-        lua_pushboolean(lua, focused); lua_setfield(lua, -2, "focused");
-        return 1;
-    }, 1);
+    lua_pushlstring(lua, element.text.data(), element.text.size());
+    lua_createtable(lua, 0, input ? 12 : 10);
+    lua_insert(lua, -2);
+    lua_setfield(lua, -2, "text");
+    if (input) {
+        lua_pushinteger(lua, anchor); lua_setfield(lua, -2, "anchor");
+        lua_pushinteger(lua, cursor); lua_setfield(lua, -2, "cursor");
+    }
+    lua_pushnumber(lua, value); lua_setfield(lua, -2, "value");
+    lua_pushnumber(lua, box.x); lua_setfield(lua, -2, "x");
+    lua_pushnumber(lua, box.y); lua_setfield(lua, -2, "y");
+    lua_pushnumber(lua, box.w); lua_setfield(lua, -2, "width");
+    lua_pushnumber(lua, box.h); lua_setfield(lua, -2, "height");
+    lua_pushnumber(lua, scroll); lua_setfield(lua, -2, "scroll");
+    lua_pushnumber(lua, limit); lua_setfield(lua, -2, "scroll_limit");
+    lua_pushboolean(lua, pressed); lua_setfield(lua, -2, "pressed");
+    lua_pushboolean(lua, focused); lua_setfield(lua, -2, "focused");
+    return 1;
 }
 
 int element_accessibility(lua_State* lua) {
@@ -1087,6 +1127,7 @@ int create_surface(lua_State* lua) {
     luaL_checktype(lua, 1, LUA_TTABLE);
     auto surface = std::make_unique<Surface>(gui);
     std::string title, app_id, output, parent_window;
+    std::uint64_t parent_id = 0;
     int width = 0, height = 0, x = 0, y = 0;
     int edge = 0, layer = 0, keyboard = 0, exclusive_zone = 0, margin = 0;
     bool exclusive = false, grab = false, modal = false;
@@ -1124,12 +1165,12 @@ int create_surface(lua_State* lua) {
             exclusive_zone = static_cast<int>(integer_field(lua, 2, "exclusive_zone", 0, -1));
             margin = static_cast<int>(integer_field(lua, 2, "margin", 0, 0, 4096));
             const bool vertical = edge == 2 || edge == 3;
-            width = static_cast<int>(integer_field(lua, 2, "width", std::nullopt, vertical ? 1 : 0));
-            height = static_cast<int>(integer_field(lua, 2, "height", std::nullopt, edge < 2 ? 1 : 0));
+            width = static_cast<int>(integer_field(lua, 2, "width", 0, vertical ? 1 : 0));
+            height = static_cast<int>(integer_field(lua, 2, "height", 0, edge < 2 ? 1 : 0));
             if (edge == 4 && (exclusive || exclusive_zone > 0)) luaL_error(lua, "an all-edge layer cannot reserve space");
         }
         if constexpr (role == SurfaceRole::popup) {
-            field(lua, 2, "parent"); surface->parent = handle(lua, -1, surface_type).surface; lua_pop(lua, 1);
+            field(lua, 2, "parent"); parent_id = handle(lua, -1, surface_type).surface; lua_pop(lua, 1);
             x = static_cast<int>(integer_field(lua, 2, "x", 0, -16384));
             y = static_cast<int>(integer_field(lua, 2, "y", 0, -16384));
             grab = boolean_field(lua, 2, "grab", false);
@@ -1140,23 +1181,23 @@ int create_surface(lua_State* lua) {
     auto slots = std::span(gui.surface_slots).first(regular_surface_limit);
     const auto slot = std::ranges::find(slots, nullptr);
     if (slot == slots.end()) throw std::runtime_error("surface limit reached (32); closed surfaces retire at the next loop turn");
-    Surface* parent = nullptr;
     if constexpr (role == SurfaceRole::popup) {
-        parent = find_surface(gui, surface->parent);
+        auto* parent = find_surface(gui, parent_id);
         if (!parent || !parent->configured) throw std::runtime_error("popup parent must be configured");
         if (parent->close_pending) throw std::runtime_error("popup parent is closing");
-        for (const auto& item : gui.surfaces)
-            if (item && item->parent == parent->id) throw std::runtime_error("parent already has an active or retiring popup");
-        if (grab && (!gui.event_seat || !gui.event_serial || gui.event_surface != parent->id))
+        if (parent->child) throw std::runtime_error("parent already has an active or retiring popup");
+        if (grab && (!gui.input.seat || !gui.input.serial || gui.input.surface != parent->id))
             throw std::runtime_error("popup grab requires a parent input callback");
-        if (grab && parent->popup && parent->popup_grab_seat != gui.event_seat->id)
+        if (grab && parent->popup && parent->popup_grab_seat != gui.input.seat->id)
             throw std::runtime_error("nested popup grab requires a parent popup grabbed by the same seat");
         if (grab && root_surface(*parent).grab)
             throw std::runtime_error("popup cannot take an XDG grab while its root owns a focus grab");
         if (grab) {
-            surface->popup_grab_seat = gui.event_seat->id;
-            surface->popup_grab_serial = gui.event_serial;
+            surface->popup_grab_seat = gui.input.seat->id;
+            surface->popup_grab_serial = gui.input.serial;
         }
+        surface->parent = parent;
+        parent->child = surface.get();
     }
     wl_output* native_output = nullptr;
     if (!output.empty()) {
@@ -1290,8 +1331,8 @@ int request_activation(lua_State* lua) {
     xdg_activation_token_v1_add_listener(request->native, &activation_listener, request.get());
     xdg_activation_token_v1_set_surface(request->native, surface.native);
     if (size) xdg_activation_token_v1_set_app_id(request->native, app_id);
-    if (gui.event_seat && gui.event_serial && gui.event_surface == surface.id)
-        xdg_activation_token_v1_set_serial(request->native, gui.event_serial, gui.event_seat->native);
+    if (gui.input.seat && gui.input.serial && gui.input.surface == surface.id)
+        xdg_activation_token_v1_set_serial(request->native, gui.input.serial, gui.input.seat->native);
     xdg_activation_token_v1_commit(request->native);
     surface.activation = std::move(request);
     lua_pushboolean(lua, true); return 1;
@@ -1369,9 +1410,8 @@ int grab_focus(lua_State* lua) {
     if (surface.close_pending) throw std::runtime_error("surface is closing");
     if (!surface.configured) throw std::runtime_error("focus grab requires a configured surface");
     if (!surface.grab) {
-        for (const auto& member : gui.surfaces)
-            if (member && member->parent && member->popup_grab_seat &&
-                &root_surface(*member) == &surface)
+        for (auto* member = surface.child; member; member = member->child)
+            if (member->popup_grab_seat)
                 throw std::runtime_error("focus grab conflicts with an active or retiring XDG popup grab");
         surface.grab = hyprland_focus_grab_manager_v1_create_grab(gui.focus_grabs);
         if (!surface.grab) throw std::runtime_error("cannot create focus grab");
@@ -1382,9 +1422,8 @@ int grab_focus(lua_State* lua) {
             previous->grab_pending = true;
             cancel_surface_input(*previous, true);
         }
-        for (const auto& member : gui.surfaces)
-            if (member && !member->closed && !member->close_pending && member->configured &&
-                &root_surface(*member) == &surface)
+        for (auto* member = &surface; member; member = member->child)
+            if (!member->closed && !member->close_pending && member->configured)
                 hyprland_focus_grab_v1_add_surface(surface.grab, member->native);
         hyprland_focus_grab_v1_commit(surface.grab);
         ++surface.grab_generation;
@@ -1457,8 +1496,8 @@ int dispatch_activation(Surface& surface) {
 void initialize_popup(Surface& surface) {
     if (!surface.parent || surface.popup || surface.closed || surface.close_pending) return;
     auto& gui = *surface.gui;
-    auto* parent = find_surface(gui, surface.parent);
-    if (!parent || parent->close_pending || !parent->mapped) return;
+    auto* parent = surface.parent;
+    if (parent->close_pending || !parent->mapped) return;
     auto* position = popup_positioner(*parent, surface.popup_placement);
     surface.popup = xdg_surface_get_popup(surface.xdg, parent->xdg, position);
     xdg_positioner_destroy(position);
@@ -1491,24 +1530,27 @@ int notify_surface(Surface& surface, const int& callback, std::optional<std::uin
     return result;
 }
 
-int notify_element(Surface& surface, int index, const char* kind, std::shared_ptr<Image> loaded) {
+int notify_element(Surface& surface, int index) {
     auto& gui = *surface.gui;
     const auto& element = surface.elements[static_cast<std::size_t>(index)];
     const int reference = element.callback;
     if (reference < 0 || gui.owner.requests.load(std::memory_order_relaxed)) return 0;
     const auto revision = surface.revision;
-    const auto text = element.text;
+    const auto kind = element.kind;
+    const auto loaded = element.image;
+    const auto text = kind == Kind::input ? element.text : std::string{};
     const double value = element.value, scroll = element.scroll;
-    const bool scrolling = element.kind == Kind::scroll;
     lua_pushcfunction(gui.owner.lua, traceback);
     lua_rawgeti(gui.owner.lua, LUA_REGISTRYINDEX, reference);
     const int result = protected_call(gui.owner.lua, [&](lua_State* lua) {
         push_handle(lua, {surface.id, revision, index}, element_type);
-        lua_createtable(lua, 0, 5);
-        lua_pushstring(lua, kind); lua_setfield(lua, -2, "kind");
-        string_field(lua, "text", text); lua_pushnumber(lua, value); lua_setfield(lua, -2, "value");
-        if (gui.event_seat) { lua_pushinteger(lua, gui.event_seat->id); lua_setfield(lua, -2, "seat"); }
-        if (scrolling) { lua_pushnumber(lua, scroll); lua_setfield(lua, -2, "scroll"); }
+        lua_createtable(lua, 0, 3);
+        lua_pushstring(lua, kind == Kind::button ? "activate" : kind == Kind::image ? "loaded" : "change");
+        lua_setfield(lua, -2, "kind");
+        if (gui.input.seat) { lua_pushinteger(lua, gui.input.seat->id); lua_setfield(lua, -2, "seat"); }
+        if (kind == Kind::input) string_field(lua, "text", text);
+        if (kind == Kind::slider || kind == Kind::toggle) { lua_pushnumber(lua, value); lua_setfield(lua, -2, "value"); }
+        if (kind == Kind::scroll) { lua_pushnumber(lua, scroll); lua_setfield(lua, -2, "scroll"); }
         if (loaded && !loaded->error.empty()) string_field(lua, "error", loaded->error);
         if (surface.closed || surface.revision != revision || gui.owner.requests.load(std::memory_order_relaxed)) return 0;
         const auto& live = surface.elements[static_cast<std::size_t>(index)];
@@ -1553,6 +1595,7 @@ void register_surfaces(lua_State* lua) {
     const luaL_Reg surfaces[] = {
         {"close", operation_call<surface_close>}, {"state", operation_call<surface_state>},
         {"set_content", operation_call<set_content>}, {"find", operation_call<find_element>},
+        {"hit_id", operation_call<hit_id>}, {"focused_id", operation_call<focused_id>},
         {"reposition", operation_call<popup_reposition>},
         {"activate", operation_call<activate>}, {"activation_token", operation_call<request_activation>},
         {"grab_focus", operation_call<grab_focus>}, {"release_focus", operation_call<release_focus>},
@@ -1562,6 +1605,7 @@ void register_surfaces(lua_State* lua) {
         {"on_frame", guarded<surface_subscribe<&Surface::on_frame>>},
         {"on_input", guarded<surface_subscribe<&Surface::on_input>>},
         {"on_close", guarded<surface_subscribe<&Surface::on_close>>},
+        {"on_grab_cleared", guarded<surface_subscribe<&Surface::on_grab_cleared>>},
         {"on_focus_change", guarded<surface_subscribe<&Surface::on_focus_change>>}, {nullptr, nullptr}
     };
     userdata_methods(lua, surfaces);
@@ -1570,6 +1614,7 @@ void register_surfaces(lua_State* lua) {
     luaL_newmetatable(lua, element_type);
     const luaL_Reg elements[] = {
         {"set", operation_call<set_element>}, {"state", operation_call<element_state>}, {"focus", operation_call<focus_element>},
+        {"contains", operation_call<element_contains>},
         {"set_selection", operation_call<element_set_selection>}, {"replace_selection", operation_call<element_replace_selection>},
         {"accessibility", operation_call<element_accessibility>},
         {"replace_children", operation_call<replace_children>}, {nullptr, nullptr}

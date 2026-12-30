@@ -72,7 +72,6 @@ int close(lua_State* lua) {
 int restart(lua_State* lua) {
     return restart_queued_observer(lua, handle(lua, true), "logind results await delivery");
 }
-int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 int perform(lua_State* lua) {
     const auto operation = static_cast<logind::Operation>(check_option(lua, 2, operations));
     auto& binding = handle(lua);
@@ -120,7 +119,7 @@ void register_logind(lua_State* lua) {
         {"snapshot", guarded<snapshot>}, {"status", guarded<queued_status<handle>>},
         {"on_change", guarded<observe_change<handle>>}, {"on_status", guarded<observe_status<handle>>},
         {"on_result", guarded<observe_result<handle>>},
-        {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
+        {"refresh", guarded<refresh_observer<handle>>}, {"restart", guarded<restart>}, {"close", guarded<close>},
         {"perform", guarded<perform>}, {"lock", guarded<lock>},
         {"set_locked", guarded<hint<&Connection::set_locked>>}, {"set_idle", guarded<hint<&Connection::set_idle>>},
         {"terminate", guarded<object_action<&Connection::terminate>>}, {"activate", guarded<object_action<&Connection::activate>>},

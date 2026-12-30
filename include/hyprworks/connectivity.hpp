@@ -137,7 +137,7 @@ public:
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
     WaitSet prepare_wait();
     Update dispatch(const WaitSet& ready);
-    void refresh();
+    std::expected<void, std::string> refresh();
     std::expected<void, std::string> agent(Service service, bool enabled);
     std::expected<dbus::Value, std::string> request_settings(std::uint64_t request) const;
     std::expected<void, std::string> respond(std::uint64_t request, const Answer& answer);

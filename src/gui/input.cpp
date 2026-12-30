@@ -32,7 +32,7 @@ static std::uint64_t surface_id(wl_surface* native) {
 
 void enqueue(Seat& seat, Input event) {
     auto& gui = *seat.gui;
-    if (gui.event_count == gui.events.size()) {
+    if (gui.events.size() == Gui::event_limit) {
         gui.error = "Wayland input queue limit reached";
         return;
     }
@@ -40,12 +40,12 @@ void enqueue(Seat& seat, Input event) {
     if (event.type == Input::Type::focus || event.type == Input::Type::blur) gui.focus_pending = true;
     event.keyboard_generation = seat.keyboard_generation;
     if (const auto* surface = find_surface(gui, event.surface)) event.generation = surface->input_generation;
-    gui.events[gui.event_count++] = std::move(event);
+    gui.events.push_back(std::move(event));
 }
 
 static Input key_event(Seat& seat, std::uint32_t key, bool pressed, std::uint32_t serial) {
     Input event;
-    event.type = Input::Type::key; event.surface = seat.keyboard_surface; event.code = key;
+    event.type = Input::Type::key; event.surface = seat.keyboard_surface(); event.code = key;
     event.serial = serial; event.pressed = pressed;
     if (!seat.keys) return event;
     event.key = xkb_state_key_get_one_sym(seat.keys, key + 8);
@@ -70,20 +70,24 @@ static Input key_event(Seat& seat, std::uint32_t key, bool pressed, std::uint32_
     return event;
 }
 
+static void leave_keyboard(Seat& seat) {
+    ++seat.keyboard_generation;
+    enqueue(seat, {.type = Input::Type::blur, .surface = seat.keyboard_surface()});
+    seat.keyboard_tree.fill(0);
+    seat.repeat_at.reset();
+    if (seat.compose) xkb_compose_state_reset(seat.compose);
+}
+
 const wl_keyboard_listener keyboard_listener{
     .keymap = [](void* data, wl_keyboard*, std::uint32_t format, int fd, std::uint32_t size) {
         auto& seat = *static_cast<Seat*>(data);
         ++seat.keyboard_generation;
-        if (auto* surface = find_surface(*seat.gui, seat.keyboard_surface);
+        if (auto* surface = find_surface(*seat.gui, seat.keyboard_surface());
             surface && surface->key_seat == seat.id) surface->key_pressed = -1;
-        if (format == WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP) {
-            close(fd);
-            if (seat.keys) xkb_state_unref(std::exchange(seat.keys, nullptr));
-            if (seat.keymap) xkb_keymap_unref(std::exchange(seat.keymap, nullptr));
-            seat.repeat_at.reset();
-            if (seat.compose) xkb_compose_state_reset(seat.compose);
-            return;
-        }
+        xkb_state_unref(std::exchange(seat.keys, nullptr));
+        seat.repeat_at.reset();
+        if (seat.compose) xkb_compose_state_reset(seat.compose);
+        if (format == WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP) { close(fd); return; }
         if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || !size || size > 8 * 1024 * 1024) {
             close(fd); seat.gui->error = "unsupported keyboard keymap"; return;
         }
@@ -100,37 +104,30 @@ const wl_keyboard_listener keyboard_listener{
                 XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
         munmap(memory, size);
         if (!map) { seat.gui->error = "invalid keyboard keymap"; return; }
-        if (seat.keys) xkb_state_unref(seat.keys);
-        if (seat.keymap) xkb_keymap_unref(seat.keymap);
-        seat.keymap = map; seat.keys = xkb_state_new(map);
+        seat.keys = xkb_state_new(map);
+        xkb_keymap_unref(map);
         if (!seat.keys) seat.gui->error = "cannot create keyboard state";
-        seat.repeat_at.reset();
-        if (seat.compose) xkb_compose_state_reset(seat.compose);
     },
     .enter = [](void* data, wl_keyboard*, std::uint32_t serial, wl_surface* native, wl_array*) {
         auto& seat = *static_cast<Seat*>(data);
-        seat.serial = serial; seat.keyboard_surface = surface_id(native);
+        seat.serial = serial;
         seat.keyboard_tree.fill(0);
         std::size_t depth = 0;
         for (auto* surface = native ? static_cast<Surface*>(wl_surface_get_user_data(native)) : nullptr;
-            surface; surface = find_surface(*seat.gui, surface->parent)) {
+            surface; surface = surface->parent) {
             seat.keyboard_tree[depth++] = surface->id;
             surface->focus_seen = true;
         }
-        enqueue(seat, {.type = Input::Type::focus, .surface = seat.keyboard_surface});
+        enqueue(seat, {.type = Input::Type::focus, .surface = seat.keyboard_surface()});
     },
     .leave = [](void* data, wl_keyboard*, std::uint32_t, wl_surface*) {
-        auto& seat = *static_cast<Seat*>(data);
-        ++seat.keyboard_generation;
-        seat.keyboard_tree.fill(0);
-        enqueue(seat, {.type = Input::Type::blur, .surface = seat.keyboard_surface});
-        seat.keyboard_surface = 0; seat.repeat_at.reset();
-        if (seat.compose) xkb_compose_state_reset(seat.compose);
+        leave_keyboard(*static_cast<Seat*>(data));
     },
     .key = [](void* data, wl_keyboard*, std::uint32_t serial, std::uint32_t, std::uint32_t key, std::uint32_t state) {
         auto& seat = *static_cast<Seat*>(data); seat.serial = serial;
         protocol(*seat.gui, [&] { enqueue(seat, key_event(seat, key, state == WL_KEYBOARD_KEY_STATE_PRESSED, serial)); });
-        if (state == WL_KEYBOARD_KEY_STATE_PRESSED && seat.keymap && seat.repeat_rate > 0 && xkb_keymap_key_repeats(seat.keymap, key + 8)) {
+        if (state == WL_KEYBOARD_KEY_STATE_PRESSED && seat.keys && seat.repeat_rate > 0 &&
+            xkb_keymap_key_repeats(xkb_state_get_keymap(seat.keys), key + 8)) {
             seat.repeat_key = key; seat.repeat_at = Clock::now() + std::chrono::milliseconds(seat.repeat_delay);
         } else if (key == seat.repeat_key) seat.repeat_at.reset();
     },
@@ -235,12 +232,8 @@ const wl_seat_listener seat_listener{
             if (!seat.keyboard) { seat.gui->error = "cannot create keyboard"; return; }
             wl_keyboard_add_listener(seat.keyboard, &keyboard_listener, &seat);
         } else if (!(capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && seat.keyboard) {
-            ++seat.keyboard_generation;
-            seat.keyboard_tree.fill(0);
             wl_keyboard_release(std::exchange(seat.keyboard, nullptr));
-            enqueue(seat, {.type = Input::Type::blur, .surface = seat.keyboard_surface});
-            seat.keyboard_surface = 0; seat.repeat_at.reset();
-            if (seat.compose) xkb_compose_state_reset(seat.compose);
+            leave_keyboard(seat);
         }
         if ((capabilities & WL_SEAT_CAPABILITY_TOUCH) && !seat.touch) {
             seat.touch = wl_seat_get_touch(seat.native);
@@ -515,23 +508,22 @@ void destroy_seat(Seat& seat) {
     if (seat.pointer) wl_pointer_release(seat.pointer);
     if (seat.keyboard) wl_keyboard_release(seat.keyboard);
     if (seat.touch) wl_touch_release(seat.touch);
-    if (seat.keys) xkb_state_unref(seat.keys);
-    if (seat.keymap) xkb_keymap_unref(seat.keymap);
+    xkb_state_unref(seat.keys);
     if (seat.compose) xkb_compose_state_unref(seat.compose);
     if (seat.native) wl_seat_release(seat.native);
 }
 
 int dispatch_scroll(Surface& surface) {
     while (!surface.closed && !surface.gui->owner.requests.load(std::memory_order_relaxed)) {
-        layout(surface);
         const auto found = std::ranges::find_if(surface.scroll_elements,
             [&](int index) { return surface.elements[static_cast<std::size_t>(index)].scroll_origin.has_value(); });
         if (found == surface.scroll_elements.end()) break;
+        layout(surface);
         const int index = *found;
         auto& element = surface.elements[static_cast<std::size_t>(index)];
         const double origin = *std::exchange(element.scroll_origin, {});
         if (origin == element.scroll) continue;
-        if (notify_element(surface, index, "change") < 0) return -1;
+        if (notify_element(surface, index) < 0) return -1;
     }
     return 0;
 }
@@ -547,7 +539,7 @@ void update_ime(Seat& seat) {
         seat.ime_enabled = false; seat.ime_element = -1; return;
     }
     layout(*surface);
-    const auto cursor = input_cursor(*element);
+    const auto& cursor = *surface->caret;
     const std::array<int, 4> rectangle{
         static_cast<int>(element->box.x + element->padding - (element->wrap ? 0 : element->scroll)) + cursor.x / PANGO_SCALE,
         static_cast<int>(element->box.y + element->padding - (element->wrap ? element->scroll : 0)) + cursor.y / PANGO_SCALE,
@@ -803,8 +795,8 @@ static int drag_start(lua_State* lua) {
     std::vector<ClipboardFormat> formats;
     if (read_clipboard_formats(lua, formats) < 0) return -1;
     auto& gui = *seat.gui;
-    auto* surface = find_surface(gui, gui.event_surface);
-    if (gui.event_seat != &seat || !gui.event_serial || !gui.event_press || !surface || !seat.data_device)
+    auto* surface = find_surface(gui, gui.input.surface);
+    if (gui.input.seat != &seat || !gui.input.serial || !gui.input.press || !surface || !seat.data_device)
         throw std::runtime_error("drag must start during a pointer or touch press callback");
     if (seat.drag_source) throw std::runtime_error("drag already active");
     auto* source = wl_data_device_manager_create_data_source(gui.data);
@@ -813,7 +805,7 @@ static int drag_start(lua_State* lua) {
     for (const auto& format : formats) wl_data_source_offer(source, format.mime.c_str());
     wl_data_source_set_actions(source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
     seat.drag_source = source; seat.drag_formats = std::move(formats);
-    wl_data_device_start_drag(seat.data_device, source, surface->native, nullptr, gui.event_serial);
+    wl_data_device_start_drag(seat.data_device, source, surface->native, nullptr, gui.input.serial);
     lua_pushboolean(lua, true); return 1;
 }
 
@@ -821,7 +813,7 @@ static int drag_accept(lua_State* lua) {
     auto& seat = clipboard_seat(lua);
     std::size_t size = 0;
     const char* mime = lua_isnil(lua, 2) ? nullptr : check_string(lua, 2, &size);
-    if (seat.gui->event_seat != &seat || seat.gui->event_surface != seat.drag_surface || !seat.drag_offer || seat.drag_dropped)
+    if (seat.gui->input.seat != &seat || seat.gui->input.surface != seat.drag_surface || !seat.drag_offer || seat.drag_dropped)
         throw std::runtime_error("drag offer is no longer pending");
     if (mime && !std::ranges::contains(seat.drag_offer->types, std::string_view(mime, size)))
         throw std::runtime_error("drag MIME type is unavailable");
@@ -839,7 +831,7 @@ static int drag_read(lua_State* lua) {
     const auto limit = integer_field(lua, 3, "limit", std::nullopt, 0, 16 * 1024 * 1024);
     if (!seat.drag_dropped || !seat.drag_accepted || !seat.drag_offer ||
         seat.drag_offer->action != WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY ||
-        seat.gui->event_seat != &seat || seat.gui->event_surface != seat.drag_surface)
+        seat.gui->input.seat != &seat || seat.gui->input.surface != seat.drag_surface)
         throw std::runtime_error("drop is no longer available");
     lua_pushvalue(lua, 4); int callback = luaL_ref(lua, LUA_REGISTRYINDEX);
     try {
@@ -1024,7 +1016,15 @@ bool change_range(Surface& surface, int index, double value) {
     return true;
 }
 
-int process_input(Surface& s, Input& event) {
+int control_at(const Surface& surface, double x, double y) {
+    for (int i = static_cast<int>(surface.elements.size()) - 1; i >= 0; --i) {
+        const auto& element = surface.elements[static_cast<std::size_t>(i)];
+        if (focusable(element) && element.clip.contains(x, y)) return i;
+    }
+    return -1;
+}
+
+static int process_input(Surface& s, Input& event) {
     auto& gui = *s.gui;
     const bool owns_press = s.press_seat == event.seat && s.press_touch == event.touch;
     if (event.type == Input::Type::blur) {
@@ -1050,7 +1050,7 @@ int process_input(Surface& s, Input& event) {
     }
     if (event.generation != s.input_generation) return -1;
     if (event.type == Input::Type::key && event.pressed && !event.repeated && event.key == XKB_KEY_Escape) {
-        for (auto* current = &s; current; current = find_surface(gui, current->parent)) {
+        for (auto* current = &s; current; current = current->parent) {
             if (!current->dismiss_escape) continue;
             request_surface_close(*current, "escape");
             return -1;
@@ -1083,9 +1083,7 @@ int process_input(Surface& s, Input& event) {
         return -1;
     }
     if (event.type == Input::Type::button && event.key == BTN_LEFT) {
-        int target = -1;
-        for (int i = static_cast<int>(s.elements.size()) - 1; i >= 0; --i)
-            if (focusable(s.elements[static_cast<std::size_t>(i)]) && s.elements[static_cast<std::size_t>(i)].clip.contains(event.x, event.y)) { target = i; break; }
+        const int target = control_at(s, event.x, event.y);
         if (event.pressed) {
             if (s.pressed >= 0 && !owns_press) return -1;
             if (target >= 0) {
@@ -1113,7 +1111,7 @@ int process_input(Surface& s, Input& event) {
             const int pressed = std::exchange(s.pressed, -1);
             if (pressed < 0 || pressed != target) return -1;
             auto& element = s.elements[static_cast<std::size_t>(target)];
-            gui.event_serial = s.press_serial;
+            gui.input.serial = s.press_serial;
             if (element.kind == Kind::button) return target;
             if (element.kind == Kind::toggle) { toggle(s, target); return target; }
         }
@@ -1194,7 +1192,7 @@ int process_input(Surface& s, Input& event) {
         if (s.key_pressed < 0 || s.key_seat != event.seat || s.key_code != event.code) return -1;
         const int pressed = std::exchange(s.key_pressed, -1);
         if (pressed != s.focused) return -1;
-        gui.event_serial = s.key_serial;
+        gui.input.serial = s.key_serial;
         if (element.kind == Kind::button) return pressed;
         if (element.kind == Kind::toggle) { toggle(s, pressed); return pressed; }
         return -1;
@@ -1278,6 +1276,44 @@ int process_input(Surface& s, Input& event) {
     return !event.text.empty() && replace_text(s, element, begin, end, event.text) ? s.focused : -1;
 }
 
+static void push_input(lua_State* lua, const Input& event, const Seat* seat) {
+    using enum Input::Type;
+    static const char* kinds[] = {"motion", "leave", "button", "axis", "key", "focus", "blur",
+        "ime", "ime_leave", "drag_enter", "drag_motion", "drag_leave", "drop"};
+    lua_createtable(lua, 0, 8);
+    lua_pushstring(lua, kinds[static_cast<unsigned>(event.type)]); lua_setfield(lua, -2, "kind");
+    lua_pushinteger(lua, event.seat); lua_setfield(lua, -2, "seat");
+    if (event.type == key) {
+        char name[128]{};
+        xkb_keysym_get_name(event.key, name, sizeof(name));
+        lua_pushstring(lua, name); lua_setfield(lua, -2, "key");
+        lua_pushboolean(lua, event.pressed); lua_setfield(lua, -2, "pressed");
+        lua_pushboolean(lua, event.repeated); lua_setfield(lua, -2, "repeated");
+        lua_pushboolean(lua, event.ctrl); lua_setfield(lua, -2, "ctrl");
+        lua_pushboolean(lua, event.alt); lua_setfield(lua, -2, "alt");
+        lua_pushboolean(lua, event.shift); lua_setfield(lua, -2, "shift");
+        return;
+    }
+    if (event.type == motion || event.type == button || event.type == leave) {
+        lua_pushboolean(lua, event.touch); lua_setfield(lua, -2, "touch");
+    }
+    const bool drag_position = event.type == drag_enter || event.type == drag_motion;
+    if (event.type == motion || event.type == button || event.type == axis || drag_position) {
+        lua_pushnumber(lua, event.x); lua_setfield(lua, -2, "x");
+        lua_pushnumber(lua, event.y); lua_setfield(lua, -2, "y");
+    }
+    if (event.type == button) {
+        lua_pushinteger(lua, event.key); lua_setfield(lua, -2, "button");
+        lua_pushboolean(lua, event.pressed); lua_setfield(lua, -2, "pressed");
+    } else if (event.type == axis) {
+        lua_pushnumber(lua, event.delta); lua_setfield(lua, -2, "delta");
+        lua_pushboolean(lua, event.horizontal); lua_setfield(lua, -2, "horizontal");
+    } else if ((drag_position || event.type == drop) && seat->drag_offer) {
+        push_strings(lua, seat->drag_offer->types); lua_setfield(lua, -2, "types");
+        lua_pushinteger(lua, seat->drag_offer->actions); lua_setfield(lua, -2, "actions");
+    }
+}
+
 int dispatch_input(Gui& gui) {
     auto& state = gui.owner;
     for (auto& seat : gui.seats) {
@@ -1288,28 +1324,32 @@ int dispatch_input(Gui& gui) {
             seat->repeat_at = Clock::now() + std::chrono::milliseconds(1000 / std::max(1, seat->repeat_rate));
         }
     }
-    for (std::size_t i = 0; i < gui.event_count && !state.requests.load(std::memory_order_relaxed); ++i) {
-        auto& event = gui.events[i];
+    for (auto& event : gui.events) {
+        if (state.requests.load(std::memory_order_relaxed)) break;
         const bool lifecycle = event.type == Input::Type::leave ||
             event.type == Input::Type::focus || event.type == Input::Type::blur || event.type == Input::Type::ime_leave;
         auto* recipient = find_surface(gui, event.surface);
         if (!recipient || recipient->close_pending || (!lifecycle && event.generation != recipient->input_generation)) continue;
         auto* event_seat = find_seat(gui, event.seat);
         const bool drag = event.type >= Input::Type::drag_enter;
-        if (drag && event.type != Input::Type::drag_leave &&
-            (!event_seat || event.offer != event_seat->drag_revision)) continue;
-        if (!lifecycle && (!event_seat || ((event.type == Input::Type::key || event.type == Input::Type::ime) &&
-            event.keyboard_generation != event_seat->keyboard_generation))) continue;
-        gui.event_seat = event_seat;
-        gui.event_serial = event.type == Input::Type::key || event.type == Input::Type::button ? event.serial : 0;
-        gui.event_surface = event.surface;
-        gui.event_press = event.type == Input::Type::button && event.pressed;
+        if (!lifecycle) {
+            if (!event_seat) continue;
+            if (drag && event.type != Input::Type::drag_leave && event.offer != event_seat->drag_revision) continue;
+            if ((event.type == Input::Type::key || event.type == Input::Type::ime) &&
+                event.keyboard_generation != event_seat->keyboard_generation) continue;
+        }
+        struct Reset {
+            Gui& gui;
+            ~Reset() { gui.input = {}; }
+        } reset{gui};
+        const bool action = event.type == Input::Type::key || event.type == Input::Type::button;
+        gui.input = {event_seat, action ? event.serial : 0, event.surface, event.type == Input::Type::button && event.pressed};
         const auto revision = recipient->revision;
         const auto focused = recipient->focused;
         const auto focus_edit = focused < 0 ? 0 : recipient->elements[static_cast<std::size_t>(focused)].edit_revision;
         if (lifecycle) process_input(*recipient, event);
         bool consumed = false;
-        if (event.pressed && (event.type == Input::Type::key || event.type == Input::Type::button)) {
+        if (event.pressed && action) {
             const bool visible = event.type == Input::Type::key;
             if (recipient->focus_visible != visible) {
                 recipient->focus_visible = visible;
@@ -1322,29 +1362,7 @@ int dispatch_input(Gui& gui) {
             const int result = protected_call(state.lua, [&](lua_State* lua) {
                 lua_rawgeti(lua, LUA_REGISTRYINDEX, reference);
                 push_handle(lua, {event.surface, 0, -1}, surface_type);
-                lua_createtable(lua, 0, 10);
-                static const char* kinds[] = {"motion", "leave", "button", "axis", "key", "focus", "blur",
-                    "ime", "ime_leave", "drag_enter", "drag_motion", "drag_leave", "drop"};
-                lua_pushstring(lua, kinds[static_cast<unsigned>(event.type)]); lua_setfield(lua, -2, "kind");
-                char key[128]{};
-                if (event.type == Input::Type::key) xkb_keysym_get_name(event.key, key, sizeof(key));
-                lua_pushstring(lua, key); lua_setfield(lua, -2, "key");
-                lua_pushinteger(lua, event.key); lua_setfield(lua, -2, "button");
-                lua_pushinteger(lua, event.seat); lua_setfield(lua, -2, "seat");
-                lua_pushnumber(lua, event.x); lua_setfield(lua, -2, "x");
-                lua_pushnumber(lua, event.y); lua_setfield(lua, -2, "y");
-                lua_pushnumber(lua, event.delta); lua_setfield(lua, -2, "delta");
-                lua_pushboolean(lua, event.pressed); lua_setfield(lua, -2, "pressed");
-                lua_pushboolean(lua, event.repeated); lua_setfield(lua, -2, "repeated");
-                lua_pushboolean(lua, event.ctrl); lua_setfield(lua, -2, "ctrl");
-                lua_pushboolean(lua, event.alt); lua_setfield(lua, -2, "alt");
-                lua_pushboolean(lua, event.shift); lua_setfield(lua, -2, "shift");
-                lua_pushboolean(lua, event.touch); lua_setfield(lua, -2, "touch");
-                lua_pushboolean(lua, event.horizontal); lua_setfield(lua, -2, "horizontal");
-                if (drag && event_seat && event_seat->drag_offer && event.offer == event_seat->drag_revision) {
-                    push_strings(lua, event_seat->drag_offer->types); lua_setfield(lua, -2, "types");
-                    lua_pushinteger(lua, event_seat->drag_offer->actions); lua_setfield(lua, -2, "actions");
-                }
+                push_input(lua, event, event_seat);
                 const auto* live = find_surface(gui, event.surface);
                 if (!live || live->close_pending || !callback_matches(lua, live->on_input, reference, 2) ||
                     (!lifecycle && event.generation != live->input_generation) ||
@@ -1354,9 +1372,7 @@ int dispatch_input(Gui& gui) {
                 consumed = lua_toboolean(lua, -1);
                 return 0;
             }, 0, 1);
-            if (result < 0) {
-                gui.event_seat = nullptr; gui.event_serial = 0; gui.event_surface = 0; return -1;
-            }
+            if (result < 0) return -1;
             lua_settop(state.lua, 0);
         }
         auto* surface = find_surface(gui, event.surface);
@@ -1376,14 +1392,10 @@ int dispatch_input(Gui& gui) {
         }
         const int target = !surface || surface->close_pending || lifecycle || drag || consumed || state.requests.load(std::memory_order_relaxed) ?
             -1 : process_input(*surface, event);
-        if (target >= 0 && notify_element(*surface, target,
-            surface->elements[static_cast<std::size_t>(target)].kind == Kind::button ? "activate" : "change") < 0) {
-            gui.event_seat = nullptr; gui.event_serial = 0; gui.event_surface = 0; return -1;
-        }
-        gui.event_seat = nullptr; gui.event_serial = 0; gui.event_surface = 0;
+        if (target >= 0 && notify_element(*surface, target) < 0) return -1;
         for (auto& seat : gui.seats) update_ime(*seat);
     }
-    gui.event_count = 0;
+    gui.events.clear();
     for (auto& seat : gui.seats) if (seat->drag_dropped) clear_drag(*seat);
     return 0;
 }
@@ -1407,7 +1419,7 @@ int dispatch_clipboard(Gui& gui) {
                 auto& element = surface->elements[static_cast<std::size_t>(transfer.element)];
                 if (element.edit_revision == transfer.edit_revision &&
                     replace_text(*surface, element, std::min(element.cursor, element.anchor), std::max(element.cursor, element.anchor), transfer.data) &&
-                    notify_element(*surface, transfer.element, "change") < 0) return -1;
+                    notify_element(*surface, transfer.element) < 0) return -1;
             }
         } else if (transfer.callback >= 0) {
             lua_pushcfunction(state.lua, traceback);

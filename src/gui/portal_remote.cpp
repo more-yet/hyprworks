@@ -31,11 +31,13 @@ PortalRemote::PortalRemote(Portal& owner, std::uint32_t granted) : portal(owner)
         seat = target.id;
         if (devices & 1) {
             const xkb_rule_names names{};
-            keymap = target.keymap ? xkb_keymap_ref(target.keymap) : xkb_keymap_new_from_names(gui.xkb, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+            auto* keymap = target.keys ? xkb_keymap_ref(xkb_state_get_keymap(target.keys)) :
+                xkb_keymap_new_from_names(gui.xkb, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
             if (!keymap) throw std::runtime_error("cannot create remote keyboard map");
             state = xkb_state_new(keymap);
+            xkb_keymap_unref(keymap);
             if (!state) throw std::runtime_error("cannot create remote keyboard state");
-            std::unique_ptr<char, decltype(&free)> data(xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1), free);
+            std::unique_ptr<char, decltype(&free)> data(xkb_keymap_get_as_string(xkb_state_get_keymap(state), XKB_KEYMAP_FORMAT_TEXT_V1), free);
             if (!data) throw std::runtime_error("cannot serialize remote keyboard map");
             const auto size = std::strlen(data.get()) + 1;
             if (size > 1024 * 1024) throw std::runtime_error("remote keyboard map exceeds limit");
@@ -90,7 +92,6 @@ void PortalRemote::clear() {
     if (keyboard) zwp_virtual_keyboard_v1_destroy(std::exchange(keyboard, nullptr));
     if (pointer) zwlr_virtual_pointer_v1_destroy(std::exchange(pointer, nullptr));
     if (state) xkb_state_unref(std::exchange(state, nullptr));
-    if (keymap) xkb_keymap_unref(std::exchange(keymap, nullptr));
     if (keymap_fd >= 0) close(std::exchange(keymap_fd, -1));
 }
 int PortalRemote::connect() {
@@ -109,7 +110,7 @@ int PortalRemote::connect() {
     return fd;
 }
 void PortalRemote::key(std::uint32_t code, bool pressed) {
-    if (!keyboard || code >= keys.size() || code + 8 > xkb_keymap_max_keycode(keymap))
+    if (!keyboard || code >= keys.size() || code + 8 > xkb_keymap_max_keycode(xkb_state_get_keymap(state)))
         throw std::runtime_error("remote keyboard key is unavailable");
     if (keys[code] == pressed) return;
     keys[code] = pressed;

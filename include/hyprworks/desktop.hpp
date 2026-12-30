@@ -78,7 +78,7 @@ public:
     DesktopEntries& operator=(const DesktopEntries&) = delete;
     std::expected<void, std::string> start();
     std::optional<ActionResult> stop() noexcept;
-    void refresh();
+    std::expected<void, std::string> refresh();
     WaitSet prepare_wait();
     Update dispatch(const WaitSet& ready);
     const Status& status() const noexcept;

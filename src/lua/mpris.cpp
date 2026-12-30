@@ -70,10 +70,6 @@ int media_status(lua_State* lua) {
         status.error, bool(binding.connection.snapshot()));
 }
 
-int media_refresh(lua_State* lua) {
-    return operation_result(lua, media_handle(lua).connection.refresh());
-}
-
 int media_restart(lua_State* lua) {
     auto& binding = media_handle(lua, true);
     return operation_result(lua, restart_observer(binding));
@@ -160,7 +156,7 @@ void register_mpris(lua_State* lua) {
         {"snapshot", guarded<media_snapshot>}, {"status", guarded<media_status>},
         {"on_change", guarded<observe_change<media_handle>>}, {"on_status", guarded<observe_status<media_handle>>},
         {"on_result", guarded<observe_result<media_handle>>},
-        {"refresh", guarded<media_refresh>}, {"restart", guarded<media_restart>}, {"close", guarded<media_close>},
+        {"refresh", guarded<refresh_observer<media_handle>>}, {"restart", guarded<media_restart>}, {"close", guarded<media_close>},
         {"action", guarded<media_action>}, {"seek", guarded<media_seek>},
         {"set_position", guarded<media_set_position>}, {"set_volume", guarded<media_set_volume>},
         {"set_rate", guarded<media_set_rate>}, {"set_shuffle", guarded<media_set_shuffle>},

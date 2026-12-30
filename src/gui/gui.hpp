@@ -9,9 +9,11 @@
 #include <array>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <poll.h>
 #include <sys/types.h>
@@ -60,7 +62,7 @@ struct Element {
     Box clip, box;
     int end = 0, parent = -1;
     Kind kind = Kind::box;
-    bool arrange_dirty = true, text_dirty = true, image_notified = false;
+    bool arrange_dirty = true, text_dirty = true, image_notified = false, has_growing_children = false;
     double intrinsic_width = -1, measured_width = -1, measured_height = 0;
     double width = -1, height = -1, grow = 0, padding = 0, gap = 0, radius = 0;
     double x = 0, y = 0, border_width = 0;
@@ -117,7 +119,9 @@ struct Surface {
     Surface& operator=(const Surface&) = delete;
     Gui* const gui;
     const std::uint64_t id;
-    std::uint64_t revision = 0, parent = 0;
+    std::uint64_t revision = 0;
+    Surface* parent = nullptr;
+    Surface* child = nullptr;
     std::uint64_t accessible_change = 1;
     wl_surface* native = nullptr;
     xdg_surface* xdg = nullptr;
@@ -140,7 +144,7 @@ struct Surface {
     std::vector<std::uint32_t> outputs;
     std::vector<Element> elements;
     std::vector<int> named_elements, image_elements, scroll_elements, range_elements;
-    std::vector<int> pending_text_heights;
+    std::vector<int> pending_text;
     int width = 0, height = 0, pending_width = 0, pending_height = 0;
     PopupPlacement popup_placement;
     int popup_x = 0, popup_y = 0, pending_popup_x = 0, pending_popup_y = 0;
@@ -149,6 +153,7 @@ struct Surface {
     SurfaceFocus reported_focus;
     int scale_120 = 120;
     int focused = -1, pressed = -1;
+    std::optional<PangoRectangle> caret;
     double drag_offset = 0;
     int key_pressed = -1;
     std::uint32_t key_seat = 0, key_code = 0, key_serial = 0;
@@ -156,7 +161,8 @@ struct Surface {
     std::uint32_t press_serial = 0, press_seat = 0;
     bool press_touch = false;
     bool closed = false, configured = false, dirty = true, waiting_buffer = false;
-    bool images_pending = false;
+    enum class ImageWork { idle, changed, loading };
+    ImageWork image_work = ImageWork::idle;
     bool configure_pending = false, close_pending = false, grab_pending = false;
     bool mapped = false, commit_pending = false, popup_reposition_pending = false;
     bool dismiss_focus_loss = false, dismiss_escape = false, dismiss_grab_cleared = false, focus_seen = false;
@@ -167,7 +173,7 @@ struct Surface {
     double scale() const { return scale_120 / 120.0; }
     bool frame_ready() const { return configured && !frame && !waiting_buffer && !closed && !close_pending; }
     bool layout_pending() const {
-        return !pending_text_heights.empty() ||
+        return !pending_text.empty() ||
             (!elements.empty() && (elements.front().measured_width != width || elements.front().arrange_dirty));
     }
 };
@@ -270,13 +276,13 @@ struct Seat {
     std::uint64_t drag_surface = 0, drag_revision = 0;
     std::uint32_t drag_serial = 0;
     bool drag_dropped = false, drag_accepted = false;
-    xkb_keymap* keymap = nullptr;
     xkb_state* keys = nullptr;
     xkb_compose_state* compose = nullptr;
-    std::uint64_t pointer_surface = 0, keyboard_surface = 0, ime_surface = 0;
+    std::uint64_t pointer_surface = 0, ime_surface = 0;
     std::uint64_t ime_revision = 0, ime_edit = 0, ime_applied_edit = 0;
     std::uint64_t keyboard_generation = 0;
-    std::array<std::uint64_t, 32> keyboard_tree{};
+    std::array<std::uint64_t, regular_surface_limit + 1> keyboard_tree{};
+    std::uint64_t keyboard_surface() const { return keyboard_tree.front(); }
     std::array<int, 4> ime_cursor{};
     int ime_element = -1;
     std::uint32_t ime_serial = 0, repeat_key = 0, serial = 0;
@@ -378,25 +384,33 @@ struct Gui {
     std::array<std::shared_ptr<CaptureBinding>, 8> capture_bindings;
     std::array<std::shared_ptr<struct MediaFileBinding>, 4> media;
     std::vector<std::shared_ptr<struct ImageLoadBinding>> image_loads;
+    std::weak_ptr<Image> last_load;
+    std::size_t image_mismatch = 0;
     std::size_t capture_bytes = 0;
     bool capture_workspaces_ready = false;
     std::vector<std::unique_ptr<Buffer>> buffers;
     std::vector<std::unique_ptr<Output>> outputs;
     std::vector<std::unique_ptr<Seat>> seats;
-    std::array<Input, 256> events;
-    std::size_t event_count = 0, buffer_bytes = 0, wait_offset = static_cast<std::size_t>(-1);
+    static constexpr std::size_t event_limit = 256;
+    std::vector<Input> events;
+    std::size_t buffer_bytes = 0, wait_offset = static_cast<std::size_t>(-1);
     std::uint64_t next_surface = 0;
     std::uint32_t protocols = 0;
     bool read_prepared = false, outputs_pending = true, focus_pending = false, stopping = false;
     const char* error = nullptr;
     int on_outputs = -2;
-    Seat* event_seat = nullptr;
-    std::uint32_t event_serial = 0;
-    std::uint64_t event_surface = 0;
-    bool event_press = false;
+    struct {
+        Seat* seat = nullptr;
+        std::uint32_t serial = 0;
+        std::uint64_t surface = 0;
+        bool press = false;
+    } input;
     Images images;
     explicit Gui(RuntimeContext& state);
     ~Gui();
+    void cancel_read() noexcept {
+        if (std::exchange(read_prepared, false)) wl_display_cancel_read(display);
+    }
 };
 
 bool start_gui(RuntimeContext& state);
@@ -419,9 +433,12 @@ void dirty(Surface& surface);
 enum Damage { unchanged, accessibility_changed, paint_changed, placement_changed, geometry_changed, shaping_changed };
 void invalidate_element(Surface& surface, int index, Damage change = paint_changed);
 
+inline bool is_control(Kind kind) {
+    return kind == Kind::button || kind == Kind::toggle || kind == Kind::slider || kind == Kind::input;
+}
+
 inline bool focusable(const Element& element) {
-    return element.enabled && (element.kind == Kind::button || element.kind == Kind::toggle ||
-        element.kind == Kind::slider || element.kind == Kind::input);
+    return element.enabled && is_control(element.kind);
 }
 
 inline bool valid_text(std::string_view text, std::size_t limit = max_text) {
@@ -442,20 +459,20 @@ void close_surface(Surface& surface);
 void request_surface_close(Surface& surface, const char* reason = nullptr);
 void cancel_surface_input(Surface& surface, bool descendants = false);
 SurfaceFocus surface_focus(const Surface& surface);
-int dispatch_close(Surface& surface);
+int dispatch_closes(Gui& gui);
 int dispatch_activation(Surface& surface);
 void retire_surface(std::unique_ptr<Surface>& slot);
 void reposition_popup(Surface& surface);
 void initialize_popup(Surface& surface);
 int notify_surface(Surface& surface, const int& callback, std::optional<std::uint64_t> grab_generation = {});
-int notify_element(Surface& surface, int index, const char* kind, std::shared_ptr<Image> loaded = {});
+int notify_element(Surface& surface, int index);
+int control_at(const Surface& surface, double x, double y);
 void register_surfaces(lua_State* lua);
 
 void layout(Surface& surface);
 void ensure_text_layout(Gui& gui, Element& element);
 void reveal_focus(Surface& surface, bool native);
 int layout_index(const Element& element, int index);
-PangoRectangle input_cursor(const Element& element);
 void render(Surface& surface);
 wl_buffer* create_shm_buffer(wl_shm* shm, int width, int height, std::uint32_t format, void*& mapping);
 
@@ -466,7 +483,6 @@ void cancel_touch(Seat& seat);
 void attach_seat_services(Seat& seat);
 void destroy_seat(Seat& seat);
 void update_ime(Seat& seat);
-int process_input(Surface& surface, Input& event);
 int dispatch_input(Gui& gui);
 int dispatch_clipboard(Gui& gui);
 int dispatch_scroll(Surface& surface);

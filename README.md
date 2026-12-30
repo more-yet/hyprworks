@@ -4,20 +4,29 @@ Hyprworks runs Lua applications on Linux and Hyprland. Use the `hyprworks`
 command, embed the Lua runtime in C++23, or use the native library directly.
 See the [API guide](API.md) for Lua functions and C++ integration.
 
-## Upgrading to 1.3
+## Version 2.0
 
-Lua applications using the documented 1.0–1.2 API can keep their existing
-entry and modules. Version 1.3 reduces work during text updates, reuses
-unchanged file contents under memory pressure and shares large output strings
-across results from the same child process. Each file read still reads and
-checks the current bytes. Each process result is a separate Lua table.
+Three Lua contracts changed in 2.0:
 
-Rebuild C++ clients for 1.3.0. The libraries use full-version SONAMEs and
+- [Input and element events](API.md#surfaces-and-elements) include only fields
+  that apply to their kind. For example, a key event has no `x` or `y`.
+- [One-shot Hyprland calls](API.md#headless-hyprland-ipc) are now named
+  `list_windows`, `window_action` and `switch_workspace`. These replace
+  `clients`, `window` and `workspace`, respectively. `windows()` and
+  `workspaces()` still return observers.
+- [Observers](API.md#native-state-and-operations) return `true` or `nil, error`
+  from `refresh()`. Check the result before waiting for changes.
+
+Use `surface:hit_id(x, y)`, `surface:focused_id()` and `element:contains(x, y)`
+to query controls directly. Layers can omit dimensions that fill between
+opposite edges. Scroll containers and sliders default to vertical.
+
+Rebuild C++ clients for 2.0.0. The libraries use full-version SONAMEs and
 the [CMake package](API.md#embedding) requires an exact version. Packagers
-must include `hyprworks-record-1.3.0.so` and keep the FFmpeg dependency.
+must include `hyprworks-record-2.0.0.so` and keep the FFmpeg dependency.
 
 The documented Lua API and command-line options are the compatibility
-contract for 1.x. Minor releases may add fields, methods and options.
+contract for 2.x. Minor releases may add fields, methods and options.
 Applications should ignore unfamiliar fields. Incompatible changes to
 these contracts require a new major version.
 

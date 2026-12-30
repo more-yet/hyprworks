@@ -73,11 +73,6 @@ int power_restart(lua_State* lua) {
     return operation_result(lua, result);
 }
 
-int power_refresh(lua_State* lua) {
-    power_handle(lua).connection.refresh();
-    return 0;
-}
-
 int power_close(lua_State* lua) {
     auto& binding = power_handle(lua, true);
     binding.connection.stop();
@@ -92,7 +87,7 @@ void register_upower(lua_State* lua) {
     const luaL_Reg power_methods[] = {
         {"snapshot", guarded<power_snapshot>}, {"status", guarded<power_status>},
         {"on_change", guarded<observe_change<power_handle>>}, {"on_status", guarded<observe_status<power_handle>>},
-        {"refresh", guarded<power_refresh>}, {"restart", guarded<power_restart>}, {"close", guarded<power_close>}, {nullptr, nullptr}
+        {"refresh", guarded<refresh_observer<power_handle>>}, {"restart", guarded<power_restart>}, {"close", guarded<power_close>}, {nullptr, nullptr}
     };
     userdata_methods(lua, power_methods);
     lua_pushcfunction(lua, guarded<power_close>); lua_setfield(lua, -2, "__close");

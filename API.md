@@ -1,6 +1,7 @@
 # Hyprworks API guide
 
-See [README.md](README.md) for installation and command-line options.
+See [README.md](README.md) for installation, command-line options and
+[changes in 2.0](README.md#version-20).
 
 ## Entry and lifetime
 
@@ -21,6 +22,16 @@ Automatic reload compiles the entry and previously loaded local modules
 (256 paths total). Read or syntax errors leave the current invocation running.
 After deleting a module, remove its import and use SIGHUP or `hw.reload()` to
 bypass this check. New imports and execution errors can stop the replacement.
+
+### Choosing an asynchronous API
+
+| Task | Return value | Delivery |
+|---|---|---|
+| [Run a finite operation](#finite-operations) | Operation handle | A final callback argument receives records and completion. `cancel()` stops delivery. |
+| [Observe state](#native-state-and-operations) | Observer handle | `on_change` signals when to read `snapshot()`. `on_status` tracks the connection. |
+| [Submit an observer action](#native-state-and-operations) | Action ID | Match the ID in `on_result` to the submitted request. |
+| [Capture frames](#workspace-captures) | Capture handle | The callback receives frames until completion or `close()`. |
+| [Record media](#screenshots-and-recording) | Media handle | `stop()` finalizes the file and delivers a result. `close()` cancels delivery. |
 
 ## Finite operations
 
@@ -145,16 +156,18 @@ ends delivery. Up to 64 watches share the invocation's event loop.
 
 ### Headless Hyprland IPC
 
-These operations work without a GUI. Supply the final callback as above.
+These one-shot operations work without a GUI. Supply the final callback as
+above. For ongoing changes, use the [window catalog](#window-catalog) or
+[workspace observer](#hyprland-workspaces).
 
-- `hw.hyprland.clients()` emits `window` records with `address`, `stable_id`,
+- `hw.hyprland.list_windows()` emits `window` records with `address`, `stable_id`,
   `class`, `title`, `width`, `height`, `output`, optional `workspace`, and
   boolean `mapped` and `focused` flags. Use current addresses for commands;
   addresses can be reused after a window closes.
-- `hw.hyprland.workspace(target)` focuses a workspace, asking Hyprland to
-  create it if absent. `workspaces:switch(type, address)` still requires
+- `hw.hyprland.switch_workspace(target)` focuses a workspace, asking Hyprland to
+  create it if absent. `workspaces:switch(type, address)` requires
   an existing workspace in the observer snapshot.
-- `hw.hyprland.window(address, action, ...)` accepts `"focus"`, `"close"`,
+- `hw.hyprland.window_action(address, action, ...)` accepts `"focus"`, `"close"`,
   `"move", x, y`, `"resize", width, height`, `"fullscreen", boolean` or
   `"workspace", target`. Coordinates are absolute. Workspace moves leave
   focus on the current workspace. Completion reports the compositor reply.
@@ -171,17 +184,24 @@ These operations work without a GUI. Supply the final callback as above.
 
 ## Surfaces and elements
 
-Create up to 32 surfaces per invocation. Each requires integer `width` and
-`height` in logical units:
+Create up to 32 surfaces per invocation. Specify integer `width` and
+`height` in logical units. Windows and popups require both dimensions.
 
 - `hw.window(options)` accepts `title` and `app_id`.
 - `hw.layer(options)` requires `edge` (`top`, `bottom`, `left`, `right`, `all`),
   `layer` (`background`, `bottom`, `top`, `overlay`) and `keyboard` (`none`,
-  `exclusive`, `on_demand`). Set `output` by name. A zero dimension fills
-  the axis between opposite anchored edges.
+  `exclusive`, `on_demand`). Set `output` by name. Omit a dimension or set
+  it to zero to fill the axis between opposite anchored edges. Top and bottom
+  layers require a positive `height`; left and right layers require a positive
+  `width`. An `all` layer can omit both. `margin` applies to all edges.
+  Use `exclusive_zone` to set a reservation explicitly or `exclusive = true`
+  to reserve the layer's thickness plus its margin. An `all` layer cannot
+  reserve space.
 - `hw.popup(options)` requires a configured `parent`. Use `x` and `y` relative
   to the parent. `popup:reposition{ x = ..., y = ..., width = ..., height = ... }`
-  updates placement. Each parent can have one popup at a time.
+  updates placement. Each parent can have one popup at a time. Request
+  `grab = true` during a parent input callback with a valid seat and serial.
+  Nested grabs require the same seat and a grabbed parent popup.
 
 Set these callbacks at creation or use the method of the same name, such as
 `surface:on_frame(callback)`. Pass `nil` to unsubscribe.
@@ -191,12 +211,54 @@ Set these callbacks at creation or use the method of the same name, such as
 | `on_configure(surface)` | After configuration or a size, scale or output change. Read `surface:state()` for current values. |
 | `on_frame(surface)` | After pending configuration, before drawing. The compositor sets the pace and may pause hidden surfaces. Use `hw.monotonic()` for elapsed time. |
 | `on_focus_change(surface)` | When keyboard focus changes. `focused` refers to the surface; `focus_within` includes its popups. |
+| `on_grab_cleared(surface)` | When the compositor clears the root's focus grab or another root takes it. |
 | `on_input(surface, event)` | Return `true` to consume a key, button, motion or axis event. `false` or `nil` allows default handling. |
 | `on_close(surface)` | Before compositor closure or dismissal, children first. Read `surface:state().close_reason` here. Explicit `surface:close()` skips this callback. |
 
 On a configured root surface, `surface:grab_focus()` includes its popups.
-Set `on_grab_cleared(surface)` at creation to handle loss of the grab.
 `surface:release_focus()` releases it without calling back.
+An XDG popup grab and a root focus grab are mutually exclusive.
+Set `dismiss_on_escape`, `dismiss_on_focus_loss` or `dismiss_on_grab_cleared`
+at creation to request automatic dismissal. All default to `false`.
+
+`surface:set_input_region(rectangles)` sets the surface's pointer and touch
+input area at the next commit. Pass up to 256 `{x, y, width, height}` records
+with integer fields in surface-local logical units. An empty array makes
+the surface ignore pointer and touch input. Pass `nil` to restore the full
+surface. This region controls compositor delivery; `hit_id` and `contains`
+query the element tree independently.
+
+Each `on_input` event has `kind` and `seat`. Other fields depend on the
+kind. An absent field is `nil`. Coordinates are in surface-local logical units.
+
+| Kind | Additional fields |
+|---|---|
+| `motion` | `x`, `y`, `touch` |
+| `button` | `x`, `y`, `touch`, numeric `button`, `pressed` |
+| `leave` | `touch` |
+| `axis` | `x`, `y`, `delta`, `horizontal` |
+| `key` | `key` (XKB name), `pressed`, `repeated`, `ctrl`, `alt`, `shift` |
+| `focus`, `blur`, `drag_leave` | None |
+| `drag_enter`, `drag_motion` | `x`, `y` and, for a data offer, `types` and `actions` |
+| `drop` | `types` and `actions` when a data offer is present |
+
+`surface:hit_id(x, y)` uses the same clipped bounds and drawing order as
+a primary-button press. It returns the ID of the topmost enabled button,
+toggle, slider or input at that point. `surface:focused_id()` returns the
+ID of the surface's focused control. Both return `nil` if there is no
+such control or it has no ID. A closed surface returns `nil, error`.
+`element:contains(x, y)` checks the element's clipped rectangle, including
+the left and top edges and excluding the right and bottom edges. It does
+not check whether another element covers the point.
+
+```lua
+surface:on_input(function(s, event)
+    if event.kind == "motion" then
+        local id = s:hit_id(event.x, event.y)
+        if id then print(id, id == s:focused_id()) end
+    end
+end)
+```
 
 `hw.on_outputs(callback)` calls `callback()` initially and on changes.
 `hw.outputs()` returns records with a name, numeric `id` and integer `scale`.
@@ -216,8 +278,17 @@ operation to retain focus, text, selection, values and scrolling for matching
 IDs and kinds. Explicit values take precedence. Each tree allows 2,048 elements,
 32 levels and 1 MiB of strings. Nonempty IDs must be unique within the tree.
 
-Buttons call `on_activate(element, event)` on activation. Inputs, toggles,
-sliders and scroll containers use `on_change`; images use `on_loaded`.
+Element callbacks receive `(element, event)`. The event has a `kind` and,
+when dispatched during seat input, `seat`.
+
+| Element | Callback | `event.kind` | Additional fields |
+|---|---|---|---|
+| Button | `on_activate` | `activate` | None |
+| Input | `on_change` | `change` | `text` |
+| Toggle, slider | `on_change` | `change` | `value` |
+| Scroll container | `on_change` | `change` | `scroll` |
+| Image | `on_loaded` | `loaded` | `error` on failure |
+
 Buttons activate on Space or Enter release; toggles change on Space release.
 Focus and tree changes cancel pending activations. `on_input` reports key
 repetition in `event.repeated`. The first touch per seat produces button and
@@ -228,6 +299,11 @@ height = h, channels = 4}`. Use 3 channels for RGB or 4 for RGBA with
 straight alpha. Supply tightly packed rows, one byte per channel, up to
 4096 pixels per axis and 8 MiB total. RGBA input and output share one
 allocation in the [image budget](#images).
+
+Within one `set_content` or `replace_children` call, image elements with
+identical encoded `data` and `pixels` can share a decode. Each element
+keeps its own `on_loaded` callback. This does not apply to raw pixels,
+file paths, themed icons or separate `hw.media.load_image` calls.
 
 ### Appearance and range controls
 
@@ -267,7 +343,8 @@ They return `true` or `nil, error` for a stale handle, a non-input element,
 an invalid UTF-8 boundary, invalid text or an exceeded size limit. Failed edits
 leave the input unchanged.
 
-Sliders and scroll containers require a boolean `horizontal`. A slider owns
+Sliders and scroll containers are vertical by default. Set `horizontal = true`
+for a horizontal axis. A slider owns
 normalized range state and positions its direct child marked `thumb = true`.
 Its children are drawing/layout elements: boxes, rows, columns, text and images.
 Other children draw the track or labels. `step` supplies the keyboard
@@ -276,9 +353,12 @@ A scrollbar is a slider whose `scroll_target` names a scroll container in a
 separate tree branch. Scrollbar thumb length defaults to
 the viewport/content ratio; explicit dimensions override it. Nested scroll
 containers pass remaining movement to ancestors and coalesce `on_change`
-with clamped offsets. `element:state()` exposes range, press, focus,
-text and geometry. Preserved sliders retain drag state while their relationships
-remain compatible.
+with clamped offsets. Preserved sliders retain drag state while their
+relationships remain compatible.
+
+`element:state()` returns a snapshot with `x`, `y`, `width`, `height`,
+`text`, `value`, `scroll`, `scroll_limit`, `pressed` and `focused`.
+Inputs also include `anchor` and `cursor`.
 
 Elements accept `accessibility = {name, description, hidden, role}`. Roles are
 `auto`, `group`, `label`, `image`, `button`, `checkbox`, `slider`, `textbox`,
@@ -320,6 +400,12 @@ initial delivery.
 
 Observers deliver pending status, change and action callbacks in that order.
 Each action result is consumed once, by its callback or by `close()`.
+
+On an open observer that supports `refresh()`, the method returns `true`
+when the connection accepts a refresh request or `nil, error` if it cannot.
+Requests can coalesce. An unchanged snapshot may produce no `on_change`
+callback. Use `restart()` to reconnect. Calling `refresh()` on a closed
+handle raises a Lua error.
 
 `hw.upower()` is read-only. Its snapshot contains `revision`, `on_battery`,
 `lid_present`, `lid_closed`, the aggregate `display` device and `devices`.
@@ -1331,6 +1417,8 @@ assert(p:close_input())
    process group through its pidfd. For canonical terminal EOF,
   send the configured EOF character (normally `"\4"`). `hangup()` closes the
   master immediately and continues watching the child until exit or timeout.
+- `p:running()` is true while the runtime tracks the child, including
+  while it drains pending output before publishing the result.
 - `p:on_exit(callback)` delivers `(p, result)` after pending output. `result`
   includes `outcome`, `exit_code`, `signal`, `stdout`, `stderr`, `truncated`,
   `stdin_discarded` and an optional `error`. `p:result()` returns the same
@@ -1433,8 +1521,8 @@ Clipboard and drag-and-drop share these limits.
 
 #### Drag-and-drop
 
-Surface `on_input` receives `drag_enter`, `drag_motion`, `drag_leave` and `drop`,
-including seat, coordinates and offered `types`. During enter/motion,
+Surface `on_input` receives `drag_enter`, `drag_motion`, `drag_leave` and `drop`.
+Use the latest enter or motion coordinates for the drop location. During enter/motion,
 `hw.clipboard.drag_accept(seat, mime)` accepts copy delivery; pass `nil` to reject.
 During drop, `hw.clipboard.drag_read(seat, mime, {limit = bytes}, callback)` receives up to
 16 MiB and finishes the protocol transaction after successful EOF.
@@ -1631,7 +1719,11 @@ Options accept `path` or encoded `data`. `max_width` and `max_height` default to
 `pixels` for their rasterization width. Completion receives `(operation, result)`
 with `success`, `error` and, on success, `source`, `width` and `height`.
 The operation closes after delivery; `close()` cancels delivery and discards
-unfinished work. Delivered sources retain their own pixels.
+unfinished work. Each load reads and decodes its input. When the Lua heap
+is at least 4 MiB, results up to 8 MiB of decoded pixels can share storage
+with a previous result after matching dimensions and every pixel byte.
+Each source has an independent lifetime. The comparison holds no images
+alive between loads.
 
 An invocation admits 16 loads through the shared 32-entry decode queue.
 Encoded input is bounded to 8 MiB; raster images to 8192 per axis and 16 million
@@ -1666,6 +1758,9 @@ Large reads share the external string storage policy described for `hw.fs.read`.
 {source = image, x = ..., y = ..., width = ..., height = ...}, ...}}`
 composes 1–8 images over black, with scaling and clipping. Dimensions are at most
 8192 per axis and 16 million pixels in total; all sources share the image budget.
+If the last layer is fully opaque, starts at `(0, 0)` and matches the canvas
+without scaling, the result shares that layer's immutable pixels. The two
+handles can be kept or released independently.
 
 `hw.media.record({path = ..., output = name,
 max_fps = 30, crop = {x = ..., y = ..., width = ..., height = ...}}, callback)`
@@ -1715,7 +1810,7 @@ failure reports that the file was published but durability is uncertain.
 
 ## Embedding
 
-Use `find_package(hyprworks 1.3.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
+Use `find_package(hyprworks 2.0.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
 The shared libraries use full-version SONAMEs. Rebuild native clients for each
@@ -1736,6 +1831,10 @@ a fresh invocation. Otherwise read `exit_code()`. Keep the invocation alive
 through cross-thread calls to `request_quit()` and `request_reload()`.
 
 Native-only hosts drive each connection's `prepare_wait()` and `dispatch()`.
+`refresh()` returns `std::expected<void, std::string>` for service observers
+and `std::expected<void, hyprland::Error>` for `WorkspaceConnection`.
+Success means that the connection accepted the request. Read the snapshot
+after dispatch to observe changes.
 If the host queues events, pass the undelivered count as `retained` to
 `dispatch` for Polkit, shortcuts and menus, and to `prepare_wait`, `invoke`
 and `close` for notifications. It defaults to zero.

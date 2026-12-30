@@ -523,26 +523,25 @@ int Accessibility::dispatch(const WaitSet& wait) {
             if (!node.surface || node.surface->revision != target.revision || !visible(*node.surface, node.index)) continue;
             auto& item = *element(node);
             if (!item.enabled) continue;
-            const char* notification = nullptr;
+            bool notify = false;
             switch (command.kind) {
                 case Action::Kind::activate:
                     if (item.kind == Kind::toggle) toggle(*node.surface, node.index);
-                    notification = item.kind == Kind::button ? "activate" : "change";
+                    notify = true;
                     break;
                 case Action::Kind::focus: focus(*node.surface, node.index); reveal_focus(*node.surface, false); break;
                 case Action::Kind::value:
-                    if (change_range(*node.surface, node.index, command.value)) notification = "change";
+                    notify = change_range(*node.surface, node.index, command.value);
                     break;
                 case Action::Kind::text:
-                    if (!item.password && replace_text(*node.surface, item, 0, static_cast<int>(item.text.size()), command.text))
-                        notification = "change";
+                    notify = !item.password && replace_text(*node.surface, item, 0, static_cast<int>(item.text.size()), command.text);
                     break;
                 case Action::Kind::selection:
                     if (item.edit_revision != command.edit) continue;
                     set_selection(*node.surface, node.index, command.begin, command.end);
                     continue;
             }
-            if (notification && notify_element(*node.surface, node.index, notification) < 0) return -1;
+            if (notify && notify_element(*node.surface, node.index) < 0) return -1;
             if (gui.owner.requests.load(std::memory_order_relaxed)) return 0;
         }
         if (!embedded) return 0;

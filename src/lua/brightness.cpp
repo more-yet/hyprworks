@@ -43,7 +43,6 @@ int close(lua_State* lua) {
 int restart(lua_State* lua) {
     return restart_queued_observer(lua, handle(lua, true), "brightness results await delivery");
 }
-int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 int set_brightness(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
     const auto value = check_integer(lua, 3);
@@ -65,7 +64,7 @@ void register_brightness(lua_State* lua) {
         {"snapshot", guarded<snapshot>}, {"status", guarded<queued_status<handle>>},
         {"on_change", guarded<observe_change<handle>>}, {"on_status", guarded<observe_status<handle>>},
         {"on_result", guarded<observe_result<handle>>},
-        {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
+        {"refresh", guarded<refresh_observer<handle>>}, {"restart", guarded<restart>}, {"close", guarded<close>},
         {"set_brightness", guarded<set_brightness>}, {"cancel", guarded<cancel>}, {nullptr, nullptr},
     };
     userdata_methods(lua, methods);

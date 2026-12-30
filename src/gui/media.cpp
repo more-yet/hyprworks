@@ -1,3 +1,4 @@
+#include "../lua/bytes.hpp"
 #include "../lua/dispatch.hpp"
 #include "../lua/dbus_value.hpp"
 #include "../native/helper.hpp"
@@ -52,6 +53,21 @@ void record(MediaJob& job, int fps, const std::array<std::string, 2>& sources) {
 
 const std::shared_ptr<Image>& checked_image(lua_State* lua, int index) {
     return *static_cast<std::shared_ptr<Image>*>(luaL_checkudata(lua, index, image_type));
+}
+
+void reuse_loaded_image(Gui& gui, std::shared_ptr<Image>& image) {
+    constexpr int min_heap_kib = 4096;
+    constexpr std::size_t max_compare_bytes = 8 * 1024 * 1024;
+    if (image->bytes > max_compare_bytes || lua_gc(gui.owner.lua, LUA_GCCOUNT) < min_heap_kib) return;
+
+    const auto pixels = [](const Image& source) {
+        return std::string_view(reinterpret_cast<const char*>(cairo_image_surface_get_data(source.surface)), source.bytes);
+    };
+    auto last = gui.last_load.lock();
+    if (last && last->width == image->width && last->height == image->height &&
+        same_bytes(pixels(*image), pixels(*last), gui.image_mismatch)) {
+        image = std::move(last);
+    } else gui.last_load = image;
 }
 
 int image_load_close(lua_State* lua) {
@@ -193,6 +209,17 @@ int image_pixel(lua_State* lua) {
     return 3;
 }
 
+bool pixels_opaque(const Image& image) {
+    const auto* pixels = reinterpret_cast<const std::uint32_t*>(cairo_image_surface_get_data(image.surface));
+    for (int y = 0; y < image.height; ++y) {
+        std::uint32_t mask = UINT32_MAX;
+        for (int x = 0; x < image.width; ++x) mask &= pixels[x];
+        if ((mask >> 24) != 255) return false;
+        pixels += image.width;
+    }
+    return true;
+}
+
 int compose_images(lua_State* lua) {
     luaL_checktype(lua, 1, LUA_TTABLE);
     const auto width = static_cast<int>(integer_field(lua, 1, "width", std::nullopt, 1, 8192));
@@ -219,20 +246,42 @@ int compose_images(lua_State* lua) {
         }
         return 0;
     }, 0, 0, 1) < 0) return -1;
-    auto image = std::make_shared<Image>(gui_state(lua).images);
+    auto& gui = gui_state(lua);
+    const auto matches_canvas = [&](const Layer& layer) {
+        return layer.x == 0 && layer.y == 0 && layer.width == width && layer.height == height &&
+            layer.image->width == width && layer.image->height == height;
+    };
+    auto remaining = std::span(layers).first(count);
+    if (matches_canvas(remaining.back())) {
+        const auto& top = remaining.back().image;
+        if (!top->opaque.has_value()) top->opaque = pixels_opaque(*top);
+        if (*top->opaque)
+            return protected_call(lua, [&](lua_State* lua) { return push_image_reference(lua, top); }, 1);
+    }
+
+    auto image = std::make_shared<Image>(gui.images);
     collect_images(lua, image->images, static_cast<std::size_t>(width * height) * 4);
     image->width = width; image->height = height; image->allocate();
-    std::unique_ptr<cairo_t, decltype(&cairo_destroy)> painter(cairo_create(image->surface), cairo_destroy);
-    cairo_set_source_rgb(painter.get(), 0, 0, 0); cairo_paint(painter.get());
-    for (const auto& layer : std::span(layers).first(count)) {
-        cairo_save(painter.get());
-        cairo_rectangle(painter.get(), layer.x, layer.y, layer.width, layer.height); cairo_clip(painter.get());
-        cairo_translate(painter.get(), layer.x, layer.y);
-        cairo_scale(painter.get(), double(layer.width) / layer.image->width, double(layer.height) / layer.image->height);
-        cairo_set_source_surface(painter.get(), layer.image->surface, 0, 0); cairo_paint(painter.get());
-        cairo_restore(painter.get());
+    auto* target = reinterpret_cast<std::uint32_t*>(cairo_image_surface_get_data(image->surface));
+    if (matches_canvas(remaining.front())) {
+        const auto* source = reinterpret_cast<const std::uint32_t*>(cairo_image_surface_get_data(remaining.front().image->surface));
+        for (int i = 0; i < width * height; ++i) target[i] = source[i] | 0xff000000u;
+        remaining = remaining.subspan(1);
+    } else std::fill_n(target, width * height, 0xff000000u);
+    cairo_surface_mark_dirty(image->surface);
+    if (!remaining.empty()) {
+        std::unique_ptr<cairo_t, decltype(&cairo_destroy)> painter(cairo_create(image->surface), cairo_destroy);
+        for (const auto& layer : remaining) {
+            cairo_save(painter.get());
+            cairo_rectangle(painter.get(), layer.x, layer.y, layer.width, layer.height); cairo_clip(painter.get());
+            cairo_translate(painter.get(), layer.x, layer.y);
+            cairo_scale(painter.get(), double(layer.width) / layer.image->width, double(layer.height) / layer.image->height);
+            cairo_set_source_surface(painter.get(), layer.image->surface, 0, 0); cairo_paint(painter.get());
+            cairo_restore(painter.get());
+        }
+        if (cairo_status(painter.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(painter.get())));
     }
-    if (cairo_status(painter.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(painter.get())));
+    image->opaque = true;
     image->publish();
     return protected_call(lua, [&](lua_State* lua) { return push_new_image(lua, image); }, 1);
 }
@@ -415,6 +464,10 @@ int dispatch_media(Gui& gui) {
     for (auto& slot : std::span(gui.image_loads)) {
         auto binding = slot;
         if (!binding || !binding->image->ready()) continue;
+        if (binding->image->surface) {
+            std::string{}.swap(binding->image->path);
+            reuse_loaded_image(gui, binding->image);
+        }
         const auto image = binding->image;
         slot.reset();
         if (dispatch_callback(gui.owner.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {

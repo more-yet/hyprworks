@@ -206,7 +206,7 @@ const wl_registry_listener registry_listener{
             remove_idle_seat(gui, name);
             for (auto& surface : gui.surfaces)
                 if (surface && surface->popup_grab_seat == name) request_surface_close(*surface, "seat_removed");
-            enqueue(*seat, {.type = Input::Type::blur, .surface = seat->keyboard_surface});
+            enqueue(*seat, {.type = Input::Type::blur, .surface = seat->keyboard_surface()});
             enqueue(*seat, {.type = Input::Type::leave, .surface = seat->pointer_surface});
             cancel_touch(*seat);
             enqueue(*seat, {.type = Input::Type::ime_leave, .surface = seat->ime_surface,
@@ -265,7 +265,7 @@ bool synchronize(Gui& gui) {
             check_display(gui);
         }
     } catch (...) {
-        if (gui.read_prepared) { wl_display_cancel_read(gui.display); gui.read_prepared = false; }
+        gui.cancel_read();
         wl_callback_destroy(sync); throw;
     }
     wl_callback_destroy(sync);
@@ -316,7 +316,9 @@ int on_outputs(lua_State* lua) {
 
 }
 
-Gui::Gui(RuntimeContext& state) : owner(state), displays(std::make_unique<Displays>(*this)), images(state.wake_fd) {}
+Gui::Gui(RuntimeContext& state) : owner(state), displays(std::make_unique<Displays>(*this)), images(state.wake_fd) {
+    events.reserve(event_limit);
+}
 
 bool start_gui(RuntimeContext& state) {
     state.gui = std::make_unique<Gui>(state);
@@ -346,7 +348,7 @@ void close_gui(Gui& gui) noexcept {
     gui.stopping = true;
     gui.accessibility.reset();
     auto& state = gui.owner;
-    if (gui.read_prepared) { wl_display_cancel_read(gui.display); gui.read_prepared = false; }
+    gui.cancel_read();
     close_media(gui);
     gui.images.stop();
     gui.portal.reset();
@@ -403,7 +405,7 @@ void close_gui(Gui& gui) noexcept {
 }
 
 void begin_gui_shutdown(Gui& gui) {
-    if (gui.read_prepared) { wl_display_cancel_read(gui.display); gui.read_prepared = false; }
+    gui.cancel_read();
     for (auto& binding : gui.media) if (binding && !binding->closed) binding->stop();
     for (auto& binding : gui.image_loads) if (binding) binding->image->cancelled = true;
     gui.images.request_stop();
@@ -428,12 +430,12 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
     gui.wait_offset = wait.append({wl_display_get_fd(gui.display), POLLIN, 0});
     gui.clipboard.prepare(wait);
     if (gui.accessibility) gui.accessibility->prepare(wait);
-    if (gui.event_count || gui.outputs_pending || gui.focus_pending) wait.include_deadline(Clock::time_point::min());
+    if (!gui.events.empty() || gui.outputs_pending || gui.focus_pending) wait.include_deadline(Clock::time_point::min());
     for (const auto& idle : gui.idle_notifications)
         if (idle && idle->pending) wait.include_deadline(Clock::time_point::min());
     for (const auto& seat : gui.seats) wait.include_deadline(seat->repeat_at);
     for (const auto& surface : gui.surfaces) if (surface) {
-        if (surface->activation && !surface->activation->native)
+        if (surface->image_work == Surface::ImageWork::changed || (surface->activation && !surface->activation->native))
             wait.include_deadline(Clock::time_point::min());
         if (surface->closed || surface->close_pending || (surface->configured && surface->configure_pending) || surface->grab_pending ||
             (surface->mapped && surface->popup_reposition_pending) ||
@@ -451,7 +453,7 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
     if (wl_display_flush(gui.display) < 0) {
         if (errno == EAGAIN) wait.fds[gui.wait_offset].events |= POLLOUT;
         else {
-            if (gui.read_prepared) { wl_display_cancel_read(gui.display); gui.read_prepared = false; }
+            gui.cancel_read();
             check_display(gui);
             throw std::runtime_error("cannot flush Wayland connection");
         }
@@ -489,8 +491,7 @@ int dispatch_gui(Gui& gui, const WaitSet& wait) {
         if (surface && !surface->closed && !surface->close_pending && surface->dismiss_focus_loss &&
             surface->focus_seen && !surface_focus(*surface).within)
             request_surface_close(*surface, "focus_lost");
-    for (auto& surface : gui.surfaces)
-        if (surface && surface->close_pending && dispatch_close(*surface) < 0) return -1;
+    if (dispatch_closes(gui) < 0) return -1;
     for (auto& surface : gui.surfaces) {
         if (!surface || surface->closed || !std::exchange(surface->grab_pending, false)) continue;
         const auto generation = surface->grab_generation;
@@ -498,19 +499,17 @@ int dispatch_gui(Gui& gui, const WaitSet& wait) {
         if (!surface->closed && !surface->grab && surface->grab_generation == generation && surface->dismiss_grab_cleared)
             request_surface_close(*surface, "grab_cleared");
     }
-    for (auto& surface : gui.surfaces)
-        if (surface && surface->close_pending && dispatch_close(*surface) < 0) return -1;
+    if (dispatch_closes(gui) < 0) return -1;
     if (gui.windows && deliver_observer(state.lua, *gui.windows) < 0) return -1;
     if (dispatch_captures(gui) < 0) return -1;
-    if (gui.images.decode_thread.joinable()) gui.images.wake_pending.exchange(false, std::memory_order_acquire);
+    const bool decoded = gui.images.wake_pending.exchange(false, std::memory_order_acquire);
     if (dispatch_media(gui) < 0) return -1;
     if (std::exchange(gui.outputs_pending, false) && gui.on_outputs >= 0 && !state.requests.load(std::memory_order_relaxed) &&
         call_no_args(state.lua, gui.on_outputs) < 0) return -1;
     if (dispatch_input(gui) < 0) return -1;
     if (dispatch_clipboard(gui) < 0) return -1;
     if (gui.accessibility && gui.accessibility->dispatch(wait) < 0) return -1;
-    for (auto& surface : gui.surfaces)
-        if (surface && surface->close_pending && dispatch_close(*surface) < 0) return -1;
+    if (dispatch_closes(gui) < 0) return -1;
     for (auto& surface : gui.surfaces) {
         if (!surface || surface->closed) continue;
         if (dispatch_activation(*surface) < 0) return -1;
@@ -518,7 +517,9 @@ int dispatch_gui(Gui& gui, const WaitSet& wait) {
         if (surface->configured && std::exchange(surface->configure_pending, false) &&
             notify_surface(*surface, surface->on_configure) < 0) return -1;
         if (surface->on_frame >= 0 && surface->frame_ready() && notify_surface(*surface, surface->on_frame) < 0) return -1;
-        if (surface->closed || !std::exchange(surface->images_pending, false)) continue;
+        using enum Surface::ImageWork;
+        if (surface->closed || surface->image_work == idle || (surface->image_work == loading && !decoded)) continue;
+        surface->image_work = idle;
         const auto revision = surface->revision;
         bool can_submit = true;
         for (std::size_t i = 0; !surface->closed && surface->revision == revision && i < surface->image_elements.size(); ++i) {
@@ -537,11 +538,13 @@ int dispatch_gui(Gui& gui, const WaitSet& wait) {
             if (element.image_notified) continue;
             if (can_submit) can_submit = gui.images.submit(element.image);
             if (!element.image->ready()) {
-                surface->images_pending = true;
+                if (surface->image_work == idle) surface->image_work = loading;
                 continue;
             }
-            element.image_notified = true; invalidate_element(*surface, index, geometry_changed);
-            if (notify_element(*surface, index, "loaded", element.image) < 0) return -1;
+            element.image_notified = true;
+            const bool sized = element.image->icon_size || (element.width >= 0 && element.height >= 0);
+            invalidate_element(*surface, index, sized ? paint_changed : geometry_changed);
+            if (notify_element(*surface, index) < 0) return -1;
         }
     }
     for (auto& surface : gui.surfaces)

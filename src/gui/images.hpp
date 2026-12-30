@@ -6,6 +6,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -24,6 +25,7 @@ struct Image {
     enum class State { pending, decoding, ready };
     std::atomic<State> state{State::pending};
     std::atomic<bool> cancelled{false};
+    std::optional<bool> opaque;
     explicit Image(Images& owner) : images(owner) {}
     void allocate();
     void set_data(std::string_view data);

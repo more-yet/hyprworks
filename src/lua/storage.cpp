@@ -83,7 +83,6 @@ int close(lua_State* lua) {
 int restart(lua_State* lua) {
     return restart_queued_observer(lua, handle(lua, true), "storage results await delivery");
 }
-int refresh(lua_State* lua) { handle(lua).connection.refresh(); return 0; }
 template<auto method> int action(lua_State* lua) {
     const auto id = check_uint64(lua, 2, 1);
     if (!lua_isnoneornil(lua, 3)) luaL_checktype(lua, 3, LUA_TBOOLEAN);
@@ -135,7 +134,7 @@ void register_storage(lua_State* lua) {
         {"snapshot", guarded<snapshot>}, {"status", guarded<queued_status<handle>>},
         {"on_change", guarded<observe_change<handle>>}, {"on_status", guarded<observe_status<handle>>},
         {"on_result", guarded<observe_result<handle>>},
-        {"refresh", guarded<refresh>}, {"restart", guarded<restart>}, {"close", guarded<close>},
+        {"refresh", guarded<refresh_observer<handle>>}, {"restart", guarded<restart>}, {"close", guarded<close>},
         {"mount", guarded<mount>}, {"unlock", guarded<text_action<&Connection::unlock>>}, {"cancel", guarded<cancel>},
         {"set_label", guarded<text_action<&Connection::set_label>>},
         {"unmount", guarded<action<&Connection::unmount>>}, {"lock", guarded<action<&Connection::lock>>},

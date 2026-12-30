@@ -15,7 +15,6 @@ struct PortalRemote {
     std::uint32_t devices, seat = 0, zone_set = 0;
     zwp_virtual_keyboard_v1* keyboard = nullptr;
     zwlr_virtual_pointer_v1* pointer = nullptr;
-    xkb_keymap* keymap = nullptr;
     xkb_state* state = nullptr;
     int keymap_fd = -1;
     std::uint32_t keymap_size = 0;

@@ -193,11 +193,11 @@ void PowerConnection::stop() noexcept {
     ++state_->generation;
 }
 
-void PowerConnection::refresh() {
-    if (state_->bus) {
-        state_->invalidate();
-        ++state_->generation;
-    }
+std::expected<void, std::string> PowerConnection::refresh() {
+    if (!state_->bus) return std::unexpected("UPower connection is not running");
+    state_->invalidate();
+    ++state_->generation;
+    return {};
 }
 
 WaitSet PowerConnection::prepare_wait() {

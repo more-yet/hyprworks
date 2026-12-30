@@ -22,6 +22,11 @@ Binding& check_observer(lua_State* lua, const char* metatable, bool allow_closed
 }
 
 template<auto Handle>
+int refresh_observer(lua_State* lua) {
+    return operation_result(lua, Handle(lua, false).connection.refresh());
+}
+
+template<auto Handle>
 int observe_status(lua_State* lua) {
     auto& binding = Handle(lua, false);
     binding.status_pending = replace_callback(lua, 2, binding.on_status, binding.closed);

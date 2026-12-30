@@ -93,11 +93,6 @@ int desktop_snapshot(lua_State* lua) {
     }, 1);
 }
 
-int desktop_refresh(lua_State* lua) {
-    desktop_handle(lua).connection.refresh();
-    return 0;
-}
-
 int desktop_restart(lua_State* lua) {
     auto& binding = desktop_handle(lua, true);
     const auto result = restart_observer(binding);
@@ -199,7 +194,7 @@ void register_desktop(lua_State* lua) {
     const luaL_Reg desktop_methods[] = {{"status", guarded<desktop_status>}, {"snapshot", guarded<desktop_snapshot>},
         {"on_status", guarded<observe_status<desktop_handle>>}, {"on_change", guarded<observe_change<desktop_handle>>},
         {"on_result", guarded<observe_result<desktop_handle>>},
-        {"refresh", guarded<desktop_refresh>}, {"restart", guarded<desktop_restart>},
+        {"refresh", guarded<refresh_observer<desktop_handle>>}, {"restart", guarded<desktop_restart>},
         {"launch", guarded<desktop_launch>}, {"cancel", guarded<desktop_cancel>}, {"close", guarded<desktop_close>}, {nullptr, nullptr}};
     userdata_methods(lua, desktop_methods);
     lua_pushcfunction(lua, guarded<desktop_close>); lua_setfield(lua, -2, "__close");

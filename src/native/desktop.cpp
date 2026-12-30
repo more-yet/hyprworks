@@ -187,7 +187,11 @@ std::optional<ActionResult> DesktopEntries::stop() noexcept {
     return result;
 }
 
-void DesktopEntries::refresh() { if (state_->monitor) state_->refresh_at = Clock::time_point::min(); }
+std::expected<void, std::string> DesktopEntries::refresh() {
+    if (!state_->monitor) return std::unexpected("desktop entry monitor is not running");
+    state_->refresh_at = Clock::time_point::min();
+    return {};
+}
 const Status& DesktopEntries::status() const noexcept { return state_->status; }
 std::shared_ptr<const Snapshot> DesktopEntries::snapshot() const noexcept { return state_->snapshot; }
 

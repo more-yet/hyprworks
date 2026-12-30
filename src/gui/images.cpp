@@ -130,7 +130,10 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         if (!png_image_finish_read(&png, nullptr, pixels, cairo_image_surface_get_stride(image.surface), nullptr))
             throw std::runtime_error(png.message);
         if (alpha) premultiply<4>(image, pixels);
-        else cairo_surface_mark_dirty(image.surface);
+        else {
+            image.opaque = true;
+            cairo_surface_mark_dirty(image.surface);
+        }
     } else if (image.encoded.size() >= 2 && static_cast<unsigned char>(image.encoded[0]) == 0xff &&
         static_cast<unsigned char>(image.encoded[1]) == 0xd8) {
         const std::unique_ptr<void, decltype(&tj3Destroy)> jpeg(tj3Init(TJINIT_DECOMPRESS), tj3Destroy);
@@ -159,6 +162,7 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         constexpr int format = std::endian::native == std::endian::little ? TJPF_BGRA : TJPF_ARGB;
         check(tj3Decompress8(jpeg.get(), reinterpret_cast<const unsigned char*>(image.encoded.data()), image.encoded.size(),
             pixels, cairo_image_surface_get_stride(image.surface), format));
+        image.opaque = true;
         cairo_surface_mark_dirty(image.surface);
     } else if (image.encoded.size() >= 12 && image.encoded.compare(0, 4, "RIFF") == 0 &&
         image.encoded.compare(8, 4, "WEBP") == 0) {
@@ -241,6 +245,7 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
         if (cairo_status(cr.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(cr.get())));
         std::swap(image.bytes, scaled.bytes);
         std::swap(image.surface, scaled.surface);
+        image.opaque.reset();
         image.width = scaled.width; image.height = scaled.height;
     }
 }

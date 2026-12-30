@@ -79,6 +79,10 @@ int natural_text_width(Gui& gui, Element& element) {
     return element.natural_text_width;
 }
 
+bool horizontal_flow(const Element& element) {
+    return element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
+}
+
 double intrinsic_width(Surface& surface, int index) {
     auto& elements = surface.elements;
     auto& element = elements[static_cast<std::size_t>(index)];
@@ -92,7 +96,7 @@ double intrinsic_width(Surface& surface, int index) {
         if (element.image->icon_size) width = element.image->icon_size;
         else if (element.image->ready() && element.image->surface) width = element.image->width / surface.scale();
     }
-    const bool horizontal = element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
+    const bool horizontal = horizontal_flow(element);
     int count = 0;
     for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
         const auto child_width = intrinsic_width(surface, child);
@@ -124,7 +128,7 @@ void measure(Surface& surface, int index, double width) {
         else if (element.image->ready() && element.image->surface) height = element.image->height / surface.scale();
     }
     double available = inner, growth = 0;
-    const bool horizontal = element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
+    const bool horizontal = horizontal_flow(element);
     const bool vertical = element.kind == Kind::column || (element.kind == Kind::scroll && !element.horizontal);
     if (element.kind == Kind::row) {
         double used = 0;
@@ -138,8 +142,10 @@ void measure(Surface& surface, int index, double width) {
         available = std::max(0.0, inner - used - element.gap * std::max(0, count - 1));
     }
     int count = 0;
+    element.has_growing_children = false;
     for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
         auto& item = elements[static_cast<std::size_t>(child)];
+        if (item.grow > 0) element.has_growing_children = true;
         double child_width = inner;
         if (element.kind == Kind::row && item.grow > 0)
             child_width = available * item.grow / growth;
@@ -160,23 +166,40 @@ void damage(Surface& surface, Box box) {
         if (buffer->surface == surface.id) buffer->add_damage(box);
 }
 
+Box content_box(const Element& element) {
+    const auto box = element.box;
+    return {box.x + element.padding, box.y + element.padding,
+        std::max(0.0, box.w - element.padding * 2), std::max(0.0, box.h - element.padding * 2)};
+}
+
+double aligned_x(Box inner, const Element& item) {
+    if (item.halign < 2) return inner.x;
+    return inner.x + (inner.w - item.measured_width) * (item.halign == 2 ? 0.5 : 1);
+}
+
+void arrange_children(Surface& surface, int index, Box clip);
+
 void arrange(Surface& surface, int index, Box box, Box clip) {
-    auto& elements = surface.elements;
-    auto& element = elements[static_cast<std::size_t>(index)];
+    auto& element = surface.elements[static_cast<std::size_t>(index)];
     const auto next_clip = intersect(box, clip);
-    if (!element.arrange_dirty && element.box == box && element.clip == next_clip) return;
     if (element.box != box || element.clip != next_clip) {
         damage(surface, element.clip);
         damage(surface, next_clip);
-    }
+        element.box = box;
+        element.clip = next_clip;
+    } else if (!element.arrange_dirty) return;
     element.arrange_dirty = false;
-    element.box = box; element.clip = next_clip;
-    const Box inner{box.x + element.padding, box.y + element.padding,
-        std::max(0.0, box.w - element.padding * 2), std::max(0.0, box.h - element.padding * 2)};
+    if (element.end > index + 1 || element.kind == Kind::scroll) arrange_children(surface, index, clip);
+}
+
+void arrange_children(Surface& surface, int index, Box clip) {
+    auto& elements = surface.elements;
+    auto& element = elements[static_cast<std::size_t>(index)];
+    const auto inner = content_box(element);
     double used = 0, growth = 0; int count = 0;
-    const bool horizontal = element.kind == Kind::row || (element.kind == Kind::scroll && element.horizontal);
+    const bool horizontal = horizontal_flow(element);
     const bool vertical = element.kind == Kind::column || (element.kind == Kind::scroll && !element.horizontal);
-    if (element.kind == Kind::column || element.kind == Kind::scroll) {
+    if ((element.kind == Kind::column && element.has_growing_children) || element.kind == Kind::scroll) {
         for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
             const auto& item = elements[static_cast<std::size_t>(child)];
             if (item.grow > 0 && element.kind == Kind::column) growth += item.grow;
@@ -200,7 +223,7 @@ void arrange(Surface& surface, int index, Box box, Box clip) {
             child_box.h = item.grow > 0 && growth > 0 ? std::max(0.0, inner.h - used) * item.grow / growth : item.measured_height;
             offset += child_box.h + element.gap;
         }
-        if (!horizontal && item.halign >= 2) child_box.x += (inner.w - child_box.w) * (item.halign == 2 ? 0.5 : 1);
+        if (!horizontal) child_box.x = aligned_x(inner, item);
         if (!vertical && item.valign >= 2) child_box.y += (inner.h - child_box.h) * (item.valign == 2 ? 0.5 : 1);
         child_box.x += item.x; child_box.y += item.y;
         if (element.kind == Kind::slider && child == element.thumb_index) {
@@ -244,6 +267,12 @@ void rounded(cairo_t* cr, Box box, double radius) {
 }
 
 void paint(Surface& surface, cairo_t* cr, std::span<const Box> damage) {
+    const bool flat = !surface.lock && !surface.elements.empty() && surface.elements.front().radius == 0;
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    if (flat) color(cr, surface.elements.front().background);
+    else cairo_set_source_rgba(cr, 0, 0, 0, surface.lock ? 1 : 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     const int outlined = surface.focus_visible ? surface.focused : -1;
     for (std::size_t index = 0; index < surface.elements.size(); ++index) {
         auto& element = surface.elements[index];
@@ -257,7 +286,7 @@ void paint(Surface& surface, cairo_t* cr, std::span<const Box> damage) {
             continue;
         }
         if (!element.font.empty()) ensure_text_layout(*surface.gui, element);
-        const auto background = element.background;
+        const auto background = index == 0 && flat ? 0u : element.background;
         const bool border = element.border_width > 0 && (element.border_color & 255);
         const bool outline = static_cast<int>(index) == outlined && element.focus_width > 0 && (element.focus_color & 255);
         if (!(background & 255) && !border && !outline && !element.layout && !element.image) continue;
@@ -295,9 +324,7 @@ void paint(Surface& surface, cairo_t* cr, std::span<const Box> damage) {
             cairo_rectangle(cr, x, y, std::max(0.0, box.w - element.padding * 2), std::max(0.0, box.h - element.padding * 2));
             cairo_clip(cr);
             double offset = 0;
-            PangoRectangle cursor{};
             if (element.kind == Kind::input) {
-                cursor = input_cursor(element);
                 if (element.wrap) y -= element.scroll;
                 else offset = element.scroll;
                 if ((element.cursor != element.anchor && element.preedit.empty()) ||
@@ -326,12 +353,12 @@ void paint(Surface& surface, cairo_t* cr, std::span<const Box> damage) {
             color(cr, element.kind == Kind::input && element.text.empty() && element.preedit.empty() ?
                 element.placeholder_color : element.color);
             cairo_move_to(cr, x - offset, y); pango_cairo_show_layout(cr, element.layout);
-            if (element.kind == Kind::input && static_cast<int>(index) == surface.focused) {
-                if (element.preedit.empty() || element.preedit_cursor >= 0) {
-                    color(cr, element.caret_color);
-                    cairo_rectangle(cr, x + cursor.x / double(PANGO_SCALE) - offset, y + cursor.y / double(PANGO_SCALE),
-                        element.caret_width, cursor.height / double(PANGO_SCALE)); cairo_fill(cr);
-                }
+            if (static_cast<int>(index) == surface.focused && surface.caret &&
+                (element.preedit.empty() || element.preedit_cursor >= 0)) {
+                const auto& cursor = *surface.caret;
+                color(cr, element.caret_color);
+                cairo_rectangle(cr, x + cursor.x / double(PANGO_SCALE) - offset, y + cursor.y / double(PANGO_SCALE),
+                    element.caret_width, cursor.height / double(PANGO_SCALE)); cairo_fill(cr);
             }
         }
         cairo_restore(cr);
@@ -386,10 +413,16 @@ static void invalidate_measurement(Surface& surface, int index) {
     }
 }
 
+static void invalidate_arrangement(Surface& surface, int index) {
+    for (int i = index; i >= 0; i = surface.elements[static_cast<std::size_t>(i)].parent)
+        surface.elements[static_cast<std::size_t>(i)].arrange_dirty = true;
+}
+
 void invalidate_element(Surface& surface, int index, Damage change) {
     if (change == unchanged) return;
     ++surface.accessible_change;
     if (index < 0 || change == accessibility_changed) return;
+    if (surface.focused == index) surface.caret.reset();
     auto& target = surface.elements[static_cast<std::size_t>(index)];
     damage(surface, target.clip);
     if (change == paint_changed) return;
@@ -397,37 +430,62 @@ void invalidate_element(Surface& surface, int index, Damage change) {
         if (target.text_dirty) return;
         target.invalidate_text();
         if (target.intrinsic_width < 0 && target.height >= 0) return;
-    }
-    if (change == shaping_changed && target.intrinsic_width < 0 && target.measured_width >= 0) {
-        surface.pending_text_heights.push_back(index);
+        if (target.parent >= 0 && target.measured_width >= 0 && (target.intrinsic_width < 0 || target.end == index + 1)) {
+            surface.pending_text.push_back(index);
+            return;
+        }
     } else if (change == placement_changed) {
-        for (int i = index; i >= 0; i = surface.elements[static_cast<std::size_t>(i)].parent)
-            surface.elements[static_cast<std::size_t>(i)].arrange_dirty = true;
-    } else invalidate_measurement(surface, index);
+        invalidate_arrangement(surface, index);
+        return;
+    }
+    invalidate_measurement(surface, index);
 }
 
 void dirty(Surface& surface) {
     ++surface.accessible_change;
     surface.waiting_buffer = false;
     surface.dirty = true;
-    surface.pending_text_heights.clear();
-    for (auto& element : surface.elements)
-        element.measured_width = element.intrinsic_width = -1;
+    if (!surface.elements.empty()) surface.elements.front().arrange_dirty = true;
     damage(surface, {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)});
+}
+
+static void remeasure_text(Surface& surface, int index) {
+    auto& elements = surface.elements;
+    auto& element = elements[static_cast<std::size_t>(index)];
+    if (element.measured_width < 0) return;
+    const auto& parent = elements[static_cast<std::size_t>(element.parent)];
+    const auto height = element.measured_height;
+    const auto old_width = std::exchange(element.measured_width, -1);
+    double width = old_width;
+    if (element.intrinsic_width >= 0) {
+        const auto previous = std::exchange(element.intrinsic_width, -1);
+        const auto natural = intrinsic_width(surface, index);
+        if (natural != previous) {
+            if (!element.halign || parent.intrinsic_width >= 0 || horizontal_flow(parent) || parent.kind == Kind::slider) {
+                invalidate_measurement(surface, element.parent);
+                return;
+            }
+            width = natural;
+        }
+    }
+    measure(surface, index, width);
+    if (element.measured_height != height) {
+        if (element.parent == 0 || parent.height >= 0) invalidate_arrangement(surface, element.parent);
+        else invalidate_measurement(surface, element.parent);
+    } else if (old_width != width) {
+        const auto inner = content_box(parent);
+        arrange(surface, index, {aligned_x(inner, element) + element.x, element.box.y, width, element.box.h},
+            intersect(inner, parent.clip));
+    }
 }
 
 void layout(Surface& surface) {
     auto& elements = surface.elements;
     if (elements.empty()) return;
-    for (int index : surface.pending_text_heights) {
-        auto& element = elements[static_cast<std::size_t>(index)];
-        if (element.measured_width < 0) continue;
-        const double height = element.measured_height;
-        const double width = std::exchange(element.measured_width, -1);
-        measure(surface, index, width);
-        if (element.measured_height != height) invalidate_measurement(surface, element.parent);
-    }
-    surface.pending_text_heights.clear();
+    if (surface.caret && !surface.layout_pending()) return;
+    surface.caret.reset();
+    for (int index : surface.pending_text) remeasure_text(surface, index);
+    surface.pending_text.clear();
     if (elements.front().measured_width != surface.width) measure(surface, 0, surface.width);
     if (elements.front().arrange_dirty) {
         arrange(surface, 0, {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)},
@@ -445,7 +503,9 @@ void layout(Surface& surface) {
     auto& editor = elements[static_cast<std::size_t>(surface.focused)];
     if (editor.kind != Kind::input) return;
     ensure_text_layout(*surface.gui, editor);
-    const auto cursor = input_cursor(editor);
+    const auto preedit = std::clamp(editor.preedit_cursor, 0, static_cast<int>(editor.preedit.size()));
+    auto& cursor = surface.caret.emplace();
+    pango_layout_get_cursor_pos(editor.layout, layout_index(editor, editor.cursor + preedit), &cursor, nullptr);
     const double position = std::max(0.0, (editor.wrap ? cursor.y : cursor.x) / double(PANGO_SCALE));
     const double extent = editor.wrap ? editor.box.h - cursor.height / double(PANGO_SCALE) : editor.box.w - editor.caret_width;
     const double visible = std::max(0.0, extent - editor.padding * 2);
@@ -464,8 +524,7 @@ void reveal_focus(Surface& surface, bool native) {
     bool changed = false;
     for (int index = focused.parent; index >= 0; index = elements[static_cast<std::size_t>(index)].parent) {
         auto& element = elements[static_cast<std::size_t>(index)];
-        const Box viewport{element.box.x + element.padding, element.box.y + element.padding,
-            std::max(0.0, element.box.w - element.padding * 2), std::max(0.0, element.box.h - element.padding * 2)};
+        const auto viewport = content_box(element);
         if (element.kind == Kind::scroll) {
             const double start = element.horizontal ? target.x : target.y;
             const double size = element.horizontal ? target.w : target.h;
@@ -500,13 +559,6 @@ void reveal_focus(Surface& surface, bool native) {
 int layout_index(const Element& element, int index) {
     return element.password ? static_cast<int>(g_utf8_pointer_to_offset(element.text.c_str(), element.text.c_str() + index)) *
         static_cast<int>(element.mask.size()) : index;
-}
-
-PangoRectangle input_cursor(const Element& element) {
-    const int position = element.cursor + (element.preedit_cursor >= 0 ? std::min(element.preedit_cursor, static_cast<int>(element.preedit.size())) : 0);
-    PangoRectangle cursor{};
-    pango_layout_get_cursor_pos(element.layout, layout_index(element, position), &cursor, nullptr);
-    return cursor;
 }
 
 void Buffer::add_damage(Box box) {
@@ -559,13 +611,6 @@ static void paint_buffer(Surface& surface, Buffer& buffer) {
         rect = {left / sx, top / sy, (right - left) / sx, (bottom - top) / sy};
     }
     cairo_clip(cr.get());
-    if (surface.lock || surface.elements.empty() || surface.elements.front().radius > 0 ||
-        (surface.elements.front().background & 255) != 255) {
-        cairo_set_operator(cr.get(), CAIRO_OPERATOR_SOURCE);
-        cairo_set_source_rgba(cr.get(), 0, 0, 0, surface.lock ? 1 : 0);
-        cairo_paint(cr.get());
-        cairo_set_operator(cr.get(), CAIRO_OPERATOR_OVER);
-    }
     cairo_scale(cr.get(), sx, sy);
     paint(surface, cr.get(), pending);
     if (cairo_status(cr.get()) != CAIRO_STATUS_SUCCESS) throw std::runtime_error(cairo_status_to_string(cairo_status(cr.get())));

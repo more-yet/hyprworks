@@ -1,6 +1,7 @@
 #include "host.hpp"
 #include "../native/file_watch.hpp"
 #include "../native/system.hpp"
+#include "bytes.hpp"
 #include "callback.hpp"
 
 #include <algorithm>
@@ -48,20 +49,6 @@ void collect_strings(lua_State* lua, InvocationState& state, std::size_t incomin
 }
 
 constexpr char file_copies[] = "hyprworks.file_copies";
-
-bool same_bytes(std::string_view bytes, std::string_view previous, std::size_t& mismatch) {
-    if (bytes.size() != previous.size() || !bytes.ends_with(previous.substr(previous.size() - 8))) return false;
-    constexpr std::size_t block = 64 * 1024;
-    if (mismatch < bytes.size() && bytes.substr(mismatch, block) != previous.substr(mismatch, block)) return false;
-    for (std::size_t offset = 0; offset < bytes.size(); offset += block) {
-        if (offset == mismatch) continue;
-        if (bytes.substr(offset, block) != previous.substr(offset, block)) {
-            mismatch = offset;
-            return false;
-        }
-    }
-    return true;
-}
 
 bool reuse_copy(lua_State* lua, InvocationState& state, int slot, std::string_view bytes) {
     const int top = lua_gettop(lua);

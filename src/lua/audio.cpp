@@ -71,10 +71,6 @@ int audio_restart(lua_State* lua) {
     return operation_result(lua, restart_observer(binding));
 }
 
-int audio_refresh(lua_State* lua) {
-    return operation_result(lua, audio_handle(lua).connection.refresh());
-}
-
 audio::Direction audio_direction(lua_State* lua) {
     static const char* directions[] = {"output", "input", nullptr};
     return check_option(lua, 2, directions) == 0 ? audio::Direction::output : audio::Direction::input;
@@ -126,7 +122,8 @@ void register_audio(lua_State* lua) {
     const luaL_Reg audio_methods[] = {
         {"snapshot", guarded<audio_snapshot>}, {"status", guarded<audio_status>},
         {"on_change", guarded<observe_change<audio_handle>>}, {"on_status", guarded<observe_status<audio_handle>>},
-        {"on_result", guarded<observe_result<audio_handle>>}, {"refresh", guarded<audio_refresh>}, {"restart", guarded<audio_restart>},
+        {"on_result", guarded<observe_result<audio_handle>>}, {"refresh", guarded<refresh_observer<audio_handle>>},
+        {"restart", guarded<audio_restart>},
         {"set_volume", guarded<audio_set_volume>}, {"set_mute", guarded<audio_set_mute>},
         {"set_default", guarded<audio_set_default>},
         {"close", guarded<audio_close>}, {nullptr, nullptr}

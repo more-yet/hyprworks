@@ -410,11 +410,12 @@ std::expected<void, std::string> Connection::start(const Options& options) {
     if (!result) { stop(); state.status = {dbus::Phase::failed, result.error()}; }
     return result;
 }
-void Connection::refresh() {
+std::expected<void, std::string> Connection::refresh() {
     auto& state = *state_;
-    if (!state.bus) return;
+    if (!state.bus) return std::unexpected("storage connection is not running");
     ++state.epoch; state.retries = 0; state.refresh_at = Clock::now();
     if (!state.data.owner.empty()) { state.data.phase = Phase::synchronizing; state.data.error.clear(); state.changed = true; }
+    return {};
 }
 WaitSet Connection::prepare_wait() {
     auto& state = *state_;

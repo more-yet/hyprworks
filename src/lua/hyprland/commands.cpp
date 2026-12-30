@@ -31,14 +31,14 @@ hyprland::WorkspaceKey workspace_target(lua_State* lua, int index) {
     return {hyprland::WorkspaceType::normal, std::string(address)};
 }
 
-int workspace(lua_State* lua) {
+int switch_workspace(lua_State* lua) {
     luaL_checktype(lua, 2, LUA_TFUNCTION);
     auto request = hyprland::protocol::encode_switch(workspace_target(lua, 1));
     if (!request) throw std::runtime_error(request.error().message);
     return run_operation(lua, 2, [request = std::move(*request)](Operation& job) { hyprland::command(job, request); });
 }
 
-int window(lua_State* lua) {
+int window_action(lua_State* lua) {
     const auto address = argument(lua, 1);
     luaL_argcheck(lua, address.starts_with("0x") && address.size() > 2 && address.size() <= 18 &&
         address.find_first_not_of("0123456789abcdefABCDEF", 2) == address.npos, 1, "invalid window address");
@@ -84,8 +84,8 @@ int window(lua_State* lua) {
 
 void register_commands(lua_State* lua) {
     const luaL_Reg methods[] = {
-        {"clients", operation_call<query<hyprland::list_windows>>}, {"window", operation_call<window>},
-        {"workspace", operation_call<workspace>},
+        {"list_windows", operation_call<query<hyprland::list_windows>>},
+        {"window_action", operation_call<window_action>}, {"switch_workspace", operation_call<switch_workspace>},
         {"option", operation_call<option>}, {"bindings", operation_call<query<binds>>},
         {"reload", operation_call<query<reload>>}, {nullptr, nullptr}};
     luaL_setfuncs(lua, methods, 0);

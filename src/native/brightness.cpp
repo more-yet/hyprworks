@@ -252,11 +252,12 @@ std::expected<void, std::string> Connection::start(const Options& options) {
     return started;
 }
 
-void Connection::refresh() {
+std::expected<void, std::string> Connection::refresh() {
     auto& state = *state_;
-    if (state.status.phase != dbus::Phase::ready) return;
+    if (state.status.phase != dbus::Phase::ready) return std::unexpected("brightness connection is not ready");
     state.retries = 0; ++state.epoch; state.refresh_at = Clock::now(); state.devices_dirty = true;
     if (!state.data.owner.empty()) { state.data.phase = Phase::synchronizing; state.data.error.clear(); state.changed = true; }
+    return {};
 }
 
 WaitSet Connection::prepare_wait() {

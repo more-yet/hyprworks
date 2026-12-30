@@ -828,13 +828,14 @@ Update Connection::dispatch(const WaitSet& ready) {
     return {before != state.status, revision != (state.published ? state.published->revision : 0), std::move(results)};
 }
 
-void Connection::refresh() {
-    if (state_->status.phase != dbus::Phase::ready) return;
+std::expected<void, std::string> Connection::refresh() {
+    if (state_->status.phase != dbus::Phase::ready) return std::unexpected("connectivity bus is not ready");
     for (const auto service : {Service::network, Service::bluetooth}) {
         auto& peer = state_->daemon(service);
         peer.retries = 0; ++peer.epoch;
         peer.refresh_at = Clock::now();
     }
+    return {};
 }
 
 void Connection::State::agent_method(dbus::Event& event) {
