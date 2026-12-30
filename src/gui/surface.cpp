@@ -550,20 +550,28 @@ Damage apply_properties(Element& element, ElementPatch& patch, std::size_t& byte
     if (total > max_content) throw std::runtime_error("content strings exceed 1 MiB");
     bytes = total;
     Damage damage = unchanged;
+    bool reshape = false;
+    const auto changed = [&](Damage change) {
+        if (change == shaping_changed) reshape = true;
+        else damage = std::max(damage, change);
+    };
     if (edit || password != element.password || wrap != element.wrap) { ++element.edit_revision; element.preedit.clear(); }
     if (wrap != element.wrap) element.scroll = 0;
     for (auto& prop : patch.strings) {
         auto& current = element.*prop.member;
         if (current == prop.value) continue;
-        if (prop.member == &Element::font && element.layout) g_object_unref(std::exchange(element.layout, nullptr));
+        if (prop.member == &Element::font) {
+            if (current.empty()) damage = geometry_changed;
+            if (element.layout) g_object_unref(std::exchange(element.layout, nullptr));
+        }
         current = std::move(prop.value);
-        damage = std::max(damage, prop.damage);
+        changed(prop.damage);
     }
     patch.strings.clear();
     const auto apply = [&](auto& changes) {
         for (auto& prop : changes) {
             auto& current = element.*prop.member;
-            if (current != prop.value) { current = std::move(prop.value); damage = std::max(damage, prop.damage); }
+            if (current != prop.value) { current = std::move(prop.value); changed(prop.damage); }
         }
         changes.clear();
     };
@@ -572,7 +580,10 @@ Damage apply_properties(Element& element, ElementPatch& patch, std::size_t& byte
     if (patch.specified & scroll_specified) element.scroll_origin.reset();
     if (patch.callback >= 0) { unref(patch.lua, element.callback); element.callback = std::exchange(patch.callback, LUA_NOREF); }
     if (patch.image) { element.image = std::move(patch.image); element.image_notified = false; damage = std::max(damage, geometry_changed); }
-    return damage;
+    if (!reshape) return damage;
+    if (damage < placement_changed) return shaping_changed;
+    element.invalidate_text();
+    return geometry_changed;
 }
 
 struct ParsedTree {
@@ -696,7 +707,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
         return parent >= end ? parent + delta : parent;
     };
     std::vector<int> named, images, scrolls, ranges;
-    std::vector<std::array<int, 2>> links(static_cast<std::size_t>(count), {-1, -1});
+    std::vector<std::array<int, 2>> links;
     named.reserve(std::min(static_cast<std::size_t>(count), surface.named_elements.size()));
     images.reserve(std::min(static_cast<std::size_t>(count), surface.image_elements.size()));
     scrolls.reserve(std::min(static_cast<std::size_t>(count), surface.scroll_elements.size()));
@@ -710,7 +721,10 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
         if (i >= begin && i < end + delta && !element.id.empty()) named.push_back(i);
         if (element.kind == Kind::image) images.push_back(i);
         if (element.kind == Kind::scroll) scrolls.push_back(i);
-        if (element.kind == Kind::slider) ranges.push_back(i);
+        if (element.kind == Kind::slider) {
+            if (links.empty()) links.resize(static_cast<std::size_t>(count), {-1, -1});
+            ranges.push_back(i);
+        }
         if (element.kind == Kind::scroll || element.kind == Kind::button || element.kind == Kind::toggle ||
             element.kind == Kind::slider || element.kind == Kind::input)
             for (int parent = next_parent(i); parent >= 0; parent = next_parent(parent))
@@ -788,6 +802,8 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
     if (whole_tree) {
         old = std::move(parsed.elements);
     } else {
+        std::erase_if(surface.pending_text_heights, [&](int index) { return index >= begin && index < end; });
+        for (int& index : surface.pending_text_heights) if (index >= end) index += delta;
         for (auto& element : parsed.elements) {
             element.parent = element.parent < 0 ? begin - 1 : element.parent + begin;
             element.end += begin;
@@ -806,6 +822,7 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
         }
         std::ranges::move(parsed.elements, old.begin() + begin);
         parsed.elements.clear();
+        if (delta < 0 && old.capacity() >= 256 && old.size() <= old.capacity() / 4) old.shrink_to_fit();
     }
     surface.named_elements = std::move(named);
     surface.image_elements = std::move(images);

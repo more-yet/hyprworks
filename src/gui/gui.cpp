@@ -437,7 +437,7 @@ void prepare_gui(Gui& gui, WaitSet& wait) {
             wait.include_deadline(Clock::time_point::min());
         if (surface->closed || surface->close_pending || (surface->configured && surface->configure_pending) || surface->grab_pending ||
             (surface->mapped && surface->popup_reposition_pending) ||
-            ((surface->dirty || surface->commit_pending || surface->on_frame >= 0) && surface->frame_ready()))
+            (surface->frame_ready() && (surface->dirty || surface->commit_pending || surface->on_frame >= 0 || surface->layout_pending())))
             wait.include_deadline(Clock::time_point::min());
     }
     if (gui.windows) prepare_windows(*gui.windows, wait);

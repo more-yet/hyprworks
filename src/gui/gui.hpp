@@ -83,6 +83,11 @@ struct Element {
     int preedit_cursor = 0, preedit_end = 0;
     bool accessible_hidden = false;
     bool enabled = true, wrap = false, ellipsize = false, password = false, horizontal = false, thumb = false, jump = false;
+
+    void invalidate_text() {
+        text_dirty = true;
+        natural_text_width = -1;
+    }
 };
 
 struct PopupPlacement {
@@ -135,6 +140,7 @@ struct Surface {
     std::vector<std::uint32_t> outputs;
     std::vector<Element> elements;
     std::vector<int> named_elements, image_elements, scroll_elements, range_elements;
+    std::vector<int> pending_text_heights;
     int width = 0, height = 0, pending_width = 0, pending_height = 0;
     PopupPlacement popup_placement;
     int popup_x = 0, popup_y = 0, pending_popup_x = 0, pending_popup_y = 0;
@@ -160,6 +166,10 @@ struct Surface {
 
     double scale() const { return scale_120 / 120.0; }
     bool frame_ready() const { return configured && !frame && !waiting_buffer && !closed && !close_pending; }
+    bool layout_pending() const {
+        return !pending_text_heights.empty() ||
+            (!elements.empty() && (elements.front().measured_width != width || elements.front().arrange_dirty));
+    }
 };
 
 struct Buffer {
@@ -442,6 +452,7 @@ int notify_element(Surface& surface, int index, const char* kind, std::shared_pt
 void register_surfaces(lua_State* lua);
 
 void layout(Surface& surface);
+void ensure_text_layout(Gui& gui, Element& element);
 void reveal_focus(Surface& surface, bool native);
 int layout_index(const Element& element, int index);
 PangoRectangle input_cursor(const Element& element);

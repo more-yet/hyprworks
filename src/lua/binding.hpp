@@ -15,7 +15,7 @@
 
 namespace hyprworks::lua {
 
-void push_bytes(lua_State* lua, std::string&& bytes);
+void push_bytes(lua_State* lua, std::string&& bytes, std::string_view path = {});
 
 inline std::string error_message(lua_State* lua) {
     std::size_t size;

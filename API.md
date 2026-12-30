@@ -223,6 +223,12 @@ Focus and tree changes cancel pending activations. `on_input` reports key
 repetition in `event.repeated`. The first touch per seat produces button and
 motion events with `touch = true`. Cancellation sends `leave` instead of release.
 
+An image element can take raw pixels as `source = {data = bytes, width = w,
+height = h, channels = 4}`. Use 3 channels for RGB or 4 for RGBA with
+straight alpha. Supply tightly packed rows, one byte per channel, up to
+4096 pixels per axis and 8 MiB total. RGBA input and output share one
+allocation in the [image budget](#images).
+
 ### Appearance and range controls
 
 Set `kind` to `row`, `column`, `scroll`, `box`, `text`, `image`, `button`,
@@ -1304,7 +1310,9 @@ assert(p:close_input())
   unaccepted suffix in `on_drain(function(p, discarded) ... end)`. `input_limit`
   defaults to 64 KiB and can be set to 1 byte–1 MiB. `discarded` is zero on a
   successful drain, or the unsent byte count if the child closed its input.
-  `close_input()` sends pipe EOF after queued bytes drain.
+  `close_input()` sends pipe EOF after queued bytes drain. Refilling the
+  queue in `on_drain` lets the runtime reuse its storage. If the queue
+  stays empty until the next wait, it releases buffers larger than 64 KiB.
 - `p:on_output(callback)` delivers `(p, "stdout"|"stderr", bytes)` in binary
   chunks up to 64 KiB per stream per turn, even with `output_limit = 0`.
   Register before returning to the event loop to receive the entire stream.
@@ -1326,7 +1334,9 @@ assert(p:close_input())
 - `p:on_exit(callback)` delivers `(p, result)` after pending output. `result`
   includes `outcome`, `exit_code`, `signal`, `stdout`, `stderr`, `truncated`,
   `stdin_discarded` and an optional `error`. `p:result()` returns the same
-  fields after completion. `p:start(argv, options)` returns `true` for a new
+  fields after completion. Each call returns a fresh table. Large `stdout`
+  and `stderr` strings can be shared between results for the same child
+  until Lua collects the cache entry. `p:start(argv, options)` returns `true` for a new
   child or `nil, error`. Success resets the stream offsets and result.
   A cancelled child must finish draining before restart.
 - `close()` requests cancellation without waiting, suppresses callbacks and
@@ -1463,12 +1473,20 @@ the same lock path; leave the lock file in place between acquisitions.
 `hw.fs.read`, the input to `hw.fs.update`, sealed `fd:read` and in-memory
 clipboard and drag reads can reuse large native buffers as Lua strings.
 Lua releases these buffers with the strings. `collectgarbage("count")`
-excludes their contents. At 48 MiB of external storage, Hyprworks can
+excludes their contents. After a pause in large external string allocations,
+Hyprworks can mark whole pages in released buffers reclaimable with Linux
+`MADV_FREE`. These pages can still count toward RSS. On Linux, `LazyFree`
+in `/proc/self/smaps_rollup` reports them across the process.
+
+At 48 MiB of external storage, Hyprworks can
 request a full collection if the collector is running. Further reads use
 ordinary Lua strings while the invocation remains at or above that threshold.
-Under sustained pressure, Hyprworks uses the current Lua heap size, external
-storage and incoming buffer size to decide when to request another full
-collection. Full collections can delay callbacks. Read limits stay the same.
+While the collector is running, `hw.fs.read` and `hw.fs.update` can reuse
+an ordinary string after reading the file and matching every byte. A
+collection can discard this cache. Under pressure, Hyprworks uses the Lua
+heap size, external storage and size of any new buffer to decide when to
+request another full collection. Full collections can delay callbacks.
+Read limits stay the same.
 
 ### GnuPG pinentry
 
@@ -1697,7 +1715,7 @@ failure reports that the file was published but durability is uncertain.
 
 ## Embedding
 
-Use `find_package(hyprworks 1.2.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
+Use `find_package(hyprworks 1.3.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
 The shared libraries use full-version SONAMEs. Rebuild native clients for each

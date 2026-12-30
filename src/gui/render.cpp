@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <utility>
 
 namespace hyprworks::lua {
 
@@ -111,7 +112,7 @@ void measure(Surface& surface, int index, double width) {
     element.measured_width = width; element.arrange_dirty = true;
     const double inner = std::max(0.0, width - element.padding * 2);
     double height = 0;
-    if (!element.font.empty()) {
+    if (!element.font.empty() && (element.height < 0 || element.layout)) {
         text_layout(*surface.gui, element, inner);
         if (element.height < 0) {
             int pixels;
@@ -255,6 +256,7 @@ void paint(Surface& surface, cairo_t* cr, std::span<const Box> damage) {
             index = static_cast<std::size_t>(element.end - 1);
             continue;
         }
+        if (!element.font.empty()) ensure_text_layout(*surface.gui, element);
         const auto background = element.background;
         const bool border = element.border_width > 0 && (element.border_color & 255);
         const bool outline = static_cast<int>(index) == outlined && element.focus_width > 0 && (element.focus_color & 255);
@@ -372,29 +374,43 @@ void commit_frame(Surface& surface) {
 
 }
 
+void ensure_text_layout(Gui& gui, Element& element) {
+    if (element.text_dirty)
+        text_layout(gui, element, std::max(0.0, element.measured_width - 2 * element.padding));
+}
+
+static void invalidate_measurement(Surface& surface, int index) {
+    for (int i = index; i >= 0; i = surface.elements[static_cast<std::size_t>(i)].parent) {
+        auto& element = surface.elements[static_cast<std::size_t>(i)];
+        element.measured_width = element.intrinsic_width = -1;
+    }
+}
+
 void invalidate_element(Surface& surface, int index, Damage change) {
     if (change == unchanged) return;
     ++surface.accessible_change;
     if (index < 0 || change == accessibility_changed) return;
     auto& target = surface.elements[static_cast<std::size_t>(index)];
-    if (change == shaping_changed) {
-        target.text_dirty = true;
-        target.natural_text_width = -1;
-    }
     damage(surface, target.clip);
     if (change == paint_changed) return;
-    surface.dirty = true;
-    for (int i = index; i >= 0; i = surface.elements[static_cast<std::size_t>(i)].parent) {
-        auto& element = surface.elements[static_cast<std::size_t>(i)];
-        if (change == placement_changed) element.arrange_dirty = true;
-        else element.measured_width = element.intrinsic_width = -1;
+    if (change == shaping_changed) {
+        if (target.text_dirty) return;
+        target.invalidate_text();
+        if (target.intrinsic_width < 0 && target.height >= 0) return;
     }
+    if (change == shaping_changed && target.intrinsic_width < 0 && target.measured_width >= 0) {
+        surface.pending_text_heights.push_back(index);
+    } else if (change == placement_changed) {
+        for (int i = index; i >= 0; i = surface.elements[static_cast<std::size_t>(i)].parent)
+            surface.elements[static_cast<std::size_t>(i)].arrange_dirty = true;
+    } else invalidate_measurement(surface, index);
 }
 
 void dirty(Surface& surface) {
     ++surface.accessible_change;
     surface.waiting_buffer = false;
     surface.dirty = true;
+    surface.pending_text_heights.clear();
     for (auto& element : surface.elements)
         element.measured_width = element.intrinsic_width = -1;
     damage(surface, {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)});
@@ -403,6 +419,15 @@ void dirty(Surface& surface) {
 void layout(Surface& surface) {
     auto& elements = surface.elements;
     if (elements.empty()) return;
+    for (int index : surface.pending_text_heights) {
+        auto& element = elements[static_cast<std::size_t>(index)];
+        if (element.measured_width < 0) continue;
+        const double height = element.measured_height;
+        const double width = std::exchange(element.measured_width, -1);
+        measure(surface, index, width);
+        if (element.measured_height != height) invalidate_measurement(surface, element.parent);
+    }
+    surface.pending_text_heights.clear();
     if (elements.front().measured_width != surface.width) measure(surface, 0, surface.width);
     if (elements.front().arrange_dirty) {
         arrange(surface, 0, {0, 0, static_cast<double>(surface.width), static_cast<double>(surface.height)},
@@ -419,6 +444,7 @@ void layout(Surface& surface) {
     if (surface.focused < 0) return;
     auto& editor = elements[static_cast<std::size_t>(surface.focused)];
     if (editor.kind != Kind::input) return;
+    ensure_text_layout(*surface.gui, editor);
     const auto cursor = input_cursor(editor);
     const double position = std::max(0.0, (editor.wrap ? cursor.y : cursor.x) / double(PANGO_SCALE));
     const double extent = editor.wrap ? editor.box.h - cursor.height / double(PANGO_SCALE) : editor.box.w - editor.caret_width;
@@ -519,7 +545,6 @@ double Buffer::damaged_area() const {
 
 static void paint_buffer(Surface& surface, Buffer& buffer) {
     assert(!buffer.busy);
-    layout(surface);
     if (!buffer.damage_count) return;
     const double sx = static_cast<double>(buffer.width) / surface.width, sy = static_cast<double>(buffer.height) / surface.height;
     auto pending = std::span(buffer.damage).first(buffer.damage_count);
@@ -573,6 +598,7 @@ wl_buffer* create_shm_buffer(wl_shm* shm, int width, int height, std::uint32_t f
 
 void render(Surface& surface) {
     if (!surface.frame_ready()) return;
+    if (surface.dirty || surface.layout_pending()) layout(surface);
     if (!surface.dirty) {
         if (surface.commit_pending || surface.on_frame >= 0) commit_frame(surface);
         return;

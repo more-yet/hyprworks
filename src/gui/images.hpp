@@ -38,7 +38,7 @@ struct Images {
     int wake_fd;
     std::mutex mutex;
     std::condition_variable changed;
-    std::deque<std::shared_ptr<Image>> queue;
+    std::deque<std::weak_ptr<Image>> queue;
     std::atomic<std::size_t> bytes{0};
     std::atomic<std::size_t> collection_request{0};
     std::thread decode_thread;

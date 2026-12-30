@@ -66,7 +66,9 @@ struct InvocationState : RuntimeContext {
     host::FileWatch timezone_watch;
     WaitSet wait;
     std::size_t external_string_bytes = 0;
+    host::Clock::time_point last_large_string;
     std::size_t string_gc_limit = 0;
+    std::size_t file_mismatch = 0;
     std::array<std::shared_ptr<OperationBinding>, 8> operations;
     std::vector<std::shared_ptr<WorkspaceBinding>> workspaces;
     std::vector<std::shared_ptr<TimerBinding>> timers;

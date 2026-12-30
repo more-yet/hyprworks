@@ -989,6 +989,7 @@ static void position_input_cursor(Surface& surface, Element& element, double x, 
         set_selection(surface, target, element.anchor, element.cursor);
         layout(surface);
     }
+    ensure_text_layout(*surface.gui, element);
     int index = 0, trailing = 0;
     const auto units = [](double value) {
         return static_cast<int>(std::clamp(value * PANGO_SCALE,

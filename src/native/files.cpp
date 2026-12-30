@@ -1,5 +1,6 @@
 #include <hyprworks/host.hpp>
 #include "file_watch.hpp"
+#include "files.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -31,6 +32,11 @@ void valid_path(const std::string& path) {
 }
 
 std::expected<std::string, std::string> read_file(const std::string& path, std::size_t limit) {
+    return read_file(path, limit, {});
+}
+
+std::expected<std::string, std::string> read_file(const std::string& path, std::size_t limit,
+    const std::function<void(std::size_t)>& reserve) {
     int fd = -1;
     try {
         valid_path(path);
@@ -43,6 +49,7 @@ std::expected<std::string, std::string> read_file(const std::string& path, std::
             std::min<std::uintmax_t>(static_cast<std::uintmax_t>(status.st_size), limit)) : 0;
         char buffer[16384];
         if (expected > sizeof(buffer)) {
+            if (reserve) reserve(expected);
             int error = 0;
             result.resize_and_overwrite(expected, [&](char* data, std::size_t) noexcept {
                 ssize_t count;
@@ -59,6 +66,7 @@ std::expected<std::string, std::string> read_file(const std::string& path, std::
             check(static_cast<int>(size), "read file");
             if (!size) break;
             if (static_cast<std::size_t>(size) > limit - result.size()) throw std::runtime_error("file read limit exceeded");
+            if (reserve) reserve(result.size() + static_cast<std::size_t>(size));
             result.append(buffer, static_cast<std::size_t>(size));
         }
         close_fd(fd); return result;

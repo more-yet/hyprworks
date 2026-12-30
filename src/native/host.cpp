@@ -479,6 +479,7 @@ ProcessWait Process::prepare_wait() {
     ProcessWait wait;
     wait.generation = ++state.generation;
     if (state.pidfd < 0) return wait;
+    if (state.queue.empty() && state.queue.capacity() > chunk_limit) std::string{}.swap(state.queue);
     wait.fds = {{{state.output, POLLIN, 0}, {state.error, POLLIN, 0}, {state.exit_fd(), POLLIN, 0},
         {queued() ? state.input : -1, POLLOUT, 0}}};
     if (state.io_failed) wait.fds[0].fd = wait.fds[1].fd = wait.fds[3].fd = -1;
@@ -499,7 +500,7 @@ bool Process::dispatch(const ProcessWait& ready, std::array<std::string, 2>* chu
     try {
         const auto& writer = ready.fds[state.terminal ? 0 : 3];
         if (queued() && (writer.revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))) {
-            const auto count = write_pipe(writer.fd, state.queue.data() + state.sent, std::min<std::size_t>(queued(), 65536));
+            const auto count = write_pipe(writer.fd, state.queue.data() + state.sent, std::min(queued(), chunk_limit));
             if (count < 0 && (errno == EPIPE || (state.terminal && errno == EIO))) state.end_input();
             else if (count < 0 && errno != EAGAIN && errno != EINTR) check(-1, "write process input");
             else if (count > 0) {

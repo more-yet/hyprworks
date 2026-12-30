@@ -4,17 +4,17 @@ Hyprworks runs Lua applications on Linux and Hyprland. Use the `hyprworks`
 command, embed the Lua runtime in C++23, or use the native library directly.
 See the [API guide](API.md) for Lua functions and C++ integration.
 
-## Upgrading to 1.2
+## Upgrading to 1.3
 
-Lua applications using the documented 1.0 or 1.1 API can keep their existing
-entry and modules. Archive listings now batch up to 32 entries before waking
-an idle event loop, like directory and process listings. Each entry still
-gets its own callback. File watches share one inotify queue per invocation.
-On overflow, each active watch should reread its source.
+Lua applications using the documented 1.0–1.2 API can keep their existing
+entry and modules. Version 1.3 reduces work during text updates, reuses
+unchanged file contents under memory pressure and shares large output strings
+across results from the same child process. Each file read still reads and
+checks the current bytes. Each process result is a separate Lua table.
 
-Rebuild C++ clients for 1.2.0. The libraries use full-version SONAMEs and
+Rebuild C++ clients for 1.3.0. The libraries use full-version SONAMEs and
 the [CMake package](API.md#embedding) requires an exact version. Packagers
-must include `hyprworks-record-1.2.0.so` and keep the FFmpeg dependency.
+must include `hyprworks-record-1.3.0.so` and keep the FFmpeg dependency.
 
 The documented Lua API and command-line options are the compatibility
 contract for 1.x. Minor releases may add fields, methods and options.

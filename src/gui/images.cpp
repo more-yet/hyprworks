@@ -1,7 +1,7 @@
 #include "images.hpp"
 #include "icons.hpp"
 #include "../native/eventfd.hpp"
-#include <hyprworks/host.hpp>
+#include "../native/files.hpp"
 #include <librsvg/rsvg.h>
 #include <png.h>
 #include <turbojpeg.h>
@@ -69,23 +69,19 @@ void premultiply(Image& image, const unsigned char* source) {
     std::size_t i = 0;
 #ifdef __SSE2__
     if constexpr (Channels == 4) {
-        const auto zero = _mm_setzero_si128(), rounding = _mm_set1_epi16(128);
-        const auto red = _mm_set1_epi32(0x00ff0000), green = _mm_set1_epi32(0x0000ff00);
-        const auto alpha = _mm_slli_epi32(_mm_set1_epi32(255), 24);
+        const auto rounding = _mm_set1_epi16(128), scale = _mm_set1_epi16(257);
+        const auto mask = _mm_set1_epi16(255), opaque = _mm_set1_epi32(0x00ff0000);
         for (; i + 4 <= count; i += 4, source += 16) {
             const auto rgba = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source));
-            auto low = _mm_unpacklo_epi8(rgba, zero), high = _mm_unpackhi_epi8(rgba, zero);
-            const auto low_alpha = _mm_shufflehi_epi16(_mm_shufflelo_epi16(low, _MM_SHUFFLE(3, 3, 3, 3)), _MM_SHUFFLE(3, 3, 3, 3));
-            const auto high_alpha = _mm_shufflehi_epi16(_mm_shufflelo_epi16(high, _MM_SHUFFLE(3, 3, 3, 3)), _MM_SHUFFLE(3, 3, 3, 3));
-            low = _mm_add_epi16(_mm_mullo_epi16(low, low_alpha), rounding);
-            high = _mm_add_epi16(_mm_mullo_epi16(high, high_alpha), rounding);
-            low = _mm_srli_epi16(_mm_add_epi16(low, _mm_srli_epi16(low, 8)), 8);
-            high = _mm_srli_epi16(_mm_add_epi16(high, _mm_srli_epi16(high, 8)), 8);
-            const auto scaled = _mm_packus_epi16(low, high);
-            const auto argb = _mm_or_si128(_mm_or_si128(_mm_and_si128(rgba, alpha), _mm_and_si128(scaled, green)),
-                _mm_or_si128(_mm_and_si128(_mm_slli_epi32(scaled, 16), red),
-                    _mm_srli_epi32(_mm_and_si128(scaled, red), 16)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(target + i), argb);
+            const auto ga = _mm_srli_epi16(rgba, 8);
+            const auto alpha = _mm_shufflehi_epi16(_mm_shufflelo_epi16(ga, _MM_SHUFFLE(3, 3, 1, 1)), _MM_SHUFFLE(3, 3, 1, 1));
+            const auto multiply = [&](const __m128i value) {
+                return _mm_mulhi_epu16(_mm_add_epi16(_mm_mullo_epi16(value, alpha), rounding), scale);
+            };
+            const auto rb = multiply(_mm_and_si128(rgba, mask));
+            const auto br = _mm_shufflehi_epi16(_mm_shufflelo_epi16(rb, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1));
+            const auto green_alpha = _mm_slli_epi16(multiply(_mm_or_si128(ga, opaque)), 8);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(target + i), _mm_or_si128(br, green_alpha));
         }
     }
 #endif
@@ -106,15 +102,18 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
     }
     const auto& path = image.icon.empty() ? image.path : resolved;
     if (!path.empty()) {
-        reserve(image, Images::input_limit);
-        auto data = host::read_file(path, Images::input_limit);
+        auto data = host::read_file(path, Images::input_limit, [&](std::size_t size) {
+            if (size > image.bytes) reserve(image, size - image.bytes);
+        });
         if (!data) throw std::runtime_error(data.error());
         image.encoded = std::move(*data);
+        check_cancelled(image);
     }
-    if (image.channels) {
+    if (image.channels == 4) {
+        premultiply<4>(image, cairo_image_surface_get_data(image.surface));
+    } else if (image.channels == 3) {
         image.allocate();
-        if (image.channels == 3) premultiply<3>(image, reinterpret_cast<const unsigned char*>(image.encoded.data()));
-        else premultiply<4>(image, reinterpret_cast<const unsigned char*>(image.encoded.data()));
+        premultiply<3>(image, reinterpret_cast<const unsigned char*>(image.encoded.data()));
     } else if (image.encoded.size() >= 8 && png_sig_cmp(reinterpret_cast<const unsigned char*>(image.encoded.data()), 0, 8) == 0) {
         png_image png{};
         png.version = PNG_IMAGE_VERSION;
@@ -195,6 +194,7 @@ void decode(Image& image, std::optional<IconTheme>& icons) {
             g_clear_error(&error);
             throw std::runtime_error(message);
         }
+        release_input(image);
         double width = 0, height = 0;
         if (!rsvg_handle_get_intrinsic_size_in_pixels(svg.get(), &width, &height)) {
             if (!image.pixels) throw std::runtime_error("SVG without intrinsic dimensions requires pixels");
@@ -253,8 +253,13 @@ void Image::set_data(std::string_view data) {
     if (channels && ((channels != 3 && channels != 4) || width < 1 || height < 1 || width > 4096 || height > 4096 ||
         data.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * static_cast<std::size_t>(channels)))
         throw std::runtime_error("raw image requires matching dimensions and RGB or RGBA data");
-    reserve(*this, data.size());
-    encoded.assign(data);
+    if (channels == 4) {
+        allocate();
+        std::memcpy(cairo_image_surface_get_data(surface), data.data(), data.size());
+    } else {
+        reserve(*this, data.size());
+        encoded.assign(data);
+    }
 }
 
 void Image::allocate() {
@@ -282,9 +287,10 @@ void Image::publish() {
 bool Images::submit(const std::shared_ptr<Image>& image) {
     assert(&image->images == this);
     if (image->state.load(std::memory_order_acquire) != Image::State::pending) return true;
-    assert(!image->surface && image->bytes == image->encoded.size());
+    assert(image->channels == 4 ? image->surface && image->encoded.empty() :
+        !image->surface && image->bytes == image->encoded.size());
     std::lock_guard lock(mutex);
-    std::erase_if(queue, [](const auto& job) { return job.use_count() == 1 || job->cancelled; });
+    if (queue.size() == 32) std::erase_if(queue, [](const auto& job) { return job.expired(); });
     if (stopping || queue.size() >= 32) return false;
     if (!decode_thread.joinable()) {
         decode_thread = std::thread(&Images::run, this);
@@ -304,9 +310,9 @@ void Images::run() {
             std::unique_lock lock(mutex);
             changed.wait(lock, [&] { return stopping || !queue.empty(); });
             if (stopping) break;
-            image = std::move(queue.front()); queue.pop_front();
+            image = queue.front().lock(); queue.pop_front();
         }
-        if (image.use_count() > 1) {
+        if (image) {
             try { decode(*image, icon_cache); }
             catch (const std::exception& error) { image->error = error.what(); }
             catch (...) { image->error = "image decoding failed"; }
