@@ -55,6 +55,13 @@ struct Reload {
     std::expected<void, std::string> preflight();
 };
 
+struct ExternalStrings {
+    std::size_t bytes = 0;
+    std::size_t gc_limit = 0;
+    std::size_t file_mismatch = 0;
+    host::Clock::time_point last_large;
+};
+
 struct InvocationState : RuntimeContext {
     InvocationState();
     ~InvocationState();
@@ -65,10 +72,7 @@ struct InvocationState : RuntimeContext {
     bool clock_pending = false;
     host::FileWatch timezone_watch;
     WaitSet wait;
-    std::size_t external_string_bytes = 0;
-    host::Clock::time_point last_large_string;
-    std::size_t string_gc_limit = 0;
-    std::size_t file_mismatch = 0;
+    ExternalStrings strings;
     std::array<std::shared_ptr<OperationBinding>, 8> operations;
     std::vector<std::shared_ptr<WorkspaceBinding>> workspaces;
     std::vector<std::shared_ptr<TimerBinding>> timers;

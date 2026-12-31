@@ -1,5 +1,5 @@
 #include <hyprworks/host.hpp>
-#include "reaper.hpp"
+#include "spawn.hpp"
 #include "eventfd.hpp"
 #include <algorithm>
 #include <cassert>
@@ -13,7 +13,6 @@
 #include <utility>
 #include <fcntl.h>
 #include <linux/close_range.h>
-#include <spawn.h>
 #include <mutex>
 #include <thread>
 #include <sys/eventfd.h>
@@ -35,10 +34,6 @@ void close_fd(int& fd) noexcept { if (fd >= 0) ::close(std::exchange(fd, -1)); }
 
 void check(int result, const char* operation) {
     if (result < 0) throw std::system_error(errno, std::generic_category(), operation);
-}
-
-void spawn_check(int result) {
-    if (result) throw std::system_error(result, std::generic_category(), "spawn process");
 }
 
 void move_fd_above_stdio(int& fd) {
@@ -174,6 +169,94 @@ std::string executable_path(const std::string& program, const std::string& direc
     }
 }
 
+struct ProcessEnvironment {
+    using Variable = std::pair<std::string, std::string>;
+    const char* path = getenv("PATH");
+    std::vector<std::string> overrides;
+    std::vector<char*> entries;
+
+    explicit ProcessEnvironment(std::span<const Variable> variables) {
+        if (variables.empty()) return;
+        if (variables.size() > 128) throw std::runtime_error("environment exceeds 128 overrides");
+        overrides.reserve(variables.size());
+        std::size_t size = 0;
+        for (std::size_t i = 0; i < variables.size(); ++i) {
+            const auto& [name, value] = variables[i];
+            if (name.empty() || name.size() > 255 || name.contains('=') || name.contains('\0') ||
+                value.size() > 65536 || value.contains('\0') || (size += name.size() + value.size() + 2) > 1024 * 1024)
+                throw std::runtime_error("invalid process environment");
+            if (std::ranges::contains(variables.first(i), name, &Variable::first))
+                throw std::runtime_error("duplicate process environment override");
+            if (name == "PATH") path = value.c_str();
+            overrides.push_back(name + "=" + value);
+        }
+        for (char** variable = environ; *variable; ++variable) {
+            const std::string_view entry(*variable);
+            const auto name = entry.substr(0, entry.find('='));
+            if (!std::ranges::contains(variables, name, &Variable::first)) entries.push_back(*variable);
+        }
+        for (auto& entry : overrides) entries.push_back(entry.data());
+        entries.push_back(nullptr);
+    }
+
+    char* const* data() const { return entries.empty() ? environ : entries.data(); }
+};
+
+struct ProcessStreams {
+    int parent[3]{-1, -1, -1};
+    int child[3]{-1, -1, -1};
+
+    ProcessStreams() = default;
+    ProcessStreams(const ProcessStreams&) = delete;
+    ProcessStreams& operator=(const ProcessStreams&) = delete;
+    ~ProcessStreams() {
+        for (int& fd : parent) close_fd(fd);
+        for (int& fd : child) close_fd(fd);
+    }
+
+    void redirect(detail::Spawn& spawn, int target, const std::string& path) {
+        const bool input = target == STDIN_FILENO;
+        if (!path.empty()) {
+            if (path.size() > 16384 || path.contains('\0')) throw std::runtime_error("invalid redirection path");
+            const int flags = input ? O_RDONLY | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW : O_WRONLY | O_CREAT | O_EXCL;
+            spawn.open(target, path.c_str(), flags, 0600);
+            return;
+        }
+        int pipe[2];
+        check(pipe2(pipe, O_CLOEXEC), "create process pipe");
+        parent[target] = pipe[input ? 1 : 0];
+        child[target] = pipe[input ? 0 : 1];
+        move_fd_above_stdio(parent[target]);
+        move_fd_above_stdio(child[target]);
+        check(fcntl(parent[target], F_SETFL, O_NONBLOCK), "set process pipe nonblocking");
+        spawn.dup2(child[target], target);
+    }
+
+    void terminal(detail::Spawn& spawn, const ProcessOptions::Terminal& term) {
+        if (!term.rows || !term.columns) throw std::runtime_error("terminal dimensions must be positive");
+        int& output = parent[STDOUT_FILENO];
+        output = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+        check(output, "open PTY master");
+        move_fd_above_stdio(output);
+        check(grantpt(output), "grant PTY");
+        check(unlockpt(output), "unlock PTY");
+        char slave[128];
+        if (const int error = ptsname_r(output, slave, sizeof(slave)))
+            throw std::system_error(error, std::generic_category(), "get PTY slave name");
+        termios settings{};
+        check(tcgetattr(output, &settings), "read terminal settings");
+        if (term.raw) cfmakeraw(&settings);
+        if (term.echo) settings.c_lflag |= ECHO;
+        else settings.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        check(tcsetattr(output, TCSANOW, &settings), "set terminal settings");
+        const winsize size{term.rows, term.columns, 0, 0};
+        check(ioctl(output, TIOCSWINSZ, &size), "set terminal size");
+        spawn.open(STDIN_FILENO, slave, O_RDWR, 0);
+        spawn.dup2(STDIN_FILENO, STDOUT_FILENO);
+        spawn.dup2(STDIN_FILENO, STDERR_FILENO);
+    }
+};
+
 }
 
 int detail::reserve_child() { return reaper().reserve(); }
@@ -218,9 +301,12 @@ struct Process::State {
     std::optional<ProcessOutcome> stopping;
     std::array<std::uint64_t, 2> received{};
 
-    int exit_fd() const noexcept {
-        const bool draining = !stopping && !io_failed && (output >= 0 || error >= 0);
-        return exited && draining ? -1 : pidfd;
+    std::array<pollfd, 4> descriptors() const noexcept {
+        const bool draining = exited && !stopping && !io_failed && (output >= 0 || error >= 0);
+        const bool writing = !io_failed && !queue.empty();
+        const short events = terminal && writing ? POLLIN | POLLOUT : POLLIN;
+        return {{{io_failed ? -1 : output, events, 0}, {io_failed ? -1 : error, POLLIN, 0},
+            {draining ? -1 : pidfd, POLLIN, 0}, {writing ? input : -1, POLLOUT, 0}}};
     }
 
     void capture(unsigned stream, std::string_view bytes) {
@@ -287,117 +373,48 @@ Process::~Process() {
     if (state.pidfd >= 0) {
         state.terminate(ProcessOutcome::cancelled);
         reaper().adopt(state.reaper_slot, state.pidfd, state.output, state.error);
-    } else if (state.reaper_slot >= 0) reaper().release(state.reaper_slot);
+    }
 }
 
 std::expected<void, std::string> Process::start(std::span<const std::string> arguments, const ProcessOptions& options) {
     auto& state = *state_;
     if (state.pidfd >= 0) return std::unexpected("process is already running");
-    int in[2]{-1, -1}, out[2]{-1, -1}, err[2]{-1, -1};
-    posix_spawn_file_actions_t actions{};
-    posix_spawnattr_t attributes{};
-    bool have_actions = false, have_attributes = false;
     try {
         const auto argv = argv_for(arguments, options.directory);
         if (options.timeout.count() < 0 || options.timeout > std::chrono::hours(24) || options.output_limit > 16 * 1024 * 1024 ||
             !options.input_limit || options.input_limit > 1024 * 1024)
             throw std::runtime_error("invalid process timeout or stream limit");
-        std::vector<std::string> overrides;
-        std::vector<char*> environment;
-        const char* search_path = getenv("PATH");
-        if (!options.environment.empty()) {
-            if (options.environment.size() > 128) throw std::runtime_error("environment exceeds 128 overrides");
-            std::size_t size = 0;
-            for (const auto& [name, value] : options.environment) {
-                if (name.empty() || name.size() > 255 || name.contains('=') || name.contains('\0') ||
-                    value.size() > 65536 || value.contains('\0') || (size += name.size() + value.size() + 2) > 1024 * 1024)
-                    throw std::runtime_error("invalid process environment");
-                if (name == "PATH") search_path = value.c_str();
-                if (std::ranges::any_of(overrides, [&](const std::string& entry) {
-                    return std::string_view(entry).substr(0, entry.find('=')) == name;
-                })) throw std::runtime_error("duplicate process environment override");
-                overrides.push_back(name + "=" + value);
-            }
-            for (char** variable = environ; *variable; ++variable) {
-                const std::string_view entry(*variable);
-                if (!std::ranges::any_of(options.environment, [&](const auto& pair) { return entry.substr(0, entry.find('=')) == pair.first; }))
-                    environment.push_back(*variable);
-            }
-            for (auto& entry : overrides) environment.push_back(entry.data());
-            environment.push_back(nullptr);
-        }
-        const auto executable = executable_path(arguments[0], options.directory, search_path);
+        const ProcessEnvironment environment(options.environment);
+        const auto executable = executable_path(arguments[0], options.directory, environment.path);
         if (options.stdin_fd && (*options.stdin_fd < 0 || !options.stdin_file.empty() || options.terminal))
             throw std::runtime_error("stdin descriptor requires pipe mode without an input file");
-        spawn_check(posix_spawn_file_actions_init(&actions)); have_actions = true;
-        spawn_check(posix_spawnattr_init(&attributes)); have_attributes = true;
-        if (!options.directory.empty()) spawn_check(posix_spawn_file_actions_addchdir_np(&actions, options.directory.c_str()));
+        detail::Spawn spawn("spawn process");
+        if (!options.directory.empty()) spawn.chdir(options.directory.c_str());
+        ProcessStreams streams;
         if (options.terminal) {
-            if (!options.terminal->rows || !options.terminal->columns) throw std::runtime_error("terminal dimensions must be positive");
-            out[0] = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK); check(out[0], "open PTY master");
-            move_fd_above_stdio(out[0]);
-            check(grantpt(out[0]), "grant PTY"); check(unlockpt(out[0]), "unlock PTY");
-            char slave[128]; spawn_check(ptsname_r(out[0], slave, sizeof(slave)));
-            termios settings{};
-            check(tcgetattr(out[0], &settings), "read terminal settings");
-            if (options.terminal->raw) cfmakeraw(&settings);
-            if (options.terminal->echo) settings.c_lflag |= ECHO; else settings.c_lflag &= ~static_cast<tcflag_t>(ECHO);
-            check(tcsetattr(out[0], TCSANOW, &settings), "set terminal settings");
-            const winsize size{options.terminal->rows, options.terminal->columns, 0, 0};
-            check(ioctl(out[0], TIOCSWINSZ, &size), "set terminal size");
-            spawn_check(posix_spawn_file_actions_addopen(&actions, 0, slave, O_RDWR, 0));
-            spawn_check(posix_spawn_file_actions_adddup2(&actions, 0, 1));
-            spawn_check(posix_spawn_file_actions_adddup2(&actions, 0, 2));
+            streams.terminal(spawn, *options.terminal);
         } else {
-            const auto stream = [&](int (&pipe)[2], const std::string& path, int target) {
-                if (target == STDIN_FILENO && options.stdin_fd) {
-                    spawn_check(posix_spawn_file_actions_adddup2(&actions, *options.stdin_fd, target));
-                    return;
-                }
-                if (!path.empty()) {
-                    if (path.size() > 16384 || path.contains('\0'))
-                        throw std::runtime_error("invalid redirection path");
-                    spawn_check(posix_spawn_file_actions_addopen(&actions, target, path.c_str(),
-                        target ? O_WRONLY | O_CREAT | O_EXCL : O_RDONLY | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW, 0600));
-                    return;
-                }
-                check(pipe2(pipe, O_CLOEXEC), "create process pipe");
-                move_fd_above_stdio(pipe[0]); move_fd_above_stdio(pipe[1]);
-                const auto child_end = target == STDIN_FILENO ? 0 : 1;
-                check(fcntl(pipe[1 - child_end], F_SETFL, O_NONBLOCK), "set process pipe nonblocking");
-                spawn_check(posix_spawn_file_actions_adddup2(&actions, pipe[child_end], target));
-            };
-            stream(in, options.stdin_file, 0); stream(out, options.stdout_file, 1); stream(err, options.stderr_file, 2);
+            if (options.stdin_fd) spawn.dup2(*options.stdin_fd, STDIN_FILENO);
+            else streams.redirect(spawn, STDIN_FILENO, options.stdin_file);
+            streams.redirect(spawn, STDOUT_FILENO, options.stdout_file);
+            streams.redirect(spawn, STDERR_FILENO, options.stderr_file);
         }
-        spawn_check(posix_spawn_file_actions_addclosefrom_np(&actions, 3));
-        sigset_t empty, defaults;
-        sigemptyset(&empty); sigfillset(&defaults);
-        spawn_check(posix_spawnattr_setsigmask(&attributes, &empty));
-        spawn_check(posix_spawnattr_setsigdefault(&attributes, &defaults));
-        spawn_check(posix_spawnattr_setpgroup(&attributes, 0));
-        spawn_check(posix_spawnattr_setflags(&attributes, (options.terminal ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP) | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
-        state.reaper_slot = reaper().reserve();
-        char* const* env = environment.empty() ? environ : environment.data();
-        spawn_check(pidfd_spawn(&state.pidfd, executable.c_str(), &actions, &attributes, argv.data(), env));
+        const short group = options.terminal ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP;
+        state.pidfd = spawn.start(executable.c_str(), argv.data(), environment.data(), group, 3, state.reaper_slot);
         state.pending = {}; state.result.reset(); state.exited = false;
         state.stopping.reset(); state.signal_error = 0; state.received = {};
         state.terminal = options.terminal.has_value();
         state.terminate_on_io_error = options.terminate_on_io_error; state.io_failed = false;
-        state.input_close_requested = !state.terminal && in[1] < 0;
         state.input_limit = options.input_limit;
-        state.input = std::exchange(in[1], -1);
-        state.output = std::exchange(out[0], -1); state.error = std::exchange(err[0], -1);
+        state.input = std::exchange(streams.parent[STDIN_FILENO], -1);
+        state.output = std::exchange(streams.parent[STDOUT_FILENO], -1);
+        state.error = std::exchange(streams.parent[STDERR_FILENO], -1);
+        state.input_close_requested = !state.terminal && state.input < 0;
         state.limit = options.output_limit;
         state.deadline = options.timeout.count() ? Clock::now() + options.timeout : Clock::time_point::max();
         ++state.generation;
-        posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);
-        close_fd(in[0]); close_fd(out[1]); close_fd(err[1]);
         return {};
     } catch (const std::exception& error) {
-        if (have_actions) posix_spawn_file_actions_destroy(&actions);
-        if (have_attributes) posix_spawnattr_destroy(&attributes);
-        close_fd(in[0]); close_fd(in[1]); close_fd(out[0]); close_fd(out[1]); close_fd(err[0]); close_fd(err[1]);
-        if (state.pidfd < 0 && state.reaper_slot >= 0) reaper().release(state.reaper_slot);
         return std::unexpected(error.what());
     }
 }
@@ -480,10 +497,7 @@ ProcessWait Process::prepare_wait() {
     wait.generation = ++state.generation;
     if (state.pidfd < 0) return wait;
     if (state.queue.empty() && state.queue.capacity() > chunk_limit) std::string{}.swap(state.queue);
-    wait.fds = {{{state.output, POLLIN, 0}, {state.error, POLLIN, 0}, {state.exit_fd(), POLLIN, 0},
-        {queued() ? state.input : -1, POLLOUT, 0}}};
-    if (state.io_failed) wait.fds[0].fd = wait.fds[1].fd = wait.fds[3].fd = -1;
-    if (state.terminal && queued()) wait.fds[0].events |= POLLOUT;
+    wait.fds = state.descriptors();
     if (!state.stopping && state.deadline != Clock::time_point::max()) wait.deadline = state.deadline;
     return wait;
 }
@@ -491,12 +505,11 @@ ProcessWait Process::prepare_wait() {
 bool Process::dispatch(const ProcessWait& ready, std::array<std::string, 2>* chunks) {
     if (chunks) for (auto& chunk : *chunks) chunk.clear();
     auto& state = *state_;
-    if (ready.generation != state.generation || ready.fds[0].fd != (state.io_failed ? -1 : state.output) ||
-        ready.fds[1].fd != (state.io_failed ? -1 : state.error) ||
-        ready.fds[2].fd != state.exit_fd() ||
-        ready.fds[3].fd != (!state.io_failed && queued() ? state.input : -1)) return false;
+    if (state.pidfd < 0 || ready.generation != state.generation) return false;
+    const auto descriptors = state.descriptors();
+    for (std::size_t i = 0; i < descriptors.size(); ++i)
+        if (ready.fds[i].fd != descriptors[i].fd) return false;
     ++state.generation;
-    if (state.pidfd < 0) return false;
     try {
         const auto& writer = ready.fds[state.terminal ? 0 : 3];
         if (queued() && (writer.revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))) {

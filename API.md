@@ -1749,18 +1749,20 @@ Delivered sources are immutable and provide:
 `hw.media.save_png(fd, path, callback)` retains the descriptor and asynchronously
 publishes a new file. `hw.sealed_bytes(bytes)` creates an immutable descriptor;
 `fd:read(limit)` reads a sealed payload of at most `limit` bytes (up to
-8 MiB) into a Lua string. Repeated reads of the same sealed descriptor can
-reuse a large result until collection. Each read checks the descriptor and
-the caller's limit. The string remains valid after `fd:close()`.
+8 MiB) into a Lua string. Repeated reads can reuse a large result until
+collection. Descriptors created by sealing the same Lua string can share
+that result. Each descriptor closes independently. Each read checks the
+descriptor and the caller's limit. The string remains valid after `fd:close()`.
 Large reads share the external string storage policy described for `hw.fs.read`.
 
 `hw.media.compose_images{width = ..., height = ..., layers = {
 {source = image, x = ..., y = ..., width = ..., height = ...}, ...}}`
 composes 1–8 images over black, with scaling and clipping. Dimensions are at most
 8192 per axis and 16 million pixels in total; all sources share the image budget.
-If the last layer is fully opaque, starts at `(0, 0)` and matches the canvas
-without scaling, the result shares that layer's immutable pixels. The two
-handles can be kept or released independently.
+Every layer is validated, including layers outside the canvas. If the last
+layer intersecting the canvas is fully opaque, starts at `(0, 0)` and matches
+the canvas without scaling, the result shares that layer's immutable pixels.
+The two handles can be kept or released independently.
 
 `hw.media.record({path = ..., output = name,
 max_fps = 30, crop = {x = ..., y = ..., width = ..., height = ...}}, callback)`
@@ -1810,7 +1812,7 @@ failure reports that the file was published but durability is uncertain.
 
 ## Embedding
 
-Use `find_package(hyprworks 2.0.0 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
+Use `find_package(hyprworks 2.0.1 EXACT CONFIG REQUIRED)` and link `hyprworks::hyprworks`.
 For Lua execution, link `hyprworks::lua`.
 Both targets support `add_subdirectory`.
 The shared libraries use full-version SONAMEs. Rebuild native clients for each

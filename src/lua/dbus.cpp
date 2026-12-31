@@ -14,6 +14,7 @@ constexpr char metatable[] = "hyprworks.dbus";
 constexpr char fd_metatable[] = "hyprworks.dbus.fd";
 constexpr std::size_t sealed_limit = 8 * 1024 * 1024;
 char sealed_reads;
+constexpr int sealed_result = 1, sealed_source = 2;
 
 }
 
@@ -55,6 +56,23 @@ int read_sealed(lua_State* lua, int fd, std::size_t size) {
     return protected_call(lua, [&](lua_State* lua) { push_bytes(lua, std::move(bytes)); return 1; }, 1);
 }
 
+void share_sealed_reads(lua_State* lua, int input, int descriptor) {
+    const auto* identity = lua_topointer(lua, input);
+    lua_rawgetp(lua, LUA_REGISTRYINDEX, &sealed_reads);
+    const int cache = lua_gettop(lua);
+    lua_pushvalue(lua, descriptor);
+    if (lua_rawgetp(lua, cache, identity) != LUA_TTABLE) {
+        lua_pop(lua, 1);
+        lua_createtable(lua, 2, 0);
+        lua_pushvalue(lua, input);
+        lua_rawseti(lua, -2, sealed_source);
+        lua_pushvalue(lua, -1);
+        lua_rawsetp(lua, cache, identity);
+    }
+    lua_rawset(lua, cache);
+    lua_pop(lua, 1);
+}
+
 int fd_read(lua_State* lua) {
     const int fd = read_descriptor(lua, 1).get();
     const auto limit = check_integer(lua, 2);
@@ -71,16 +89,22 @@ int fd_read(lua_State* lua) {
     lua_rawgetp(lua, LUA_REGISTRYINDEX, &sealed_reads);
     const int cache = lua_gettop(lua);
     lua_pushvalue(lua, 1);
-    if (lua_rawget(lua, cache) == LUA_TTABLE) {
-        lua_rawgeti(lua, -1, 1);
-        return 1;
+    const bool has_entry = lua_rawget(lua, cache) == LUA_TTABLE;
+    const int entry = lua_gettop(lua);
+    if (has_entry) {
+        if (lua_rawgeti(lua, entry, sealed_result) == LUA_TSTRING) return 1;
+        lua_pop(lua, 1);
     }
-    lua_pop(lua, 1);
     if (read_sealed(lua, fd, size) < 0) return -1;
-    lua_pushvalue(lua, 1);
-    lua_createtable(lua, 1, 0);
-    lua_pushvalue(lua, -3); lua_rawseti(lua, -2, 1);
-    lua_rawset(lua, cache);
+    if (!has_entry) {
+        lua_createtable(lua, 1, 0);
+        lua_replace(lua, entry);
+        lua_pushvalue(lua, 1);
+        lua_pushvalue(lua, entry);
+        lua_rawset(lua, cache);
+    }
+    lua_pushvalue(lua, -1);
+    lua_rawseti(lua, entry, sealed_result);
     return 1;
 }
 
@@ -101,7 +125,12 @@ int sealed_bytes(lua_State* lua) {
     }
     if (fcntl(fd->get(), F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
         throw std::runtime_error("cannot seal bytes");
-    return protected_call(lua, [&](lua_State* lua) { push_descriptor(lua, *fd); return 1; }, 1);
+    lua_pushvalue(lua, 1);
+    return protected_call(lua, [&](lua_State* lua) {
+        push_descriptor(lua, *fd);
+        if (bytes.size() > LUAL_BUFFERSIZE) share_sealed_reads(lua, 2, 3);
+        return 1;
+    }, 1, 0, 1);
 }
 int fd_duplicate(lua_State* lua) {
     const auto number = luaL_checkinteger(lua, 1);

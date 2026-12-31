@@ -28,14 +28,14 @@ constexpr std::size_t reclaim_size = 256 * 1024;
 
 namespace {
 
-void collect_strings(lua_State* lua, InvocationState& state, std::size_t incoming) {
-    const auto& used = state.external_string_bytes;
+void collect_strings(lua_State* lua, ExternalStrings& strings, std::size_t incoming) {
+    const auto& used = strings.bytes;
     if (used + incoming < string_pressure) {
         lua_gc(lua, LUA_GCSTEP, incoming);
         return;
     }
 
-    auto& limit = state.string_gc_limit;
+    auto& limit = strings.gc_limit;
     auto heap = static_cast<std::size_t>(lua_gc(lua, LUA_GCCOUNT)) * 1024;
     const bool collect = used + heap + incoming >= limit;
     if (collect) {
@@ -50,14 +50,14 @@ void collect_strings(lua_State* lua, InvocationState& state, std::size_t incomin
 
 constexpr char file_copies[] = "hyprworks.file_copies";
 
-bool reuse_copy(lua_State* lua, InvocationState& state, int slot, std::string_view bytes) {
+bool reuse_copy(lua_State* lua, ExternalStrings& strings, int slot, std::string_view bytes) {
     const int top = lua_gettop(lua);
     if (lua_getfield(lua, LUA_REGISTRYINDEX, file_copies) == LUA_TTABLE &&
         lua_rawgeti(lua, -1, slot) == LUA_TTABLE) {
         lua_rawgeti(lua, -1, 1);
         const auto previous = check_view(lua, -1);
-        if (same_bytes(bytes, previous, state.file_mismatch)) {
-            collect_strings(lua, state, 0);
+        if (same_bytes(bytes, previous, strings.file_mismatch)) {
+            collect_strings(lua, strings, 0);
             lua_replace(lua, top + 1);
             lua_pop(lua, 1);
             return true;
@@ -80,48 +80,48 @@ void remember_copy(lua_State* lua, int slot) {
     lua_pop(lua, 1);
 }
 
-}
-
-void push_bytes(lua_State* lua, std::string&& bytes, std::string_view path) {
-    auto& state = invocation(lua);
-    auto& used = state.external_string_bytes;
-    if (bytes.size() <= LUAL_BUFFERSIZE || bytes.capacity() > max_file_bytes) {
-        lua_pushlstring(lua, bytes.data(), bytes.size());
-        return;
-    }
-    std::optional<int> slot;
-    if (lua_gc(lua, LUA_GCISRUNNING) > 0) {
-        if (used >= string_pressure && !path.empty()) {
-            slot = static_cast<int>(std::hash<std::string_view>{}(path) % 64) + 1;
-            if (reuse_copy(lua, state, *slot, bytes)) return;
-        }
-        collect_strings(lua, state, bytes.capacity());
-    }
-    if (used >= string_pressure) {
-        lua_pushlstring(lua, bytes.data(), bytes.size());
-        if (slot) remember_copy(lua, *slot);
-        return;
-    }
+void push_external_string(lua_State* lua, ExternalStrings& strings, std::string&& bytes) {
     struct Storage {
         std::string bytes;
-        InvocationState& state;
+        ExternalStrings& strings;
     };
-    auto* storage = new Storage{std::move(bytes), state};
-    used += storage->bytes.capacity();
-    if (storage->bytes.size() >= reclaim_size) state.last_large_string = host::Clock::now();
+    auto* storage = new Storage{std::move(bytes), strings};
+    strings.bytes += storage->bytes.capacity();
+    if (storage->bytes.size() >= reclaim_size) strings.last_large = host::Clock::now();
     lua_pushexternalstring(lua, storage->bytes.data(), storage->bytes.size(), [](void* owner, void*, std::size_t, std::size_t) -> void* {
         auto* storage = static_cast<Storage*>(owner);
         auto size = storage->bytes.size();
-        if (size >= reclaim_size && host::Clock::now() - storage->state.last_large_string >= std::chrono::milliseconds(250)) {
+        if (size >= reclaim_size && host::Clock::now() - storage->strings.last_large >= std::chrono::milliseconds(250)) {
             const auto page = static_cast<std::size_t>(getpagesize());
             void* data = storage->bytes.data();
             if (std::align(page, page, data, size))
                 (void)madvise(data, size - size % page, MADV_FREE);
         }
-        storage->state.external_string_bytes -= storage->bytes.capacity();
+        storage->strings.bytes -= storage->bytes.capacity();
         delete storage;
         return nullptr;
     }, storage);
+}
+
+}
+
+void push_bytes(lua_State* lua, std::string&& bytes, std::string_view path) {
+    if (bytes.size() <= LUAL_BUFFERSIZE || bytes.capacity() > max_file_bytes) {
+        lua_pushlstring(lua, bytes.data(), bytes.size());
+        return;
+    }
+    auto& strings = invocation(lua).strings;
+    std::optional<int> slot;
+    if (lua_gc(lua, LUA_GCISRUNNING) > 0) {
+        if (strings.bytes >= string_pressure && !path.empty()) {
+            slot = static_cast<int>(std::hash<std::string_view>{}(path) % 64) + 1;
+            if (reuse_copy(lua, strings, *slot, bytes)) return;
+        }
+        collect_strings(lua, strings, bytes.capacity());
+    }
+    if (strings.bytes < string_pressure) return push_external_string(lua, strings, std::move(bytes));
+    lua_pushlstring(lua, bytes.data(), bytes.size());
+    if (slot) remember_copy(lua, *slot);
 }
 
 namespace {
@@ -298,6 +298,15 @@ void parse_process_options(lua_State* lua, int argument, host::ProcessOptions& o
     lua_pop(lua, 1);
 }
 
+int read_process(lua_State* lua, int first, std::vector<std::string>& arguments, host::ProcessOptions& options) {
+    lua_settop(lua, first + 1);
+    return protected_call(lua, [&](lua_State* lua) {
+        parse_arguments(lua, 2, arguments);
+        parse_process_options(lua, 3, options);
+        return 0;
+    }, 0, 0, 2);
+}
+
 void process_output_fields(lua_State* lua, const host::ProcessResult& result, lua_Integer generation) {
     const int table = lua_gettop(lua), handle = table - 1;
     if (!luaL_getsubtable(lua, LUA_REGISTRYINDEX, "hyprworks.process_outputs")) {
@@ -347,10 +356,7 @@ int process_open(lua_State* lua) {
     if (state.closing) return luaL_error(lua, "invocation is shutting down");
     std::vector<std::string> arguments;
     host::ProcessOptions options;
-    lua_settop(lua, 2);
-    lua_pushvalue(lua, 1);
-    lua_pushvalue(lua, 2);
-    if (protected_call(lua, [&](lua_State* lua) { parse_arguments(lua, 2, arguments); parse_process_options(lua, 3, options); return 0; }, 0, 0, 2) < 0) return -1;
+    if (read_process(lua, 1, arguments, options) < 0) return -1;
     auto& slot = vacant_slot(state.processes);
     auto binding = std::make_shared<ProcessBinding>();
     const auto result = binding->child->start(arguments, options);
@@ -363,10 +369,7 @@ int process_start(lua_State* lua) {
     const auto generation = binding.generation;
     std::vector<std::string> arguments;
     host::ProcessOptions options;
-    lua_settop(lua, 3);
-    lua_pushvalue(lua, 2);
-    lua_pushvalue(lua, 3);
-    if (protected_call(lua, [&](lua_State* lua) { parse_arguments(lua, 2, arguments); parse_process_options(lua, 3, options); return 0; }, 0, 0, 2) < 0) return -1;
+    if (read_process(lua, 2, arguments, options) < 0) return -1;
     if (binding.generation != generation) throw std::runtime_error("process changed while parsing options");
     const bool closed = binding.closed;
     if (closed && std::ranges::any_of(invocation(lua).processes, [&](const auto& p) { return p.get() == &binding; }))
@@ -549,6 +552,7 @@ int update_file(lua_State* lua) {
     if (!current) throw std::runtime_error(current.error());
     if (protected_call(lua, [&](lua_State* lua) {
         push_bytes(lua, std::move(*current), name);
+        std::string{}.swap(*current);
         lua_insert(lua, 2);
         lua_pushvalue(lua, 2);
         lua_call(lua, 1, 1);
@@ -672,6 +676,46 @@ int watch_callback(lua_State* lua) {
     replace_callback(lua, 2, binding.callback, binding.closed); return 0;
 }
 
+int dispatch_process(lua_State* lua, ProcessBinding& binding) {
+    const auto generation = binding.generation;
+    const auto child = binding.child;
+    for (std::size_t i = 0; i < binding.chunks.size() && binding.on_output >= 0; ++i) {
+        auto chunk = std::exchange(binding.chunks[i], {});
+        std::string_view bytes = chunk;
+        if (bytes.empty()) {
+            const auto offset = child->output_offset(i != 0);
+            binding.delivered[i] = std::max(binding.delivered[i], offset);
+            const auto start = static_cast<std::size_t>(binding.delivered[i] - offset);
+            bytes = child->output(i != 0).substr(start, 65536);
+            if (bytes.empty()) continue;
+        }
+        const int status = dispatch_callback(lua, binding, binding.on_output, generation, [&](lua_State* lua) {
+            lua_pushstring(lua, i ? "stderr" : "stdout");
+            lua_pushlstring(lua, bytes.data(), bytes.size());
+            return 2;
+        }, [&] {
+            binding.delivered[i] += bytes.size();
+            return true;
+        });
+        if (status < 0) return -1;
+        if (binding.generation != generation) return 0;
+        if (binding.on_output >= 0 && (!status || child->running())) {
+            if (status) chunk.clear();
+            binding.chunks[i] = std::move(chunk);
+        }
+    }
+    if (std::exchange(binding.drain_pending, false) &&
+        dispatch_callback(lua, binding, binding.on_drain, generation, [&](lua_State* lua) {
+            lua_pushinteger(lua, static_cast<lua_Integer>(child->input_discarded()));
+            return 1;
+        }) < 0) return -1;
+    if (binding.generation != generation || binding.output_pending() || !std::exchange(binding.exit_pending, false)) return 0;
+    return dispatch_callback(lua, binding, binding.on_exit, generation, [&](lua_State* lua) {
+        push_process_result(lua, child->result(), generation);
+        return 1;
+    });
+}
+
 }
 
 void read_clock_change(InvocationState& state) {
@@ -708,43 +752,9 @@ int dispatch_utilities(InvocationState& state, host::Clock::time_point now) {
         if (!slot || (!slot->closed && !slot->pending())) continue;
         if (state.requests.load(std::memory_order_relaxed)) return 0;
         const auto process = slot;
-        auto& binding = *process;
-        if (binding.closed) {
-            if (!binding.child->running()) untrack(lua, state.processes, binding);
-            continue;
-        }
-        const auto generation = binding.generation;
-        for (unsigned i = 0; i < 2 && binding.on_output >= 0 && generation == binding.generation; ++i) {
-            auto chunk = std::exchange(binding.chunks[i], {});
-            if (chunk.empty()) {
-                const auto offset = binding.child->output_offset(i != 0);
-                binding.delivered[i] = std::max(binding.delivered[i], offset);
-                const auto start = static_cast<std::size_t>(binding.delivered[i] - offset);
-                chunk = binding.child->output(i != 0).substr(start, 65536);
-                if (chunk.empty()) continue;
-            }
-            const int status = dispatch_callback(lua, binding, binding.on_output, generation, [&](lua_State* lua) {
-                lua_pushstring(lua, i ? "stderr" : "stdout"); lua_pushlstring(lua, chunk.data(), chunk.size()); return 2;
-            }, [&] {
-                binding.delivered[i] += chunk.size(); return true;
-            });
-            if (status < 0) return -1;
-            if (binding.generation == generation && binding.on_output >= 0 && (!status || binding.child->running())) {
-                if (status) chunk.clear();
-                binding.chunks[i] = std::move(chunk);
-            }
-        }
-        if (generation != binding.generation) continue;
-        if (std::exchange(binding.drain_pending, false) &&
-            dispatch_callback(lua, binding, binding.on_drain, generation, [&](lua_State* lua) {
-                lua_pushinteger(lua, static_cast<lua_Integer>(binding.child->input_discarded())); return 1;
-            }) < 0) return -1;
-        if (generation != binding.generation || binding.output_pending() || !std::exchange(binding.exit_pending, false) || binding.on_exit < 0) continue;
-        const auto child = binding.child;
-        if (dispatch_callback(lua, binding, binding.on_exit, generation, [&](lua_State* lua) {
-            push_process_result(lua, child->result(), generation);
-            return 1;
-        }) < 0) return -1;
+        if (process->closed) {
+            if (!process->child->running()) untrack(lua, state.processes, *process);
+        } else if (dispatch_process(lua, *process) < 0) return -1;
     }
     for (const auto& slot : std::span(state.watches.slots)) {
         if (!slot || !slot->pending.changed) continue;

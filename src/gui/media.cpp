@@ -194,6 +194,7 @@ int image_crop(lua_State* lua) {
     for (int row = 0; row < height; ++row)
         std::memcpy(target + row * target_stride, data + (row + y) * stride + x * 4, static_cast<std::size_t>(width) * 4);
     cairo_surface_mark_dirty(image->surface);
+    if (source->opaque == true) image->opaque = true;
     image->publish();
     return protected_call(lua, [&](lua_State* lua) { return push_new_image(lua, image); }, 1);
 }
@@ -220,6 +221,21 @@ bool pixels_opaque(const Image& image) {
     return true;
 }
 
+bool is_opaque(Image& image) {
+    if (!image.opaque.has_value()) image.opaque = pixels_opaque(image);
+    return *image.opaque;
+}
+
+void initialize_canvas(Image& image, const Image* base) {
+    auto* target = reinterpret_cast<std::uint32_t*>(cairo_image_surface_get_data(image.surface));
+    const int pixels = image.width * image.height;
+    if (base) {
+        const auto* source = reinterpret_cast<const std::uint32_t*>(cairo_image_surface_get_data(base->surface));
+        for (int i = 0; i < pixels; ++i) target[i] = source[i] | 0xff000000u;
+    } else std::fill_n(target, pixels, 0xff000000u);
+    cairo_surface_mark_dirty(image.surface);
+}
+
 int compose_images(lua_State* lua) {
     luaL_checktype(lua, 1, LUA_TTABLE);
     const auto width = static_cast<int>(integer_field(lua, 1, "width", std::nullopt, 1, 8192));
@@ -231,44 +247,42 @@ int compose_images(lua_State* lua) {
     lua_pushvalue(lua, 1);
     if (protected_call(lua, [&](lua_State* lua) {
         field(lua, 2, "layers"); luaL_checktype(lua, -1, LUA_TTABLE);
-        count = lua_rawlen(lua, -1);
-        luaL_argcheck(lua, count > 0 && count <= layers.size(), 1, "composition requires 1..8 layers");
-        for (std::size_t i = 0; i < count; ++i) {
+        const auto size = lua_rawlen(lua, -1);
+        luaL_argcheck(lua, size > 0 && size <= layers.size(), 1, "composition requires 1..8 layers");
+        for (std::size_t i = 0; i < size; ++i) {
             lua_rawgeti(lua, -1, static_cast<lua_Integer>(i + 1)); luaL_checktype(lua, -1, LUA_TTABLE);
             field(lua, -1, "source");
             const auto& image = checked_image(lua, -1);
             const auto x = static_cast<int>(integer_field(lua, -2, "x", 0, -8192, 8192));
             const auto y = static_cast<int>(integer_field(lua, -2, "y", 0, -8192, 8192));
-            const auto width = static_cast<int>(integer_field(lua, -2, "width", image->width, 1, 8192));
-            const auto height = static_cast<int>(integer_field(lua, -2, "height", image->height, 1, 8192));
-            layers[i] = {image, x, y, width, height};
+            const auto w = static_cast<int>(integer_field(lua, -2, "width", image->width, 1, 8192));
+            const auto h = static_cast<int>(integer_field(lua, -2, "height", image->height, 1, 8192));
+            if (x < width && y < height && x + w > 0 && y + h > 0)
+                layers[count++] = {image, x, y, w, h};
             lua_pop(lua, 2);
         }
         return 0;
     }, 0, 0, 1) < 0) return -1;
     auto& gui = gui_state(lua);
-    const auto matches_canvas = [&](const Layer& layer) {
-        return layer.x == 0 && layer.y == 0 && layer.width == width && layer.height == height &&
-            layer.image->width == width && layer.image->height == height;
-    };
+    const Image* base = nullptr;
     auto remaining = std::span(layers).first(count);
-    if (matches_canvas(remaining.back())) {
-        const auto& top = remaining.back().image;
-        if (!top->opaque.has_value()) top->opaque = pixels_opaque(*top);
-        if (*top->opaque)
-            return protected_call(lua, [&](lua_State* lua) { return push_image_reference(lua, top); }, 1);
+    for (std::size_t i = count; i > 0; --i) {
+        const auto& layer = layers[i - 1];
+        const auto& source = layer.image;
+        if (layer.x || layer.y || layer.width != width || layer.height != height ||
+            source->width != width || source->height != height) continue;
+        if (i > 1 && !is_opaque(*source)) continue;
+        if (i == count && is_opaque(*source))
+            return protected_call(lua, [&](lua_State* lua) { return push_image_reference(lua, source); }, 1);
+        base = source.get();
+        remaining = remaining.subspan(i);
+        break;
     }
 
     auto image = std::make_shared<Image>(gui.images);
     collect_images(lua, image->images, static_cast<std::size_t>(width * height) * 4);
     image->width = width; image->height = height; image->allocate();
-    auto* target = reinterpret_cast<std::uint32_t*>(cairo_image_surface_get_data(image->surface));
-    if (matches_canvas(remaining.front())) {
-        const auto* source = reinterpret_cast<const std::uint32_t*>(cairo_image_surface_get_data(remaining.front().image->surface));
-        for (int i = 0; i < width * height; ++i) target[i] = source[i] | 0xff000000u;
-        remaining = remaining.subspan(1);
-    } else std::fill_n(target, width * height, 0xff000000u);
-    cairo_surface_mark_dirty(image->surface);
+    initialize_canvas(*image, base);
     if (!remaining.empty()) {
         std::unique_ptr<cairo_t, decltype(&cairo_destroy)> painter(cairo_create(image->surface), cairo_destroy);
         for (const auto& layer : remaining) {
@@ -336,7 +350,7 @@ int recording_open(lua_State* lua) {
 void ImageLoadBinding::close() {
     if (closed) return;
     ++generation;
-    image->cancelled = true;
+    if (image) image->cancelled = true;
     unref(gui.owner.lua, callback);
     untrack(gui.owner.lua, gui.image_loads, *this);
     image.reset();
@@ -462,14 +476,13 @@ int dispatch_media(Gui& gui) {
         job.encoded = {};
     }
     for (auto& slot : std::span(gui.image_loads)) {
-        auto binding = slot;
-        if (!binding || !binding->image->ready()) continue;
-        if (binding->image->surface) {
-            std::string{}.swap(binding->image->path);
-            reuse_loaded_image(gui, binding->image);
+        if (!slot || !slot->image->ready()) continue;
+        auto binding = std::move(slot);
+        auto image = std::move(binding->image);
+        if (image->surface) {
+            std::string{}.swap(image->path);
+            reuse_loaded_image(gui, image);
         }
-        const auto image = binding->image;
-        slot.reset();
         if (dispatch_callback(gui.owner.lua, *binding, binding->callback, binding->generation, [&](lua_State* lua) {
             lua_createtable(lua, 0, 5);
             lua_pushboolean(lua, image->surface != nullptr); lua_setfield(lua, -2, "success");

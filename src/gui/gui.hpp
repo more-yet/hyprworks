@@ -6,6 +6,7 @@
 #include "../runtime/wait.hpp"
 #include "windows.hpp"
 #include <lua.hpp>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <memory>
@@ -72,7 +73,7 @@ struct Element {
     std::shared_ptr<Image> image;
     std::string id, text, placeholder, font, mask, scroll_target;
     std::string accessible_role, accessible_name, accessible_description;
-    double value = 0, scroll = 0, scroll_limit = 0, step = 0;
+    double value = 0, scroll = 0, scroll_extent = 0, step = 0;
     double caret_width = 0, focus_width = 0;
     std::optional<double> scroll_origin;
     std::uint64_t edit_revision = 0;
@@ -85,6 +86,9 @@ struct Element {
     int preedit_cursor = 0, preedit_end = 0;
     bool accessible_hidden = false;
     bool enabled = true, wrap = false, ellipsize = false, password = false, horizontal = false, thumb = false, jump = false;
+
+    double inner_length() const { return std::max(0.0, (horizontal ? box.w : box.h) - 2 * padding); }
+    double scroll_limit() const { return std::max(0.0, scroll_extent - inner_length()); }
 
     void invalidate_text() {
         text_dirty = true;
@@ -152,14 +156,19 @@ struct Surface {
     std::uint32_t output = 0;
     SurfaceFocus reported_focus;
     int scale_120 = 120;
-    int focused = -1, pressed = -1;
+    int focused = -1;
     std::optional<PangoRectangle> caret;
-    double drag_offset = 0;
-    int key_pressed = -1;
-    std::uint32_t key_seat = 0, key_code = 0, key_serial = 0;
+    struct PointerPress {
+        std::uint32_t seat, serial;
+        bool touch;
+        double drag_offset;
+    };
+    struct KeyPress {
+        std::uint32_t seat, code, serial;
+    };
+    std::optional<PointerPress> pointer_press;
+    std::optional<KeyPress> key_press;
     bool focus_visible = false;
-    std::uint32_t press_serial = 0, press_seat = 0;
-    bool press_touch = false;
     bool closed = false, configured = false, dirty = true, waiting_buffer = false;
     enum class ImageWork { idle, changed, loading };
     ImageWork image_work = ImageWork::idle;
@@ -308,6 +317,19 @@ struct Input {
     bool commit_set = false;
     std::uint32_t before = 0, after = 0;
     std::uint64_t offer = 0;
+
+    bool lifecycle() const {
+        return type == Type::leave || type == Type::focus || type == Type::blur || type == Type::ime_leave;
+    }
+    bool drag() const {
+        return type == Type::drag_enter || type == Type::drag_motion || type == Type::drag_leave || type == Type::drop;
+    }
+    bool matches_pointer(const Surface& s) const {
+        return s.pointer_press && s.pointer_press->seat == seat && s.pointer_press->touch == touch;
+    }
+    bool matches_key(const Surface& s) const {
+        return s.key_press && s.key_press->seat == seat && s.key_press->code == code;
+    }
 };
 
 struct Transfer {

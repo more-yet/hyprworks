@@ -40,8 +40,8 @@ void focus(Surface& surface, int index) {
     assert(index == -1 || (index >= 0 && static_cast<std::size_t>(index) < surface.elements.size() &&
         focusable(surface.elements[static_cast<std::size_t>(index)])));
     if (surface.focused == index) return;
-    surface.pressed = -1;
-    surface.key_pressed = -1;
+    surface.pointer_press.reset();
+    surface.key_press.reset();
     if (surface.focused >= 0) {
         auto& previous = surface.elements[static_cast<std::size_t>(surface.focused)];
         const bool composing = !previous.preedit.empty();
@@ -150,8 +150,8 @@ void close_surface(Surface& surface) {
 
 void cancel_surface_input(Surface& surface, bool descendants) {
     ++surface.input_generation;
-    surface.pressed = -1;
-    surface.key_pressed = -1;
+    surface.pointer_press.reset();
+    surface.key_press.reset();
     for (auto& element : surface.elements) if (element.kind == Kind::input) {
         const bool composing = !element.preedit.empty();
         element.preedit.clear(); ++element.edit_revision;
@@ -223,12 +223,12 @@ void request_surface_close(Surface& surface, const char* reason) {
 namespace {
 
 void cancel_pointer_input(Surface& surface) {
-    surface.pressed = -1;
+    surface.pointer_press.reset();
     auto& gui = *surface.gui;
     for (auto& event : gui.events) {
         if (event.surface != surface.id) continue;
         if (event.type == Input::Type::motion || event.type == Input::Type::button ||
-            event.type == Input::Type::axis || event.type >= Input::Type::drag_enter)
+            event.type == Input::Type::axis || event.drag())
             event.surface = 0;
     }
     if (surface.child && !surface.child->closed) cancel_pointer_input(*surface.child);
@@ -771,25 +771,20 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
     if (next_focus >= 0 && !focusable(next_element(next_focus))) next_focus = -1;
     const bool same_editor = next_focus >= 0 &&
         next_element(next_focus).edit_revision == old[static_cast<std::size_t>(previous_focus)].edit_revision;
-    const auto remap_drag = [&](int index) {
-        if (index < 0 || old[static_cast<std::size_t>(index)].kind != Kind::slider) return -1;
-        const int mapped = remap[static_cast<std::size_t>(index)];
-        if (mapped < 0) return -1;
-        const auto& next = next_element(mapped);
-        const auto& previous = old[static_cast<std::size_t>(index)];
-        if ((previous.thumb_index >= 0) != (links[static_cast<std::size_t>(mapped)][0] >= 0)) return -1;
-        if (previous.target_index >= 0) {
-            const int target = links[static_cast<std::size_t>(mapped)][1];
-            if (target < 0 || remap[static_cast<std::size_t>(previous.target_index)] != target ||
-                !next_element(target).enabled ||
-                next_element(target).horizontal != old[static_cast<std::size_t>(previous.target_index)].horizontal)
-                return -1;
-        }
-        return next.enabled &&
-            next.horizontal == previous.horizontal && next.scroll_target == previous.scroll_target ? mapped : -1;
+    const auto keep_drag = [&] {
+        if (next_focus < 0) return false;
+        const auto& next = next_element(next_focus);
+        const auto& previous = old[static_cast<std::size_t>(previous_focus)];
+        if (next.kind != Kind::slider || next.horizontal != previous.horizontal || next.scroll_target != previous.scroll_target)
+            return false;
+        const auto [thumb, target] = links[static_cast<std::size_t>(next_focus)];
+        if ((previous.thumb_index >= 0) != (thumb >= 0)) return false;
+        if (previous.target_index < 0) return true;
+        const auto index = static_cast<std::size_t>(previous.target_index);
+        return target >= 0 && remap[index] == target && next_element(target).enabled &&
+            next_element(target).horizontal == old[index].horizontal;
     };
-    const int next_drag = remap_drag(surface.pressed);
-
+    if (surface.pointer_press && !keep_drag()) surface.pointer_press.reset();
     if (next_focus < 0) focus(surface, -1);
     else if (!same_editor) reset_composition(surface);
     for (int i = begin; i < end; ++i) {
@@ -842,16 +837,16 @@ void replace_elements(Surface& surface, ParsedTree& parsed, int begin, int end, 
         element.thumb_index = links[static_cast<std::size_t>(index)][0];
         element.target_index = links[static_cast<std::size_t>(index)][1];
     }
-    ++surface.revision; surface.pressed = next_drag;
-    surface.key_pressed = -1; surface.content_bytes = bytes;
+    ++surface.revision;
+    surface.content_bytes = bytes;
+    surface.key_press.reset();
     surface.focused = next_focus;
     const bool activation_target = next_focus >= 0 &&
         (surface.elements[static_cast<std::size_t>(next_focus)].kind == Kind::button ||
          surface.elements[static_cast<std::size_t>(next_focus)].kind == Kind::toggle);
     for (auto& event : gui.events) {
         if (event.surface != surface.id) continue;
-        const bool drag_release = next_drag >= 0 && !event.pressed && event.key == BTN_LEFT &&
-            event.seat == surface.press_seat && event.touch == surface.press_touch;
+        const bool drag_release = !event.pressed && event.key == BTN_LEFT && event.matches_pointer(surface);
         if ((event.type == Input::Type::button && !drag_release) || (event.type == Input::Type::key &&
             (next_focus < 0 || (activation_target && (event.key == XKB_KEY_space || event.key == XKB_KEY_Return)))))
             event.surface = 0;
@@ -986,9 +981,9 @@ int set_element(lua_State* lua) {
     const bool new_image = bool(patch.image);
     const auto damage = apply_properties(element, patch, live.content_bytes);
     if (!element.enabled && live.focused == identity.element) focus(live, -1);
-    if (live.pressed >= 0 && (!element.enabled || horizontal != element.horizontal)) {
-        const auto& pressed = live.elements[static_cast<std::size_t>(live.pressed)];
-        if (live.pressed == identity.element || pressed.target_index == identity.element) live.pressed = -1;
+    if (live.pointer_press && (!element.enabled || horizontal != element.horizontal)) {
+        const auto& pressed = live.elements[static_cast<std::size_t>(live.focused)];
+        if (live.focused == identity.element || pressed.target_index == identity.element) live.pointer_press.reset();
     }
     invalidate_element(live, identity.element, damage);
     if (new_image) live.image_work = Surface::ImageWork::changed;
@@ -1027,10 +1022,10 @@ int element_state(lua_State* lua) {
     auto& surface = live_surface(gui, identity); layout(surface);
     const auto& element = surface.elements[static_cast<std::size_t>(identity.element)];
     const auto box = element.box; const auto value = element.value;
-    const auto scroll = element.scroll, limit = element.scroll_limit;
+    const auto scroll = element.scroll, limit = element.scroll_limit();
     const bool input = element.kind == Kind::input;
     const int anchor = element.anchor, cursor = element.cursor;
-    const bool pressed = surface.pressed == identity.element, focused = surface.focused == identity.element;
+    const bool focused = surface.focused == identity.element, pressed = focused && surface.pointer_press;
     lua_pushlstring(lua, element.text.data(), element.text.size());
     lua_createtable(lua, 0, input ? 12 : 10);
     lua_insert(lua, -2);

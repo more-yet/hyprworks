@@ -83,7 +83,7 @@ const wl_keyboard_listener keyboard_listener{
         auto& seat = *static_cast<Seat*>(data);
         ++seat.keyboard_generation;
         if (auto* surface = find_surface(*seat.gui, seat.keyboard_surface());
-            surface && surface->key_seat == seat.id) surface->key_pressed = -1;
+            surface && surface->key_press && surface->key_press->seat == seat.id) surface->key_press.reset();
         xkb_state_unref(std::exchange(seat.keys, nullptr));
         seat.repeat_at.reset();
         if (seat.compose) xkb_compose_state_reset(seat.compose);
@@ -538,6 +538,9 @@ void update_ime(Seat& seat) {
         }
         seat.ime_enabled = false; seat.ime_element = -1; return;
     }
+    const bool target_changed = !seat.ime_enabled || seat.ime_revision != surface->revision ||
+        seat.ime_element != surface->focused;
+    if (!target_changed && seat.ime_blocked) return;
     layout(*surface);
     const auto& cursor = *surface->caret;
     const std::array<int, 4> rectangle{
@@ -546,9 +549,6 @@ void update_ime(Seat& seat) {
         1, std::max(1, cursor.height / PANGO_SCALE)};
     const int selection_begin = std::min(element->cursor, element->anchor), selection_end = std::max(element->cursor, element->anchor);
     const bool surrounding = selection_end - selection_begin <= 3999;
-    const bool target_changed = !seat.ime_enabled || seat.ime_revision != surface->revision ||
-        seat.ime_element != surface->focused;
-    if (!target_changed && seat.ime_blocked) return;
     const bool reset = target_changed || seat.ime_surrounding != surrounding;
     if (reset) {
         if (seat.ime_enabled) zwp_text_input_v3_disable(seat.ime);
@@ -1006,9 +1006,10 @@ bool change_range(Surface& surface, int index, double value) {
     if (value == element.value) return false;
     if (element.target_index >= 0) {
         auto& target = surface.elements[static_cast<std::size_t>(element.target_index)];
-        if (!target.enabled || target.scroll_limit == 0) return false;
+        const double limit = target.scroll_limit();
+        if (!target.enabled || limit == 0) return false;
         if (!target.scroll_origin) target.scroll_origin = target.scroll;
-        target.scroll = value * target.scroll_limit;
+        target.scroll = value * limit;
         invalidate_element(surface, element.target_index, placement_changed);
     }
     element.value = value;
@@ -1024,12 +1025,10 @@ int control_at(const Surface& surface, double x, double y) {
     return -1;
 }
 
-static int process_input(Surface& s, Input& event) {
-    auto& gui = *s.gui;
-    const bool owns_press = s.press_seat == event.seat && s.press_touch == event.touch;
+static void process_lifecycle(Surface& s, const Input& event) {
     if (event.type == Input::Type::blur) {
-        if (s.press_seat == event.seat) s.pressed = -1;
-        if (s.key_seat == event.seat) s.key_pressed = -1;
+        if (s.pointer_press && s.pointer_press->seat == event.seat) s.pointer_press.reset();
+        if (s.key_press && s.key_press->seat == event.seat) s.key_press.reset();
         if (s.focused >= 0) {
             auto& element = s.elements[static_cast<std::size_t>(s.focused)];
             if (element.preedit.empty() || element.preedit_seat == event.seat) {
@@ -1038,204 +1037,150 @@ static int process_input(Surface& s, Input& event) {
                 invalidate_element(s, s.focused, composing ? shaping_changed : paint_changed);
             }
         }
-        return -1;
-    }
-    if (event.type == Input::Type::leave) {
-        if (owns_press) s.pressed = -1;
-        return -1;
-    }
-    if (event.type == Input::Type::focus) {
+    } else if (event.type == Input::Type::leave) {
+        if (event.matches_pointer(s)) s.pointer_press.reset();
+    } else if (event.type == Input::Type::focus) {
         if (s.focused >= 0) reveal_focus(s, true);
-        invalidate_element(s, s.focused); return -1;
-    }
-    if (event.generation != s.input_generation) return -1;
-    if (event.type == Input::Type::key && event.pressed && !event.repeated && event.key == XKB_KEY_Escape) {
-        for (auto* current = &s; current; current = current->parent) {
-            if (!current->dismiss_escape) continue;
-            request_surface_close(*current, "escape");
-            return -1;
-        }
-    }
-    layout(s);
-    if (event.type == Input::Type::axis) {
-        int target = -1;
-        for (int i = static_cast<int>(s.elements.size()) - 1; i >= 0; --i) {
-            if (s.elements[static_cast<std::size_t>(i)].clip.contains(event.x, event.y)) {
-                target = i; break;
-            }
-        }
-        for (int i = target; i >= 0; i = s.elements[static_cast<std::size_t>(i)].parent) {
-            const auto& element = s.elements[static_cast<std::size_t>(i)];
-            if (element.kind == Kind::slider && element.target_index >= 0) { target = element.target_index; break; }
-        }
-        double remaining = event.delta;
-        for (int i = target; i >= 0 && remaining != 0; i = s.elements[static_cast<std::size_t>(i)].parent) {
-            auto& element = s.elements[static_cast<std::size_t>(i)];
-            if (element.kind != Kind::scroll || !element.enabled || element.horizontal != event.horizontal) continue;
-            const double next = std::clamp(element.scroll + remaining, 0.0, element.scroll_limit);
-            if (next == element.scroll) continue;
-            if (!element.scroll_origin) element.scroll_origin = element.scroll;
-            remaining -= next - element.scroll;
-            element.scroll = next;
-            invalidate_element(s, i, placement_changed);
-        }
-        layout(s);
-        return -1;
-    }
-    if (event.type == Input::Type::button && event.key == BTN_LEFT) {
-        const int target = control_at(s, event.x, event.y);
-        if (event.pressed) {
-            if (s.pressed >= 0 && !owns_press) return -1;
-            if (target >= 0) {
-                const auto& element = s.elements[static_cast<std::size_t>(target)];
-                if (element.kind == Kind::slider) {
-                    if (element.target_index >= 0 && !s.elements[static_cast<std::size_t>(element.target_index)].enabled)
-                        return -1;
-                    const auto thumb = element.thumb_index >= 0 ?
-                        s.elements[static_cast<std::size_t>(element.thumb_index)].box : Box{};
-                    const bool grabbed = thumb.contains(event.x, event.y);
-                    if (!grabbed && !element.jump) return -1;
-                    const double length = element.horizontal ? thumb.w : thumb.h;
-                    s.drag_offset = grabbed && length > 0 ?
-                        (element.horizontal ? event.x - thumb.x : event.y - thumb.y) / length : 0.5;
-                }
-            }
-            focus(s, target);
-            s.pressed = target; s.press_seat = event.seat; s.press_touch = event.touch; s.press_serial = event.serial;
-            if (target >= 0) {
-                auto& element = s.elements[static_cast<std::size_t>(target)];
-                if (element.kind == Kind::input) position_input_cursor(s, element, event.x, event.y, false);
-            }
-        } else {
-            if (!owns_press) return -1;
-            const int pressed = std::exchange(s.pressed, -1);
-            if (pressed < 0 || pressed != target) return -1;
-            auto& element = s.elements[static_cast<std::size_t>(target)];
-            gui.input.serial = s.press_serial;
-            if (element.kind == Kind::button) return target;
-            if (element.kind == Kind::toggle) { toggle(s, target); return target; }
-        }
-    }
-    if (((event.type == Input::Type::motion && owns_press) ||
-        (event.type == Input::Type::button && event.key == BTN_LEFT && event.pressed)) && s.pressed >= 0) {
-        auto& element = s.elements[static_cast<std::size_t>(s.pressed)];
-        if (element.kind == Kind::slider) {
-            const auto thumb = element.thumb_index >= 0 ?
-                s.elements[static_cast<std::size_t>(element.thumb_index)].box : Box{};
-            const double length = element.horizontal ? thumb.w : thumb.h;
-            const double travel = (element.horizontal ? element.box.w : element.box.h) - 2 * element.padding - length;
-            if (travel <= 0) return -1;
-            const double position = (element.horizontal ? event.x - element.box.x : event.y - element.box.y) - element.padding;
-            if (change_range(s, s.pressed, (position - s.drag_offset * length) / travel)) return s.pressed;
-        } else if (element.kind == Kind::input && event.type == Input::Type::motion) {
-            position_input_cursor(s, element, event.x, event.y, true);
-        }
-    }
-    if (event.type == Input::Type::key && event.pressed && (event.key == XKB_KEY_Tab || event.key == XKB_KEY_ISO_Left_Tab)) {
-        const int count = static_cast<int>(s.elements.size()), direction = event.shift || event.key == XKB_KEY_ISO_Left_Tab ? -1 : 1;
-        const int start = s.focused >= 0 ? s.focused : direction > 0 ? -1 : 0;
-        for (int i = 1; i <= count; ++i) {
-            const int next = (start + direction * i + count * 2) % count;
-            if (focusable(s.elements[static_cast<std::size_t>(next)])) {
-                focus(s, next);
-                reveal_focus(s, true);
-                break;
-            }
-        }
-        return -1;
-    }
-    if (s.focused < 0) return -1;
-    auto& element = s.elements[static_cast<std::size_t>(s.focused)];
-    if (event.type == Input::Type::ime_leave) {
-        if (event.revision == s.revision && event.element == s.focused &&
-            !element.preedit.empty() && element.preedit_seat == event.seat) {
-            element.preedit.clear(); invalidate_element(s, s.focused, shaping_changed);
-        }
-        return -1;
-    }
-    if (event.type == Input::Type::ime) {
-        if (event.revision != s.revision || event.element != s.focused || element.kind != Kind::input || element.password) return -1;
-        auto* seat = find_seat(gui, event.seat);
-        if (seat) seat->ime_blocked = event.serial != seat->ime_serial;
-        const int selection_begin = std::min(element.cursor, element.anchor), selection_end = std::max(element.cursor, element.anchor);
-        if (event.before > static_cast<std::uint32_t>(selection_begin) ||
-            event.after > element.text.size() - static_cast<std::size_t>(selection_end)) return -1;
-        if (!event.preedit.empty()) {
-            const auto boundary = [&](int index) { return index == -1 || text_boundary(event.preedit, index); };
-            if (!valid_text(event.preedit) || !boundary(event.preedit_cursor) || !boundary(event.preedit_end)) return -1;
-        }
-        const bool replace_selection = event.commit_set || (!event.preedit.empty() && selection_begin != selection_end);
-        const bool changed = replace_selection || event.before || event.after;
-        if (changed) {
-            const bool backwards = element.cursor < element.anchor;
-            const auto insertion = event.commit_set ? std::string_view(event.text) : replace_selection ? std::string_view{} :
-                std::string_view(element.text).substr(static_cast<std::size_t>(selection_begin), static_cast<std::size_t>(selection_end - selection_begin));
-            const int start = selection_begin - static_cast<int>(event.before);
-            if (!replace_text(s, element, start, selection_end + static_cast<int>(event.after), insertion)) return -1;
-            if (!replace_selection) {
-                element.cursor = backwards ? start : start + static_cast<int>(insertion.size());
-                element.anchor = backwards ? start + static_cast<int>(insertion.size()) : start;
-            }
-            if (seat) seat->ime_applied_edit = element.edit_revision;
-        } else if (element.preedit != event.preedit) {
+        invalidate_element(s, s.focused);
+    } else if (event.type == Input::Type::ime_leave && event.generation == s.input_generation && s.focused >= 0 &&
+               event.revision == s.revision && event.element == s.focused) {
+        auto& element = s.elements[static_cast<std::size_t>(s.focused)];
+        if (!element.preedit.empty() && element.preedit_seat == event.seat) {
+            element.preedit.clear();
             invalidate_element(s, s.focused, shaping_changed);
-        } else if (!event.preedit.empty() && (element.preedit_cursor != event.preedit_cursor || element.preedit_end != event.preedit_end)) {
-            invalidate_element(s, s.focused);
         }
-        element.preedit = std::move(event.preedit);
-        element.preedit_seat = event.seat;
-        element.preedit_cursor = event.preedit_cursor; element.preedit_end = event.preedit_end;
-        return changed ? s.focused : -1;
     }
-    if (event.type != Input::Type::key) return -1;
-    if (!event.pressed) {
-        if (s.key_pressed < 0 || s.key_seat != event.seat || s.key_code != event.code) return -1;
-        const int pressed = std::exchange(s.key_pressed, -1);
-        if (pressed != s.focused) return -1;
-        gui.input.serial = s.key_serial;
-        if (element.kind == Kind::button) return pressed;
-        if (element.kind == Kind::toggle) { toggle(s, pressed); return pressed; }
-        return -1;
+}
+
+static bool activate(Surface& surface, std::uint32_t serial) {
+    const int index = surface.focused;
+    const auto kind = surface.elements[static_cast<std::size_t>(index)].kind;
+    if (kind == Kind::toggle) toggle(surface, index);
+    else if (kind != Kind::button) return false;
+    surface.gui->input.serial = serial;
+    return true;
+}
+
+static void scroll_at(Surface& s, const Input& event) {
+    layout(s);
+    int target = static_cast<int>(s.elements.size()) - 1;
+    while (target >= 0 && !s.elements[static_cast<std::size_t>(target)].clip.contains(event.x, event.y)) --target;
+    for (int i = target; i >= 0; i = s.elements[static_cast<std::size_t>(i)].parent) {
+        const auto& element = s.elements[static_cast<std::size_t>(i)];
+        if (element.kind == Kind::slider && element.target_index >= 0) { target = element.target_index; break; }
     }
-    if ((element.kind == Kind::button && (event.key == XKB_KEY_space || event.key == XKB_KEY_Return)) ||
-        (element.kind == Kind::toggle && event.key == XKB_KEY_space)) {
-        if (!event.repeated && s.key_pressed < 0) {
-            s.key_pressed = s.focused; s.key_seat = event.seat;
-            s.key_code = event.code; s.key_serial = event.serial;
+    double remaining = event.delta;
+    for (int i = target; i >= 0 && remaining != 0; i = s.elements[static_cast<std::size_t>(i)].parent) {
+        auto& element = s.elements[static_cast<std::size_t>(i)];
+        if (element.kind != Kind::scroll || !element.enabled || element.horizontal != event.horizontal) continue;
+        const double next = std::clamp(element.scroll + remaining, 0.0, element.scroll_limit());
+        if (next == element.scroll) continue;
+        if (!element.scroll_origin) element.scroll_origin = element.scroll;
+        remaining -= next - element.scroll;
+        element.scroll = next;
+        invalidate_element(s, i, placement_changed);
+    }
+}
+
+static bool process_pointer(Surface& s, const Input& event) {
+    if (event.type == Input::Type::button && event.key != BTN_LEFT) return false;
+    auto& press = s.pointer_press;
+    if (!press && !event.pressed) return false;
+    if (press && !event.matches_pointer(s)) return false;
+    layout(s);
+    const bool motion = event.type == Input::Type::motion;
+    const int target = motion ? s.focused : control_at(s, event.x, event.y);
+    if (!motion && !event.pressed) {
+        const auto serial = press->serial;
+        press.reset();
+        return target == s.focused && activate(s, serial);
+    }
+    if (target < 0) {
+        focus(s, -1);
+        return false;
+    }
+    auto& element = s.elements[static_cast<std::size_t>(target)];
+    const auto thumb = element.thumb_index >= 0 ?
+        s.elements[static_cast<std::size_t>(element.thumb_index)].box : Box{};
+    const double length = element.horizontal ? thumb.w : thumb.h;
+    if (!motion) {
+        double offset = 0.5;
+        if (element.kind == Kind::slider) {
+            if (element.target_index >= 0 && !s.elements[static_cast<std::size_t>(element.target_index)].enabled) return false;
+            const bool grabbed = thumb.contains(event.x, event.y);
+            if (!grabbed && !element.jump) return false;
+            if (grabbed) offset = (element.horizontal ? event.x - thumb.x : event.y - thumb.y) / length;
         }
-        return -1;
+        focus(s, target);
+        press = Surface::PointerPress{event.seat, event.serial, event.touch, offset};
     }
-    if (element.kind == Kind::slider && element.step > 0) {
-        const xkb_keysym_t backward = element.horizontal ? XKB_KEY_Left : XKB_KEY_Up;
-        const xkb_keysym_t forward = element.horizontal ? XKB_KEY_Right : XKB_KEY_Down;
-        if (event.key == backward || event.key == forward)
-            return change_range(s, s.focused, element.value + (event.key == backward ? -element.step : element.step)) ? s.focused : -1;
+    if (element.kind == Kind::input) position_input_cursor(s, element, event.x, event.y, motion);
+    if (element.kind != Kind::slider) return false;
+    const double travel = element.inner_length() - length;
+    if (travel <= 0) return false;
+    const double position = (element.horizontal ? event.x - element.box.x : event.y - element.box.y) - element.padding;
+    return change_range(s, target, (position - press->drag_offset * length) / travel);
+}
+
+static bool process_ime(Surface& s, Seat& seat, Input& event) {
+    if (s.focused < 0 || event.revision != s.revision || event.element != s.focused) return false;
+    auto& element = s.elements[static_cast<std::size_t>(s.focused)];
+    if (element.kind != Kind::input || element.password) return false;
+    seat.ime_blocked = event.serial != seat.ime_serial;
+    const auto [begin, end] = std::minmax(element.cursor, element.anchor);
+    if (event.before > static_cast<std::uint32_t>(begin) ||
+        event.after > element.text.size() - static_cast<std::size_t>(end)) return false;
+    if (!event.preedit.empty()) {
+        const auto boundary = [&](int index) { return index == -1 || text_boundary(event.preedit, index); };
+        if (!valid_text(event.preedit) || !boundary(event.preedit_cursor) || !boundary(event.preedit_end)) return false;
     }
-    if (element.kind != Kind::input) return -1;
-    const int begin = std::min(element.cursor, element.anchor), end = std::max(element.cursor, element.anchor);
-    auto* seat = find_seat(gui, event.seat);
-    if (event.ctrl && (event.key == XKB_KEY_a || event.key == XKB_KEY_A)) {
-        set_selection(s, s.focused, 0, static_cast<int>(element.text.size()));
-        return -1;
+    const bool replace_selection = event.commit_set || (!event.preedit.empty() && begin != end);
+    const bool changed = replace_selection || event.before || event.after;
+    if (changed) {
+        const bool backwards = element.cursor < element.anchor;
+        const auto insertion = event.commit_set ? std::string_view(event.text) : replace_selection ? std::string_view{} :
+            std::string_view(element.text).substr(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin));
+        const int start = begin - static_cast<int>(event.before);
+        if (!replace_text(s, element, start, end + static_cast<int>(event.after), insertion)) return false;
+        if (!replace_selection) {
+            const int finish = start + static_cast<int>(insertion.size());
+            element.cursor = backwards ? start : finish;
+            element.anchor = backwards ? finish : start;
+        }
+        seat.ime_applied_edit = element.edit_revision;
+    } else if (element.preedit != event.preedit) {
+        invalidate_element(s, s.focused, shaping_changed);
+    } else if (!event.preedit.empty() && (element.preedit_cursor != event.preedit_cursor || element.preedit_end != event.preedit_end)) {
+        invalidate_element(s, s.focused);
     }
-    if (event.ctrl && seat) {
+    element.preedit = std::move(event.preedit);
+    element.preedit_seat = event.seat;
+    element.preedit_cursor = event.preedit_cursor; element.preedit_end = event.preedit_end;
+    return changed;
+}
+
+static bool edit_input(Surface& s, Seat& seat, const Input& event) {
+    auto& element = s.elements[static_cast<std::size_t>(s.focused)];
+    const auto [begin, end] = std::minmax(element.cursor, element.anchor);
+    if (event.ctrl) {
+        if (event.key == XKB_KEY_a || event.key == XKB_KEY_A) {
+            set_selection(s, s.focused, 0, static_cast<int>(element.text.size()));
+            return false;
+        }
         if (event.key == XKB_KEY_c || event.key == XKB_KEY_C || event.key == XKB_KEY_x || event.key == XKB_KEY_X) {
-            if (element.password) return -1;
-            if (begin != end) {
-                copy_selection(*seat, std::string_view(element.text).substr(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
-                if (event.key == XKB_KEY_x || event.key == XKB_KEY_X)
-                    return replace_text(s, element, begin, end, "") ? s.focused : -1;
-            }
-            return -1;
+            if (element.password || begin == end) return false;
+            copy_selection(seat, std::string_view(element.text).substr(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
+            return (event.key == XKB_KEY_x || event.key == XKB_KEY_X) && replace_text(s, element, begin, end, "");
         }
         if (event.key == XKB_KEY_v || event.key == XKB_KEY_V) {
-            paste(*seat, s);
-            return -1;
+            paste(seat, s);
+            return false;
         }
     }
-    if (!element.preedit.empty()) return -1;
+    if (!element.preedit.empty()) return false;
+    layout(s);
     if (element.wrap && (event.key == XKB_KEY_Return || event.key == XKB_KEY_KP_Enter))
-        return replace_text(s, element, begin, end, "\n") ? s.focused : -1;
+        return replace_text(s, element, begin, end, "\n");
     if (element.wrap && !element.text.empty() && (event.key == XKB_KEY_Up || event.key == XKB_KEY_Down ||
         (!event.ctrl && (event.key == XKB_KEY_Home || event.key == XKB_KEY_End)))) {
         int row, x;
@@ -1253,12 +1198,12 @@ static int process_input(Surface& s, Input& event) {
             cursor = text_cursor(element, index, trailing);
         }
         set_selection(s, s.focused, event.shift ? element.anchor : cursor, cursor);
-        return -1;
+        return false;
     }
     if (event.key == XKB_KEY_BackSpace || event.key == XKB_KEY_Delete) {
-        const int start = begin != end ? begin : event.key == XKB_KEY_BackSpace ? adjacent_cursor(element, begin, -1) : begin;
-        const int finish = begin != end ? end : event.key == XKB_KEY_Delete ? adjacent_cursor(element, end, 1) : end;
-        return start != finish && replace_text(s, element, start, finish, "") ? s.focused : -1;
+        const int start = begin == end && event.key == XKB_KEY_BackSpace ? adjacent_cursor(element, begin, -1) : begin;
+        const int finish = begin == end && event.key == XKB_KEY_Delete ? adjacent_cursor(element, end, 1) : end;
+        return start != finish && replace_text(s, element, start, finish, "");
     }
     if (event.key == XKB_KEY_Left || event.key == XKB_KEY_Right || event.key == XKB_KEY_Home || event.key == XKB_KEY_End) {
         int cursor;
@@ -1271,9 +1216,53 @@ static int process_input(Surface& s, Input& event) {
             cursor = text_cursor(element, position, trailing);
         }
         set_selection(s, s.focused, event.shift ? element.anchor : cursor, cursor);
-        return -1;
+        return false;
     }
-    return !event.text.empty() && replace_text(s, element, begin, end, event.text) ? s.focused : -1;
+    return !event.text.empty() && replace_text(s, element, begin, end, event.text);
+}
+
+static bool process_key(Surface& s, Seat& seat, const Input& event) {
+    if (!event.pressed) {
+        if (!event.matches_key(s)) return false;
+        const auto serial = s.key_press->serial;
+        s.key_press.reset();
+        return activate(s, serial);
+    }
+    if (event.key == XKB_KEY_Escape && !event.repeated) {
+        for (auto* current = &s; current; current = current->parent) {
+            if (!current->dismiss_escape) continue;
+            request_surface_close(*current, "escape");
+            return false;
+        }
+    }
+    if (event.key == XKB_KEY_Tab || event.key == XKB_KEY_ISO_Left_Tab) {
+        const int count = static_cast<int>(s.elements.size());
+        const bool backward = event.shift || event.key == XKB_KEY_ISO_Left_Tab;
+        int next = s.focused;
+        for (int i = 0; i < count; ++i) {
+            if (backward) next = next <= 0 ? count - 1 : next - 1;
+            else next = next + 1 == count ? 0 : next + 1;
+            if (!focusable(s.elements[static_cast<std::size_t>(next)])) continue;
+            focus(s, next);
+            reveal_focus(s, true);
+            break;
+        }
+        return false;
+    }
+    if (s.focused < 0) return false;
+    const auto& element = s.elements[static_cast<std::size_t>(s.focused)];
+    if (element.kind == Kind::input) return edit_input(s, seat, event);
+    if (element.kind == Kind::slider) {
+        const xkb_keysym_t backward = element.horizontal ? XKB_KEY_Left : XKB_KEY_Up;
+        const xkb_keysym_t forward = element.horizontal ? XKB_KEY_Right : XKB_KEY_Down;
+        if (element.step <= 0 || (event.key != backward && event.key != forward)) return false;
+        if (element.target_index >= 0) layout(s);
+        const auto step = event.key == backward ? -element.step : element.step;
+        return change_range(s, s.focused, element.value + step);
+    }
+    const bool activates = event.key == XKB_KEY_space || (element.kind == Kind::button && event.key == XKB_KEY_Return);
+    if (activates && !event.repeated && !s.key_press) s.key_press = Surface::KeyPress{event.seat, event.code, event.serial};
+    return false;
 }
 
 static void push_input(lua_State* lua, const Input& event, const Seat* seat) {
@@ -1314,6 +1303,45 @@ static void push_input(lua_State* lua, const Input& event, const Seat* seat) {
     }
 }
 
+static int filter_input(Surface& surface, const Input& event) {
+    auto& gui = *surface.gui;
+    auto& state = gui.owner;
+    const int reference = surface.on_input;
+    const bool activation = event.type == Input::Type::key && (event.key == XKB_KEY_space || event.key == XKB_KEY_Return);
+    const auto revision = surface.revision;
+    const int focused = surface.focused;
+    const auto focus_edit = activation && focused >= 0 ? surface.elements[static_cast<std::size_t>(focused)].edit_revision : 0;
+    bool consumed = false;
+    lua_pushcfunction(state.lua, traceback);
+    lua_rawgeti(state.lua, LUA_REGISTRYINDEX, reference);
+    const int result = protected_call(state.lua, [&](lua_State* lua) {
+        push_handle(lua, {event.surface, 0, -1}, surface_type);
+        push_input(lua, event, gui.input.seat);
+        const auto* live = find_surface(gui, event.surface);
+        if (!live || live->close_pending || !callback_matches(lua, live->on_input, reference, 2) ||
+            (!event.lifecycle() && event.generation != live->input_generation) ||
+            state.requests.load(std::memory_order_relaxed)) return 0;
+        lua_call(lua, 2, 1);
+        if (!lua_isnil(lua, -1)) luaL_checktype(lua, -1, LUA_TBOOLEAN);
+        consumed = lua_toboolean(lua, -1);
+        return 0;
+    }, 0, 1, 1);
+    if (result < 0) return -1;
+    lua_settop(state.lua, 0);
+    auto* live = find_surface(gui, event.surface);
+    if (!live || live->close_pending || event.generation != live->input_generation) return 1;
+    if (consumed) {
+        if ((event.type == Input::Type::motion || (event.type == Input::Type::button && event.key == BTN_LEFT)) &&
+            event.matches_pointer(*live)) live->pointer_press.reset();
+        if (event.type == Input::Type::key && event.matches_key(*live)) live->key_press.reset();
+        return 1;
+    }
+    if (!activation || live->focused < 0) return 0;
+    const auto& control = live->elements[static_cast<std::size_t>(live->focused)];
+    return (control.kind == Kind::button || control.kind == Kind::toggle) &&
+        (live->revision != revision || live->focused != focused || control.edit_revision != focus_edit);
+}
+
 int dispatch_input(Gui& gui) {
     auto& state = gui.owner;
     for (auto& seat : gui.seats) {
@@ -1326,15 +1354,14 @@ int dispatch_input(Gui& gui) {
     }
     for (auto& event : gui.events) {
         if (state.requests.load(std::memory_order_relaxed)) break;
-        const bool lifecycle = event.type == Input::Type::leave ||
-            event.type == Input::Type::focus || event.type == Input::Type::blur || event.type == Input::Type::ime_leave;
-        auto* recipient = find_surface(gui, event.surface);
-        if (!recipient || recipient->close_pending || (!lifecycle && event.generation != recipient->input_generation)) continue;
+        auto* surface = find_surface(gui, event.surface);
+        if (!surface || surface->close_pending) continue;
         auto* event_seat = find_seat(gui, event.seat);
-        const bool drag = event.type >= Input::Type::drag_enter;
-        if (!lifecycle) {
-            if (!event_seat) continue;
-            if (drag && event.type != Input::Type::drag_leave && event.offer != event_seat->drag_revision) continue;
+        if (event.lifecycle()) {
+            process_lifecycle(*surface, event);
+        } else {
+            if (!event_seat || event.generation != surface->input_generation) continue;
+            if (event.drag() && event.type != Input::Type::drag_leave && event.offer != event_seat->drag_revision) continue;
             if ((event.type == Input::Type::key || event.type == Input::Type::ime) &&
                 event.keyboard_generation != event_seat->keyboard_generation) continue;
         }
@@ -1344,55 +1371,27 @@ int dispatch_input(Gui& gui) {
         } reset{gui};
         const bool action = event.type == Input::Type::key || event.type == Input::Type::button;
         gui.input = {event_seat, action ? event.serial : 0, event.surface, event.type == Input::Type::button && event.pressed};
-        const auto revision = recipient->revision;
-        const auto focused = recipient->focused;
-        const auto focus_edit = focused < 0 ? 0 : recipient->elements[static_cast<std::size_t>(focused)].edit_revision;
-        if (lifecycle) process_input(*recipient, event);
-        bool consumed = false;
         if (event.pressed && action) {
             const bool visible = event.type == Input::Type::key;
-            if (recipient->focus_visible != visible) {
-                recipient->focus_visible = visible;
-                invalidate_element(*recipient, recipient->focused);
+            if (surface->focus_visible != visible) {
+                surface->focus_visible = visible;
+                invalidate_element(*surface, surface->focused);
             }
         }
-        if (recipient->on_input >= 0 && (event.type <= Input::Type::blur || drag)) {
-            const int reference = recipient->on_input;
-            lua_pushcfunction(state.lua, traceback);
-            const int result = protected_call(state.lua, [&](lua_State* lua) {
-                lua_rawgeti(lua, LUA_REGISTRYINDEX, reference);
-                push_handle(lua, {event.surface, 0, -1}, surface_type);
-                push_input(lua, event, event_seat);
-                const auto* live = find_surface(gui, event.surface);
-                if (!live || live->close_pending || !callback_matches(lua, live->on_input, reference, 2) ||
-                    (!lifecycle && event.generation != live->input_generation) ||
-                    state.requests.load(std::memory_order_relaxed)) return 0;
-                lua_call(lua, 2, 1);
-                if (!lua_isnil(lua, -1)) luaL_checktype(lua, -1, LUA_TBOOLEAN);
-                consumed = lua_toboolean(lua, -1);
-                return 0;
-            }, 0, 1);
+        bool consumed = false;
+        if (surface->on_input >= 0 && event.type != Input::Type::ime && event.type != Input::Type::ime_leave) {
+            const int result = filter_input(*surface, event);
             if (result < 0) return -1;
-            lua_settop(state.lua, 0);
+            consumed = result != 0;
         }
-        auto* surface = find_surface(gui, event.surface);
-        if (surface && consumed) {
-            if ((event.type == Input::Type::motion || (event.type == Input::Type::button && event.key == BTN_LEFT)) &&
-                surface->press_seat == event.seat && surface->press_touch == event.touch)
-                surface->pressed = -1;
-            if (event.type == Input::Type::key && surface->key_seat == event.seat && surface->key_code == event.code)
-                surface->key_pressed = -1;
+        if (!consumed && !event.lifecycle() && !event.drag() && !state.requests.load(std::memory_order_relaxed)) {
+            bool notify = false;
+            if (event.type == Input::Type::key) notify = process_key(*surface, *event_seat, event);
+            else if (event.type == Input::Type::ime) notify = process_ime(*surface, *event_seat, event);
+            else if (event.type == Input::Type::axis) scroll_at(*surface, event);
+            else notify = process_pointer(*surface, event);
+            if (notify && notify_element(*surface, surface->focused) < 0) return -1;
         }
-        if (surface && event.type == Input::Type::key && surface->focused >= 0 &&
-            (event.key == XKB_KEY_space || event.key == XKB_KEY_Return)) {
-            const auto& control = surface->elements[static_cast<std::size_t>(surface->focused)];
-            if ((control.kind == Kind::button || control.kind == Kind::toggle) &&
-                (surface->revision != revision || surface->focused != focused || control.edit_revision != focus_edit))
-                consumed = true;
-        }
-        const int target = !surface || surface->close_pending || lifecycle || drag || consumed || state.requests.load(std::memory_order_relaxed) ?
-            -1 : process_input(*surface, event);
-        if (target >= 0 && notify_element(*surface, target) < 0) return -1;
         for (auto& seat : gui.seats) update_ime(*seat);
     }
     gui.events.clear();

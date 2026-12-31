@@ -112,7 +112,6 @@ double intrinsic_width(Surface& surface, int index) {
 void measure(Surface& surface, int index, double width) {
     auto& elements = surface.elements;
     auto& element = elements[static_cast<std::size_t>(index)];
-    if (element.measured_width == width) return;
     element.measured_width = width; element.arrange_dirty = true;
     const double inner = std::max(0.0, width - element.padding * 2);
     double height = 0;
@@ -141,21 +140,25 @@ void measure(Surface& surface, int index, double width) {
         }
         available = std::max(0.0, inner - used - element.gap * std::max(0, count - 1));
     }
+    double content_width = 0;
     int count = 0;
     element.has_growing_children = false;
     for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
         auto& item = elements[static_cast<std::size_t>(child)];
         if (item.grow > 0) element.has_growing_children = true;
         double child_width = inner;
-        if (element.kind == Kind::row && item.grow > 0)
-            child_width = available * item.grow / growth;
-        else if (horizontal || item.halign || item.width >= 0)
-            child_width = intrinsic_width(surface, child);
-        measure(surface, child, child_width);
-        if (vertical) { height += item.measured_height; ++count; }
+        if (element.kind == Kind::row && item.grow > 0) child_width = available * item.grow / growth;
+        else if (item.width >= 0) child_width = item.width;
+        else if (horizontal || item.halign) child_width = intrinsic_width(surface, child);
+        if (item.measured_width != child_width) measure(surface, child, child_width);
+        if (vertical) height += item.measured_height;
         else height = std::max(height, item.measured_height);
+        if (element.kind == Kind::scroll && horizontal) content_width += child_width;
+        ++count;
     }
-    if (vertical) height += element.gap * std::max(0, count - 1);
+    const double gaps = element.gap * std::max(0, count - 1);
+    if (vertical) height += gaps;
+    if (element.kind == Kind::scroll) element.scroll_extent = horizontal ? content_width + gaps : height;
     element.measured_height = element.height >= 0 ? element.height : height + 2 * element.padding;
 }
 
@@ -189,7 +192,8 @@ void arrange(Surface& surface, int index, Box box, Box clip) {
         element.clip = next_clip;
     } else if (!element.arrange_dirty) return;
     element.arrange_dirty = false;
-    if (element.end > index + 1 || element.kind == Kind::scroll) arrange_children(surface, index, clip);
+    if (element.kind == Kind::scroll) element.scroll = std::clamp(element.scroll, 0.0, element.scroll_limit());
+    if (element.end > index + 1 && element.target_index < 0) arrange_children(surface, index, clip);
 }
 
 void arrange_children(Surface& surface, int index, Box clip) {
@@ -199,18 +203,14 @@ void arrange_children(Surface& surface, int index, Box clip) {
     double used = 0, growth = 0; int count = 0;
     const bool horizontal = horizontal_flow(element);
     const bool vertical = element.kind == Kind::column || (element.kind == Kind::scroll && !element.horizontal);
-    if ((element.kind == Kind::column && element.has_growing_children) || element.kind == Kind::scroll) {
+    if (element.kind == Kind::column && element.has_growing_children) {
         for (int child = index + 1; child < element.end; child = elements[static_cast<std::size_t>(child)].end) {
             const auto& item = elements[static_cast<std::size_t>(child)];
-            if (item.grow > 0 && element.kind == Kind::column) growth += item.grow;
-            else used += horizontal ? item.measured_width : item.measured_height;
+            if (item.grow > 0) growth += item.grow;
+            else used += item.measured_height;
             ++count;
         }
         used += element.gap * std::max(0, count - 1);
-    }
-    if (element.kind == Kind::scroll) {
-        element.scroll_limit = std::max(0.0, used - (horizontal ? inner.w : inner.h));
-        element.scroll = std::clamp(element.scroll, 0.0, element.scroll_limit);
     }
     double offset = element.kind == Kind::scroll ? -element.scroll : 0;
     const auto child_clip = intersect(inner, clip);
@@ -227,12 +227,12 @@ void arrange_children(Surface& surface, int index, Box clip) {
         if (!vertical && item.valign >= 2) child_box.y += (inner.h - child_box.h) * (item.valign == 2 ? 0.5 : 1);
         child_box.x += item.x; child_box.y += item.y;
         if (element.kind == Kind::slider && child == element.thumb_index) {
-            const double track = element.horizontal ? inner.w : inner.h;
+            const double track = element.inner_length();
             double length = element.horizontal ? child_box.w : child_box.h;
             if (element.target_index >= 0 && (element.horizontal ? item.width : item.height) < 0) {
                 const auto& target = elements[static_cast<std::size_t>(element.target_index)];
-                const double viewport = std::max(0.0, (target.horizontal ? target.box.w : target.box.h) - 2 * target.padding);
-                length = target.scroll_limit > 0 ? track * viewport / (viewport + target.scroll_limit) : track;
+                const double viewport = target.inner_length();
+                length = target.scroll_extent > viewport ? track * viewport / target.scroll_extent : track;
             }
             length = std::clamp(length, 0.0, track);
             if (element.horizontal) {
@@ -470,8 +470,9 @@ static void remeasure_text(Surface& surface, int index) {
     }
     measure(surface, index, width);
     if (element.measured_height != height) {
-        if (element.parent == 0 || parent.height >= 0) invalidate_arrangement(surface, element.parent);
-        else invalidate_measurement(surface, element.parent);
+        const bool auto_height = element.parent != 0 && parent.height < 0;
+        if (auto_height || (parent.kind == Kind::scroll && !parent.horizontal)) invalidate_measurement(surface, element.parent);
+        else invalidate_arrangement(surface, element.parent);
     } else if (old_width != width) {
         const auto inner = content_box(parent);
         arrange(surface, index, {aligned_x(inner, element) + element.x, element.box.y, width, element.box.h},
@@ -494,9 +495,9 @@ void layout(Surface& surface) {
             auto& range = elements[static_cast<std::size_t>(index)];
             if (range.target_index < 0) continue;
             const auto& target = elements[static_cast<std::size_t>(range.target_index)];
-            range.value = target.scroll_limit > 0 ? target.scroll / target.scroll_limit : 0;
-            range.arrange_dirty = true;
-            arrange(surface, index, range.box, range.clip);
+            const double limit = target.scroll_limit();
+            range.value = limit > 0 ? target.scroll / limit : 0;
+            arrange_children(surface, index, range.clip);
         }
     }
     if (surface.focused < 0) return;
@@ -518,6 +519,7 @@ void layout(Surface& surface) {
 
 void reveal_focus(Surface& surface, bool native) {
     layout(surface);
+    if (surface.scroll_elements.empty()) return;
     auto& elements = surface.elements;
     const auto& focused = elements[static_cast<std::size_t>(surface.focused)];
     auto target = focused.box;
@@ -539,7 +541,7 @@ void reveal_focus(Surface& surface, bool native) {
                 if (start > visible_start) delta = start - visible_start;
                 else if (end < visible_end) delta = end - visible_end;
             }
-            const double next = std::clamp(element.scroll + delta, 0.0, element.scroll_limit);
+            const double next = std::clamp(element.scroll + delta, 0.0, element.scroll_limit());
             if (next != element.scroll) {
                 if (native) {
                     if (!element.scroll_origin) element.scroll_origin = element.scroll;

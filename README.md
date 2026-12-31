@@ -21,9 +21,9 @@ Use `surface:hit_id(x, y)`, `surface:focused_id()` and `element:contains(x, y)`
 to query controls directly. Layers can omit dimensions that fill between
 opposite edges. Scroll containers and sliders default to vertical.
 
-Rebuild C++ clients for 2.0.0. The libraries use full-version SONAMEs and
+Rebuild C++ clients for 2.0.1. The libraries use full-version SONAMEs and
 the [CMake package](API.md#embedding) requires an exact version. Packagers
-must include `hyprworks-record-2.0.0.so` and keep the FFmpeg dependency.
+must include `hyprworks-record-2.0.1.so` and keep the FFmpeg dependency.
 
 The documented Lua API and command-line options are the compatibility
 contract for 2.x. Minor releases may add fields, methods and options.

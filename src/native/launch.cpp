@@ -1,7 +1,7 @@
 #include "launch.hpp"
 #include "helper.hpp"
 #include "launch_protocol.hpp"
-#include "reaper.hpp"
+#include "spawn.hpp"
 #include "system.hpp"
 #include <cerrno>
 #include <csignal>
@@ -12,7 +12,6 @@
 #include <utility>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <spawn.h>
 #include <sys/mman.h>
 #include <sys/pidfd.h>
 #include <sys/socket.h>
@@ -38,10 +37,6 @@ void close_fd(int& fd) noexcept { if (fd >= 0) ::close(std::exchange(fd, -1)); }
 
 void check(int result, const char* operation) {
     if (result < 0) throw std::system_error(errno, std::generic_category(), operation);
-}
-
-void spawn_check(int result) {
-    if (result) throw std::system_error(result, std::generic_category(), "spawn launch helper");
 }
 
 void move_fd(int& fd) {
@@ -82,7 +77,6 @@ LaunchJob::~LaunchJob() { cancel(); }
 void LaunchJob::release() noexcept {
     close_fd(channel_);
     if (pidfd_ >= 0) host::detail::adopt_child(std::exchange(reaper_slot_, -1), std::exchange(pidfd_, -1));
-    else if (reaper_slot_ >= 0) host::detail::release_child(reaper_slot_);
     ++generation_;
 }
 
@@ -95,9 +89,6 @@ std::expected<void, std::string> LaunchJob::start(const LaunchRequest& request) 
     if (pidfd_ >= 0) return std::unexpected("a launch helper is already running");
     authorized_ = false;
     int input = -1, sockets[2]{-1, -1};
-    posix_spawn_file_actions_t actions{};
-    posix_spawnattr_t attributes{};
-    bool have_actions = false, have_attributes = false;
     try {
         const auto data = payload(request);
         std::vector<std::string> arguments{helper_path("hyprworks-launch"), std::to_string(getpid())};
@@ -124,29 +115,17 @@ std::expected<void, std::string> LaunchJob::start(const LaunchRequest& request) 
         check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets), "create launch reply channel");
         move_fd(sockets[0]); move_fd(sockets[1]);
         check(fcntl(sockets[0], F_SETFL, O_NONBLOCK), "set launch channel nonblocking");
-        spawn_check(posix_spawn_file_actions_init(&actions)); have_actions = true;
-        spawn_check(posix_spawnattr_init(&attributes)); have_attributes = true;
-        spawn_check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0));
-        spawn_check(posix_spawn_file_actions_adddup2(&actions, input, request_fd));
-        spawn_check(posix_spawn_file_actions_adddup2(&actions, sockets[1], reply_fd));
-        spawn_check(posix_spawn_file_actions_addclosefrom_np(&actions, reply_fd + 1));
-        sigset_t empty, defaults;
-        sigemptyset(&empty); sigfillset(&defaults);
-        spawn_check(posix_spawnattr_setsigmask(&attributes, &empty));
-        spawn_check(posix_spawnattr_setsigdefault(&attributes, &defaults));
-        spawn_check(posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
-        reaper_slot_ = host::detail::reserve_child();
-        spawn_check(pidfd_spawn(&pidfd_, argv.front(), &actions, &attributes, argv.data(), environ));
+        host::detail::Spawn spawn("spawn launch helper");
+        spawn.open(STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        spawn.dup2(input, request_fd);
+        spawn.dup2(sockets[1], reply_fd);
+        pidfd_ = spawn.start(argv.front(), argv.data(), environ, POSIX_SPAWN_SETSID, reply_fd + 1, reaper_slot_);
         channel_ = std::exchange(sockets[0], -1);
         ++generation_;
-        posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes);
         close_fd(input); close_fd(sockets[1]);
         return {};
     } catch (const std::exception& error) {
-        if (have_actions) posix_spawn_file_actions_destroy(&actions);
-        if (have_attributes) posix_spawnattr_destroy(&attributes);
         close_fd(input); close_fd(sockets[0]); close_fd(sockets[1]);
-        cancel();
         return std::unexpected(error.what());
     }
 }

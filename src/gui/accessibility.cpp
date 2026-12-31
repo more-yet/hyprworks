@@ -204,7 +204,7 @@ int set_property(sd_bus*, const char* name, const char*, const char* property, s
         if (target >= 0) {
             layout(*node.surface);
             const auto& scroll = node.surface->elements[static_cast<std::size_t>(target)];
-            if (!scroll.enabled || !scroll.scroll_limit) throw std::runtime_error("scroll target cannot move");
+            if (!scroll.enabled || !scroll.scroll_limit()) throw std::runtime_error("scroll target cannot move");
         }
         if (value < 0 || value > 1 || !queue(state, node, Accessibility::Action::Kind::value, value))
             throw std::runtime_error("value cannot be changed");
